@@ -1,0 +1,3 @@
+exclude_globs = ["bins/corvette-nvr/src/main.rs"]
+examine_globs = ["crates/**/*.rs", "bins/corvette-nvr/src/lib.rs"]
+timeout_multiplier = 3.0

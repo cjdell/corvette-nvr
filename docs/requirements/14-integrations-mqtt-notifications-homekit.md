@@ -1,0 +1,80 @@
+# EPIC-14: Integrations — Home Assistant MQTT, WebSockets, WebPush, HomeKit & Frigate+
+
+- **Domain Label:** `domain:integrations`
+- **Primary Milestone:** `M3`
+- **Summary:** Maintain full Home Assistant integration compatibility via bidirectional MQTT and HTTP/2/WebSocket APIs, plus native WebPush notifications, HomeKit HAP bridging, and optional Frigate+ support.
+
+---
+
+## REQ-INT-001: Bidirectional Home Assistant MQTT Contract
+
+- **Priority:** `P0`
+- **Milestone:** `M3`
+- **Labels:** `domain:integrations`, `compat:frigate`, `security`
+- **Upstream Reference:** `frigate/comms/mqtt.py` & `docs/docs/integrations/mqtt.md` (`v0.18` topics)
+- **Elastic Hardware Behaviour:** Uses a single async `rumqttc` client with bounded outbound queues and TLS support.
+- **Security Constraints:** Wraps broker credentials in `SecretValue`, supports TLS/mTLS broker connections, and validates inbound `set` payloads (`detect`, `record`, `snapshots`, `audio`, `profile`, `motion_mask`, `zone`, `ptz`) strictly.
+
+### Behavioural Acceptance Criteria
+- **Given** an MQTT broker connection and Home Assistant Frigate integration subscribing to `frigate/#`, **When** events, reviews, `tracked_object_update`, `frigate/<camera>/<role>/status`, or profile changes occur, **Then** schema-compatible JSON payloads are published including `stopped` on graceful LWT shutdown.
+- **Given** Home Assistant publishes `ON`/`OFF` to `frigate/<camera>/detect/set` or a profile name to `frigate/profile/set`, **When** received, **Then** Corvette NVR applies the change and publishes the updated state topic.
+
+---
+
+## REQ-INT-002: HTTP/2 REST API & Topic-Multiplexed WebSockets
+
+- **Priority:** `P0`
+- **Milestone:** `M1`
+- **Labels:** `domain:integrations`, `compat:frigate`, `performance`
+- **Upstream Reference:** `frigate/api/` & `frigate/comms/ws.py` (`v0.18` fine-grained WS topics)
+- **Elastic Hardware Behaviour:** Serves REST and multiplexed WebSockets over a single Axum HTTP/2 + `rustls` server (eliminating separate nginx + FastAPI processes), filtering WebSocket frames per client subscription topic.
+- **Security Constraints:** Enforces auth, per-camera RBAC, and strict input deserialisation across every endpoint and WebSocket topic subscription.
+
+### Behavioural Acceptance Criteria
+- **Given** a client subscribing to specific WebSocket topics (e.g. `reviews`, `camera_activity`, `stats`), **When** unrelated topics fire, **Then** only subscribed and RBAC-authorised messages are sent to that socket.
+- **Given** Home Assistant or UI clients querying `/api/version`, `/api/config`, `/api/events`, and `/api/stats`, **When** authenticated, **Then** compatible JSON responses are returned over HTTP/2.
+
+---
+
+## REQ-INT-003: Native VAPID WebPush PWA Notifications
+
+- **Priority:** `P1`
+- **Milestone:** `M3`
+- **Labels:** `domain:integrations`, `compat:frigate`, `security`
+- **Upstream Reference:** `frigate/comms/webpush.py`, `frigate/api/notification.py`, `docs/docs/configuration/notifications.md`
+- **Elastic Hardware Behaviour:** Dispatches async HTTP/2 VAPID-signed WebPush payloads only when notifications are enabled and cooldown timers permit.
+- **Security Constraints:** Encrypts VAPID private keys at rest via `SecretValue`, validates push subscription endpoints against SSRF rules, and respects per-user camera ACLs.
+
+### Behavioural Acceptance Criteria
+- **Given** a user subscribed to PWA WebPush notifications for `front_door` alerts, **When** an `Alert` fires outside cooldown, **Then** an encrypted VAPID WebPush notification with snapshot/deep-link metadata is delivered.
+- **Given** a user's camera ACL is revoked, **When** future alerts occur on that camera, **Then** push notifications to that subscription are suppressed.
+
+---
+
+## REQ-INT-004: Native HomeKit Accessory Protocol (HAP) Bridge
+
+- **Priority:** `P3`
+- **Milestone:** `M8`
+- **Labels:** `domain:integrations`, `compat:frigate`
+- **Upstream Reference:** `docs/docs/integrations/homekit.md`
+- **Elastic Hardware Behaviour:** Exposes configured cameras and motion/occupancy sensors as native HAP accessories directly from the single binary without needing external bridge containers.
+- **Security Constraints:** Persists HAP pairing keys securely with strict file permissions and requires explicit opt-in per camera.
+
+### Behavioural Acceptance Criteria
+- **Given** HomeKit bridging enabled for selected cameras, **When** an Apple Home controller pairs using the setup code, **Then** live video streams and motion/occupancy sensor states appear in Apple Home.
+- **Given** HomeKit bridging is disabled, **When** Corvette NVR runs, **Then** no mDNS/HAP listener is bound.
+
+---
+
+## REQ-INT-005: Optional Frigate+ Cloud Integration Client
+
+- **Priority:** `P3`
+- **Milestone:** `M8`
+- **Labels:** `domain:integrations`, `compat:frigate`, `security`
+- **Upstream Reference:** `frigate/plus.py` & `frigate/api/plus_util.py`
+- **Elastic Hardware Behaviour:** Executes snapshot uploads and model downloads asynchronously on bounded worker tasks so API responsiveness is never blocked.
+- **Security Constraints:** Disabled unless an explicit `PLUS_API_KEY` (`SecretValue`) is configured; requires explicit user confirmation before uploading any snapshot image externally.
+
+### Behavioural Acceptance Criteria
+- **Given** a valid Frigate+ API key and an admin submitting a snapshot for annotation, **When** upload executes, **Then** the clean snapshot and metadata are transmitted over TLS with redacted logs.
+- **Given** no Frigate+ API key is configured, **When** Corvette NVR runs, **Then** zero outbound connections to Frigate+ endpoints are made.
