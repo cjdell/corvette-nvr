@@ -1,0 +1,23 @@
+# Rust & build artefacts
+/target/
+**/*.rs.bk
+
+# Coverage & mutation testing artefacts
+*.profraw
+*.profdata
+/lcov.info
+/mutants.out*/
+
+# Local isolated worktrees
+/.worktrees/
+/worktrees/
+
+# Temporary agent / superpowers files (never source-controlled)
+/docs/superpowers/
+/.superpowers/
+
+# OS & editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
