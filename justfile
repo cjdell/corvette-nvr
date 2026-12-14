@@ -19,7 +19,7 @@ crap:
 
 # Execute mutation testing across the workspace to verify assertion quality
 mutation:
-    cargo mutants --workspace
+    cargo mutants --workspace --jobs 4
 
 # Verify requirements specification and @REQ-* test traceability report
 verify-requirements:
