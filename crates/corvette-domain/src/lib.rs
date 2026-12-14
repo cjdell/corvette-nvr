@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -17,7 +18,9 @@ pub enum DomainError {
 }
 
 /// Validated, path-safe and MQTT-safe camera identifier.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
 pub struct CameraId(String);
 
@@ -84,7 +87,9 @@ impl fmt::Display for CameraId {
 }
 
 /// Functional role assigned to a camera media stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamRole {
     /// Low-FPS analytics and motion/object detection stream.
@@ -98,7 +103,9 @@ pub enum StreamRole {
 }
 
 /// Ordered review severity classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     /// Unclassified motion-only activity.
@@ -110,7 +117,7 @@ pub enum Severity {
 }
 
 /// Normalised `[0.0, 1.0]` bounding box in image coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BoundingBox {
     left: f32,
     top: f32,
@@ -177,7 +184,7 @@ fn all_unit_finite(values: [f32; 4]) -> bool {
 }
 
 /// Host hardware capabilities probed at startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HardwareCapabilities {
     /// Number of logical CPU cores.
     pub logical_cores: usize,
@@ -190,7 +197,7 @@ pub struct HardwareCapabilities {
 }
 
 /// Elastic execution tier governing motion, decode, and inference defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareTier {
     /// Optimised for older/constrained CPUs and low-RAM hosts.

@@ -1,7 +1,9 @@
 //! Zero-trust credential protection and URL redaction primitives for Corvette NVR.
 
+use std::borrow::Cow;
 use std::fmt;
 
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -47,6 +49,34 @@ impl fmt::Debug for SecretValue {
 impl fmt::Display for SecretValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
+    }
+}
+
+impl Serialize for SecretValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("[REDACTED]")
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::new(raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for SecretValue {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("SecretValue")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "minLength": 1,
+            "writeOnly": true,
+            "description": "Secret credential value redacted in all logs and responses"
+        })
     }
 }
 
@@ -154,6 +184,20 @@ impl<'de> Deserialize<'de> for RedactedUrl {
     }
 }
 
+impl JsonSchema for RedactedUrl {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("RedactedUrl")
+    }
+
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "string",
+            "format": "uri",
+            "description": "Stream or service URL whose embedded credentials are automatically redacted"
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -161,13 +205,35 @@ mod tests {
 
     // @REQ-SEC-005
     #[test]
-    fn secret_value_redacts_display_and_debug() {
+    fn secret_value_redacts_display_debug_serde_and_zeroizes() {
         assert_eq!(SecretValue::new(""), Err(SecurityError::EmptySecret));
 
-        let secret = SecretValue::new("super-secret-token").expect("non-empty secret");
+        let mut secret = SecretValue::new("super-secret-token").expect("non-empty secret");
         assert_eq!(secret.expose_secret(), "super-secret-token");
         assert_eq!(format!("{secret}"), "[REDACTED]");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
+
+        secret.zeroize();
+        assert_eq!(secret.expose_secret(), "");
+
+        assert_eq!(SecretValue::schema_name(), "SecretValue");
+        assert_eq!(RedactedUrl::schema_name(), "RedactedUrl");
+        let sv_schema = schemars::schema_for!(SecretValue);
+        assert_eq!(
+            sv_schema
+                .as_object()
+                .and_then(|m| m.get("type"))
+                .and_then(|v| v.as_str()),
+            Some("string")
+        );
+        let ru_schema = schemars::schema_for!(RedactedUrl);
+        assert_eq!(
+            ru_schema
+                .as_object()
+                .and_then(|m| m.get("type"))
+                .and_then(|v| v.as_str()),
+            Some("string")
+        );
     }
 
     // @REQ-SEC-005

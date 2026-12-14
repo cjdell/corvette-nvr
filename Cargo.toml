@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/corvette-domain",
     "crates/corvette-security",
+    "crates/corvette-runtime",
     "crates/corvette-config",
     "crates/corvette-reqcheck",
     "bins/corvette-nvr",
@@ -24,9 +25,17 @@ expect_used = "deny"
 [workspace.dependencies]
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 serde-saphyr = "3"
+schemars = "1.2"
 zeroize = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 corvette-domain = { version = "0.1.0", path = "crates/corvette-domain" }
 corvette-security = { version = "0.1.0", path = "crates/corvette-security" }
+corvette-runtime = { version = "0.1.0", path = "crates/corvette-runtime" }
 corvette-config = { version = "0.1.0", path = "crates/corvette-config" }
 corvette-reqcheck = { version = "0.1.0", path = "crates/corvette-reqcheck" }

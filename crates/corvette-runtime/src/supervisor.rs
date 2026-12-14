@@ -1,0 +1,281 @@
+//! Fault-isolated per-camera supervision, exponential backoff restarts, and graceful shutdown.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use corvette_domain::CameraId;
+use thiserror::Error;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+/// Runtime supervisor and worker errors.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RuntimeError {
+    /// Backoff policy parameters were invalid.
+    #[error("invalid backoff policy: {0}")]
+    InvalidBackoff(String),
+    /// Camera worker or flush hook execution failed.
+    #[error("worker failed: {0}")]
+    WorkerFailed(String),
+}
+
+/// Exponential backoff configuration for restarting failed camera tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackoffPolicy {
+    initial: Duration,
+    max: Duration,
+    multiplier: u32,
+}
+
+impl BackoffPolicy {
+    /// Validates and constructs a [`BackoffPolicy`].
+    pub fn new(initial: Duration, max: Duration, multiplier: u32) -> Result<Self, RuntimeError> {
+        if initial.is_zero() {
+            return Err(RuntimeError::InvalidBackoff(
+                "initial delay must be > 0".to_owned(),
+            ));
+        }
+        if max < initial {
+            return Err(RuntimeError::InvalidBackoff(
+                "max delay must be >= initial delay".to_owned(),
+            ));
+        }
+        if multiplier < 1 {
+            return Err(RuntimeError::InvalidBackoff(
+                "multiplier must be >= 1".to_owned(),
+            ));
+        }
+        Ok(Self {
+            initial,
+            max,
+            multiplier,
+        })
+    }
+
+    /// Computes the capped backoff delay for a zero-based restart attempt.
+    #[must_use]
+    pub fn delay_for_attempt(&self, attempt: u32) -> Duration {
+        let factor = self.multiplier.saturating_pow(attempt);
+        self.initial.saturating_mul(factor).min(self.max)
+    }
+}
+
+/// Boxed future type returned by supervisor ports.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Port trait implemented by supervised per-camera workers.
+pub trait CameraWorker: Send + Sync + 'static {
+    /// Runs the camera pipeline until cancelled or failed.
+    fn run(
+        &self,
+        camera_id: CameraId,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<(), RuntimeError>>;
+}
+
+/// Port trait executed during graceful shutdown to flush WAL/segments.
+pub trait FlushHook: Send + Sync + 'static {
+    /// Human-readable hook name for diagnostics.
+    fn name(&self) -> &'static str;
+
+    /// Flushes pending state to durable storage.
+    fn flush(&self) -> BoxFuture<'static, Result<(), RuntimeError>>;
+}
+
+/// Configuration for [`Supervisor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisorConfig {
+    /// Restart delay policy on worker failure or panic.
+    pub backoff: BackoffPolicy,
+    /// Maximum time to wait for camera tasks to drain after cancellation.
+    pub shutdown_timeout: Duration,
+    /// Optional cap on restarts per camera (`None` = unlimited).
+    pub max_restarts: Option<u32>,
+}
+
+/// Outcome summary returned after [`Supervisor::run_cameras`] shuts down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisorSummary {
+    /// Number of camera pipelines launched.
+    pub cameras_started: usize,
+    /// Total restarts triggered across all cameras.
+    pub total_restarts: u32,
+    /// Number of flush hooks that succeeded on shutdown.
+    pub flushes_succeeded: usize,
+    /// Number of flush hooks that failed on shutdown.
+    pub flushes_failed: usize,
+    /// Whether any camera task exceeded `shutdown_timeout`.
+    pub timed_out: bool,
+}
+
+/// Fault-isolated camera task supervisor.
+pub struct Supervisor {
+    config: SupervisorConfig,
+    root_cancel: CancellationToken,
+    worker: Arc<dyn CameraWorker>,
+    flush_hooks: Vec<Arc<dyn FlushHook>>,
+}
+
+impl Supervisor {
+    /// Creates a new [`Supervisor`].
+    #[must_use]
+    pub fn new(
+        config: SupervisorConfig,
+        root_cancel: CancellationToken,
+        worker: Arc<dyn CameraWorker>,
+        flush_hooks: Vec<Arc<dyn FlushHook>>,
+    ) -> Self {
+        Self {
+            config,
+            root_cancel,
+            worker,
+            flush_hooks,
+        }
+    }
+
+    /// Launches one isolated task per camera, restarts faults with backoff, and flushes on shutdown.
+    pub async fn run_cameras(&self, cameras: Vec<CameraId>) -> SupervisorSummary {
+        let cameras_started = cameras.len();
+        let mut join_set = JoinSet::new();
+
+        for cam in cameras {
+            let cancel = self.root_cancel.child_token();
+            let worker = Arc::clone(&self.worker);
+            let config = self.config;
+            join_set.spawn(async move { run_camera_loop(cam, cancel, worker, config).await });
+        }
+
+        self.root_cancel.cancelled().await;
+        info!(cameras = cameras_started, "supervisor shutdown initiated");
+
+        let (total_restarts, timed_out) =
+            drain_camera_tasks(&mut join_set, self.config.shutdown_timeout).await;
+        let (flushes_succeeded, flushes_failed) = run_flush_hooks(&self.flush_hooks).await;
+
+        SupervisorSummary {
+            cameras_started,
+            total_restarts,
+            flushes_succeeded,
+            flushes_failed,
+            timed_out,
+        }
+    }
+}
+
+async fn run_camera_loop(
+    camera_id: CameraId,
+    cancel: CancellationToken,
+    worker: Arc<dyn CameraWorker>,
+    config: SupervisorConfig,
+) -> u32 {
+    let mut restarts: u32 = 0;
+
+    loop {
+        if cancel.is_cancelled() {
+            return restarts;
+        }
+        let child_cancel = cancel.child_token();
+        let w = Arc::clone(&worker);
+        let cam = camera_id.clone();
+        let outcome = tokio::spawn(async move { w.run(cam, child_cancel).await }).await;
+
+        if cancel.is_cancelled() {
+            return restarts;
+        }
+
+        log_worker_exit(&camera_id, &outcome);
+        if config.max_restarts.is_some_and(|max| restarts >= max) {
+            return restarts;
+        }
+
+        let delay = config.backoff.delay_for_attempt(restarts);
+        restarts = restarts.saturating_add(1);
+
+        tokio::select! {
+            () = cancel.cancelled() => return restarts,
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+fn log_worker_exit(
+    camera_id: &CameraId,
+    outcome: &Result<Result<(), RuntimeError>, tokio::task::JoinError>,
+) {
+    match outcome {
+        Ok(Ok(())) => warn!(camera = %camera_id, "camera worker exited unexpectedly; restarting"),
+        Ok(Err(err)) => {
+            error!(camera = %camera_id, error = %err, "camera worker failed; restarting")
+        }
+        Err(join_err) => error!(
+            camera = %camera_id,
+            panicked = join_err.is_panic(),
+            "camera worker panicked or aborted; isolating and restarting"
+        ),
+    }
+}
+
+async fn drain_camera_tasks(join_set: &mut JoinSet<u32>, timeout: Duration) -> (u32, bool) {
+    let mut total_restarts: u32 = 0;
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            joined = join_set.join_next() => {
+                match joined {
+                    Some(Ok(restarts)) => total_restarts = total_restarts.saturating_add(restarts),
+                    Some(Err(_)) => {}
+                    None => return (total_restarts, false),
+                }
+            }
+            () = &mut deadline => {
+                join_set.abort_all();
+                return (total_restarts, true);
+            }
+        }
+    }
+}
+
+async fn run_flush_hooks(hooks: &[Arc<dyn FlushHook>]) -> (usize, usize) {
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for hook in hooks {
+        match hook.flush().await {
+            Ok(()) => succeeded += 1,
+            Err(err) => {
+                failed += 1;
+                error!(hook = hook.name(), error = %err, "shutdown flush hook failed");
+            }
+        }
+    }
+    (succeeded, failed)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    // @REQ-FND-001
+    #[test]
+    fn backoff_policy_validates_inputs_and_caps_exponential_delay() {
+        assert!(BackoffPolicy::new(Duration::ZERO, Duration::from_millis(10), 2).is_err());
+        assert!(
+            BackoffPolicy::new(Duration::from_millis(10), Duration::from_millis(5), 2).is_err()
+        );
+        assert!(
+            BackoffPolicy::new(Duration::from_millis(5), Duration::from_millis(10), 0).is_err()
+        );
+
+        let policy = BackoffPolicy::new(Duration::from_millis(2), Duration::from_millis(10), 2)
+            .expect("valid backoff");
+        assert_eq!(policy.delay_for_attempt(0), Duration::from_millis(2));
+        assert_eq!(policy.delay_for_attempt(1), Duration::from_millis(4));
+        assert_eq!(policy.delay_for_attempt(2), Duration::from_millis(8));
+        assert_eq!(policy.delay_for_attempt(3), Duration::from_millis(10));
+    }
+}

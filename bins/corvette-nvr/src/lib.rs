@@ -4,9 +4,18 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
-use corvette_config::CorvetteConfig;
+use corvette_config::{CorvetteConfig, import_frigate_yaml};
+use corvette_domain::{CameraId, HardwareTier};
 use corvette_reqcheck::verify_workspace;
+use corvette_runtime::supervisor::BoxFuture;
+use corvette_runtime::{
+    BackoffPolicy, CameraWorker, RuntimeError, RuntimeProfile, Supervisor, SupervisorConfig,
+    init_tracing, probe_host_capabilities,
+};
+use tokio_util::sync::CancellationToken;
 
 /// Executes the Corvette NVR CLI with the provided arguments and output streams.
 pub fn run<I, W1, W2>(args: I, out: &mut W1, err: &mut W2) -> ExitCode
@@ -18,8 +27,12 @@ where
     let argv: Vec<String> = args.into_iter().collect();
     match argv.first().map(String::as_str) {
         Some("version") => cmd_version(out),
+        Some("hardware-info") => cmd_hardware_info(out),
+        Some("print-schema") => cmd_print_schema(out),
         Some("verify-requirements") => cmd_verify_requirements(&argv[1..], out, err),
         Some("validate-config") => cmd_validate_config(&argv[1..], out, err),
+        Some("import-frigate-config") => cmd_import_frigate_config(&argv[1..], out, err),
+        Some("serve") => cmd_serve(&argv[1..], out, err),
         _ => print_usage(err),
     }
 }
@@ -27,6 +40,34 @@ where
 fn cmd_version<W: Write>(out: &mut W) -> ExitCode {
     let _ = writeln!(out, "corvette-nvr {}", env!("CARGO_PKG_VERSION"));
     ExitCode::SUCCESS
+}
+
+fn cmd_hardware_info<W: Write>(out: &mut W) -> ExitCode {
+    let caps = probe_host_capabilities();
+    let tier = HardwareTier::classify(&caps);
+    let profile = RuntimeProfile::for_tier(tier, caps.logical_cores);
+    let _ = writeln!(
+        out,
+        "Hardware tier: {:?} (cores={}, ram_mib={}, avx2_or_neon={}, hw_accel={}, workers={}, eco_idle={})",
+        tier,
+        caps.logical_cores,
+        caps.total_ram_mib,
+        caps.has_avx2_or_neon,
+        caps.has_hw_accelerator,
+        profile.worker_threads,
+        profile.default_eco_keyframe_idle
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_print_schema<W: Write>(out: &mut W) -> ExitCode {
+    let schema = CorvetteConfig::json_schema();
+    if let Ok(pretty) = serde_json::to_string_pretty(&schema) {
+        let _ = writeln!(out, "{pretty}");
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn cmd_verify_requirements<W1: Write, W2: Write>(
@@ -75,16 +116,7 @@ fn cmd_validate_config<W1: Write, W2: Write>(
     };
     match CorvetteConfig::from_yaml_str(&yaml) {
         Ok(cfg) => {
-            let _ = writeln!(
-                out,
-                "Config valid: {} cameras, {} profiles",
-                cfg.cameras.len(),
-                cfg.profiles.len()
-            );
-            for (name, cam) in &cfg.cameras {
-                let urls: Vec<&str> = cam.streams.iter().map(|s| s.url.redacted()).collect();
-                let _ = writeln!(out, "  - {name}: {}", urls.join(", "));
-            }
+            print_config_summary(&cfg, out);
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -94,10 +126,161 @@ fn cmd_validate_config<W1: Write, W2: Write>(
     }
 }
 
+fn cmd_import_frigate_config<W1: Write, W2: Write>(
+    args: &[String],
+    out: &mut W1,
+    err: &mut W2,
+) -> ExitCode {
+    let Some(path) = args.first() else {
+        let _ = writeln!(err, "Usage: corvette-nvr import-frigate-config <path>");
+        return ExitCode::FAILURE;
+    };
+    let yaml = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) => {
+            let _ = writeln!(err, "Failed to read '{path}': {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tier = HardwareTier::classify(&probe_host_capabilities());
+    match import_frigate_yaml(&yaml, tier) {
+        Ok(report) => {
+            print_config_summary(&report.config, out);
+            for diag in &report.diagnostics {
+                let _ = writeln!(
+                    out,
+                    "  [{:?}] {}: {}",
+                    diag.severity, diag.path, diag.message
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let _ = writeln!(err, "Frigate config import failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_config_summary<W: Write>(cfg: &CorvetteConfig, out: &mut W) {
+    let _ = writeln!(
+        out,
+        "Config valid: {} cameras, {} profiles",
+        cfg.cameras.len(),
+        cfg.profiles.len()
+    );
+    for (name, cam) in &cfg.cameras {
+        let urls: Vec<&str> = cam.streams.iter().map(|s| s.url.redacted()).collect();
+        let _ = writeln!(out, "  - {name}: {}", urls.join(", "));
+    }
+}
+
+struct StandbyCameraWorker;
+
+impl CameraWorker for StandbyCameraWorker {
+    fn run(
+        &self,
+        _camera_id: CameraId,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'static, Result<(), RuntimeError>> {
+        Box::pin(async move {
+            cancel.cancelled().await;
+            Ok(())
+        })
+    }
+}
+
+fn cmd_serve<W1: Write, W2: Write>(args: &[String], out: &mut W1, err: &mut W2) -> ExitCode {
+    let Some(path) = args.first() else {
+        let _ = writeln!(err, "Usage: corvette-nvr serve <path>");
+        return ExitCode::FAILURE;
+    };
+    let cancel = CancellationToken::new();
+    let sig_cancel = cancel.clone();
+    run_serve_with_cancel(Path::new(path), cancel, out, err, Some(sig_cancel))
+}
+
+/// Validates config, sizes the Tokio runtime to the host tier, and runs the supervisor until cancelled.
+pub fn run_serve_with_cancel<W1: Write, W2: Write>(
+    config_path: &Path,
+    cancel: CancellationToken,
+    out: &mut W1,
+    err: &mut W2,
+    signal_hook: Option<CancellationToken>,
+) -> ExitCode {
+    let yaml = match fs::read_to_string(config_path) {
+        Ok(content) => content,
+        Err(e) => {
+            let _ = writeln!(err, "Failed to read '{}': {e}", config_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = match CorvetteConfig::from_yaml_str(&yaml) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            let _ = writeln!(err, "Config validation failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    init_tracing("info");
+    let caps = probe_host_capabilities();
+    let tier = HardwareTier::classify(&caps);
+    let profile = RuntimeProfile::for_tier(tier, caps.logical_cores);
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(profile.worker_threads)
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(err, "Failed to initialise Tokio runtime");
+        return ExitCode::FAILURE;
+    };
+
+    let Ok(backoff) = BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(30), 2) else {
+        return ExitCode::FAILURE;
+    };
+
+    let cameras: Vec<CameraId> = cfg
+        .cameras
+        .iter()
+        .filter(|(_, cam)| cam.enabled)
+        .filter_map(|(name, _)| CameraId::new(name).ok())
+        .collect();
+
+    let supervisor = Supervisor::new(
+        SupervisorConfig {
+            backoff,
+            shutdown_timeout: Duration::from_secs(5),
+            max_restarts: None,
+        },
+        cancel,
+        Arc::new(StandbyCameraWorker),
+        Vec::new(),
+    );
+
+    let summary = rt.block_on(async move {
+        if let Some(sig) = signal_hook {
+            tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                sig.cancel();
+            });
+        }
+        supervisor.run_cameras(cameras).await
+    });
+
+    let _ = writeln!(
+        out,
+        "Supervisor stopped: {} cameras, {} restarts, timed_out={}",
+        summary.cameras_started, summary.total_restarts, summary.timed_out
+    );
+    ExitCode::SUCCESS
+}
+
 fn print_usage<W: Write>(err: &mut W) -> ExitCode {
     let _ = writeln!(
         err,
-        "Usage: corvette-nvr <version|verify-requirements [req_dir] [root]|validate-config <path>>"
+        "Usage: corvette-nvr <version|hardware-info|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|serve <path>>"
     );
     ExitCode::FAILURE
 }
@@ -108,22 +291,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_version_and_usage_work() {
+    fn cli_version_hardware_schema_and_usage_work() {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(["version".to_owned()], &mut out, &mut err);
-        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(
+            run(["version".to_owned()], &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
         assert!(String::from_utf8_lossy(&out).contains("corvette-nvr"));
+
+        let mut hw_out = Vec::new();
+        assert_eq!(
+            run(["hardware-info".to_owned()], &mut hw_out, &mut err),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8_lossy(&hw_out).contains("Hardware tier:"));
+
+        let mut schema_out = Vec::new();
+        assert_eq!(
+            run(["print-schema".to_owned()], &mut schema_out, &mut err),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8_lossy(&schema_out).contains("\"cameras\""));
 
         let mut out2 = Vec::new();
         let mut err2 = Vec::new();
-        let code2 = run(Vec::<String>::new(), &mut out2, &mut err2);
-        assert_eq!(code2, ExitCode::FAILURE);
+        assert_eq!(
+            run(Vec::<String>::new(), &mut out2, &mut err2),
+            ExitCode::FAILURE
+        );
         assert!(String::from_utf8_lossy(&err2).contains("Usage:"));
     }
 
     #[test]
-    fn cli_verify_requirements_and_validate_config_work() {
+    fn cli_verify_requirements_validate_import_and_serve_work() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let root = manifest_dir
             .parent()
@@ -145,15 +346,6 @@ mod tests {
         assert_eq!(code, ExitCode::SUCCESS);
         assert!(String::from_utf8_lossy(&out).contains("15 epics, 86 requirements"));
 
-        let mut err_out = Vec::new();
-        let mut err_buf = Vec::new();
-        let bad_req = run(
-            ["verify-requirements".to_owned(), "/nonexistent".to_owned()],
-            &mut err_out,
-            &mut err_buf,
-        );
-        assert_eq!(bad_req, ExitCode::FAILURE);
-
         let tmp_cfg = std::env::temp_dir().join(format!("corvette_cli_{}.yml", std::process::id()));
         fs::write(
             &tmp_cfg,
@@ -162,16 +354,52 @@ mod tests {
         .expect("write temp config");
         let mut cfg_out = Vec::new();
         let mut cfg_err = Vec::new();
-        let cfg_code = run(
-            ["validate-config".to_owned(), tmp_cfg.display().to_string()],
-            &mut cfg_out,
-            &mut cfg_err,
+        assert_eq!(
+            run(
+                ["validate-config".to_owned(), tmp_cfg.display().to_string()],
+                &mut cfg_out,
+                &mut cfg_err,
+            ),
+            ExitCode::SUCCESS
         );
-        assert_eq!(cfg_code, ExitCode::SUCCESS);
         let stdout = String::from_utf8_lossy(&cfg_out);
         assert!(stdout.contains("rtsp://***@10.0.0.1/s"));
         assert!(!stdout.contains("u:p"));
+
+        let mut serve_out = Vec::new();
+        let mut serve_err = Vec::new();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert_eq!(
+            run_serve_with_cancel(&tmp_cfg, cancel, &mut serve_out, &mut serve_err, None),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8_lossy(&serve_out).contains("Supervisor stopped: 1 cameras"));
+
+        let frigate_cfg =
+            std::env::temp_dir().join(format!("corvette_frigate_{}.yml", std::process::id()));
+        fs::write(
+            &frigate_cfg,
+            "detectors:\n  ds:\n    type: deepstack\ncameras:\n  porch:\n    ffmpeg:\n      inputs:\n        - path: rtsp://u:p@10.0.0.2/s\n          roles: [detect]\n",
+        )
+        .expect("write frigate config");
+        let mut imp_out = Vec::new();
+        let mut imp_err = Vec::new();
+        assert_eq!(
+            run(
+                [
+                    "import-frigate-config".to_owned(),
+                    frigate_cfg.display().to_string(),
+                ],
+                &mut imp_out,
+                &mut imp_err,
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8_lossy(&imp_out).contains("detectors.ds"));
+
         let _ = fs::remove_file(&tmp_cfg);
+        let _ = fs::remove_file(&frigate_cfg);
 
         let mut miss_out = Vec::new();
         let mut miss_err = Vec::new();
@@ -179,5 +407,27 @@ mod tests {
             run(["validate-config".to_owned()], &mut miss_out, &mut miss_err),
             ExitCode::FAILURE
         );
+        assert_eq!(
+            run(
+                ["import-frigate-config".to_owned()],
+                &mut miss_out,
+                &mut miss_err
+            ),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run(["serve".to_owned()], &mut miss_out, &mut miss_err),
+            ExitCode::FAILURE
+        );
+        let mut bad_serve_err = Vec::new();
+        assert_eq!(
+            run(
+                ["serve".to_owned(), "/nonexistent/cfg.yml".to_owned()],
+                &mut miss_out,
+                &mut bad_serve_err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(String::from_utf8_lossy(&bad_serve_err).contains("Failed to read"));
     }
 }

@@ -12,3 +12,7 @@ workspace = true
 corvette-config = { workspace = true }
 corvette-domain = { workspace = true }
 corvette-reqcheck = { workspace = true }
+corvette-runtime = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }

@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 corvette-domain = { workspace = true }
 corvette-security = { workspace = true }
+schemars = { workspace = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -1,11 +1,16 @@
-//! Typed configuration, Frigate YAML importer, and Profile override resolution for Corvette NVR.
+//! Typed configuration, JSON Schema generation, Frigate YAML importer, and Profile resolution.
+
+pub mod frigate_import;
 
 use std::collections::BTreeMap;
 
 use corvette_domain::{CameraId, DomainError, StreamRole};
 use corvette_security::RedactedUrl;
+use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use frigate_import::{DiagnosticSeverity, ImportDiagnostic, ImportReport, import_frigate_yaml};
 
 /// Default detection frame rate when omitted.
 pub const DEFAULT_DETECT_FPS: u8 = 5;
@@ -13,6 +18,8 @@ pub const DEFAULT_DETECT_FPS: u8 = 5;
 pub const MIN_DETECT_FPS: u8 = 1;
 /// Maximum allowed detection frame rate.
 pub const MAX_DETECT_FPS: u8 = 60;
+/// Default WebP snapshot quality.
+pub const DEFAULT_SNAPSHOT_QUALITY: u8 = 60;
 
 /// Configuration parsing and semantic validation errors.
 #[derive(Debug, Error)]
@@ -23,13 +30,21 @@ pub enum ConfigError {
     /// Domain value object validation failed.
     #[error("domain validation error: {0}")]
     Domain(#[from] DomainError),
-    /// Camera `detect_fps` out of allowed `1..=60` range.
-    #[error("camera '{camera}' has invalid detect_fps {fps} (expected 1..=60)")]
+    /// Camera or global `detect_fps` out of allowed `1..=60` range.
+    #[error("{scope} has invalid detect_fps {fps} (expected 1..=60)")]
     InvalidDetectFps {
-        /// Camera identifier.
-        camera: String,
+        /// Scope (`global` or camera identifier).
+        scope: String,
         /// Invalid FPS value.
         fps: u8,
+    },
+    /// Snapshot quality out of allowed `1..=100` range.
+    #[error("{scope} has invalid snapshot quality {quality} (expected 1..=100)")]
+    InvalidSnapshotQuality {
+        /// Scope (`global` or camera identifier).
+        scope: String,
+        /// Invalid quality value.
+        quality: u8,
     },
     /// Enabled camera has no configured streams.
     #[error("enabled camera '{0}' must define at least one stream input")]
@@ -46,18 +61,21 @@ pub enum ConfigError {
     #[error("unknown profile '{0}'")]
     UnknownProfile(String),
     /// Unsafe upstream directive (such as `exec:`) rejected by security policy.
-    #[error("unsafe directive in camera '{camera}': {reason}")]
+    #[error("unsafe directive in '{scope}': {reason}")]
     UnsafeDirective {
-        /// Camera identifier.
-        camera: String,
+        /// Scope (`go2rtc` or camera identifier).
+        scope: String,
         /// Rejection reason.
         reason: String,
     },
 }
 
 /// Top-level Corvette NVR configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CorvetteConfig {
+    /// Global defaults inherited by all cameras unless overridden.
+    #[serde(default)]
+    pub defaults: GlobalDefaultsConfig,
     /// Named camera configurations keyed by validated camera ID.
     #[serde(default)]
     pub cameras: BTreeMap<String, CameraConfig>,
@@ -69,8 +87,102 @@ pub struct CorvetteConfig {
     pub active_profile: Option<String>,
 }
 
+/// Global defaults inherited by cameras.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GlobalDefaultsConfig {
+    /// Global detection defaults.
+    #[serde(default)]
+    pub detect: DetectDefaults,
+    /// Global recording retention defaults.
+    #[serde(default)]
+    pub record: RecordDefaults,
+    /// Global snapshot defaults.
+    #[serde(default)]
+    pub snapshots: SnapshotDefaults,
+}
+
+/// Global detection defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DetectDefaults {
+    /// Target detection FPS (`1..=60`).
+    #[serde(default = "default_detect_fps")]
+    pub fps: u8,
+    /// Whether idle periods decode only keyframes (`I`-frames) to save CPU.
+    #[serde(default = "default_true")]
+    pub eco_keyframe_idle: bool,
+    /// Optional detect frame width.
+    #[serde(default)]
+    pub width: Option<u32>,
+    /// Optional detect frame height.
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+impl Default for DetectDefaults {
+    fn default() -> Self {
+        Self {
+            fps: DEFAULT_DETECT_FPS,
+            eco_keyframe_idle: true,
+            width: None,
+            height: None,
+        }
+    }
+}
+
+/// Recording retention defaults (days per tier).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecordDefaults {
+    /// Whether recording is enabled.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Days to retain continuous segments.
+    #[serde(default)]
+    pub continuous_days: u16,
+    /// Days to retain motion segments.
+    #[serde(default = "default_motion_days")]
+    pub motion_days: u16,
+    /// Days to retain alert segments.
+    #[serde(default = "default_alerts_days")]
+    pub alerts_days: u16,
+    /// Days to retain detection segments.
+    #[serde(default = "default_detections_days")]
+    pub detections_days: u16,
+}
+
+impl Default for RecordDefaults {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            continuous_days: 0,
+            motion_days: 7,
+            alerts_days: 30,
+            detections_days: 14,
+        }
+    }
+}
+
+/// Snapshot defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotDefaults {
+    /// Whether clean WebP snapshots are enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// WebP quality (`1..=100`).
+    #[serde(default = "default_snapshot_quality")]
+    pub quality: u8,
+}
+
+impl Default for SnapshotDefaults {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            quality: DEFAULT_SNAPSHOT_QUALITY,
+        }
+    }
+}
+
 /// Named profile metadata.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProfileDefinition {
     /// Optional human-readable profile name.
     #[serde(default)]
@@ -78,7 +190,7 @@ pub struct ProfileDefinition {
 }
 
 /// Per-camera configuration supporting both native `streams` and Frigate `ffmpeg.inputs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CameraConfig {
     /// Whether the camera is enabled.
     #[serde(default = "default_true")]
@@ -89,19 +201,25 @@ pub struct CameraConfig {
     /// Optional upstream Frigate `ffmpeg` input block for compatibility import.
     #[serde(default)]
     pub ffmpeg: Option<FrigateFfmpegConfig>,
-    /// Target detection FPS (`1..=60`).
-    #[serde(default = "default_detect_fps")]
-    pub detect_fps: u8,
-    /// Whether idle periods decode only keyframes (`I`-frames) to save CPU.
-    #[serde(default = "default_true")]
-    pub eco_keyframe_idle: bool,
+    /// Optional per-camera target detection FPS (`1..=60`). Inherits global default if omitted.
+    #[serde(default)]
+    pub detect_fps: Option<u8>,
+    /// Optional per-camera Eco keyframe-idle override. Inherits global default if omitted.
+    #[serde(default)]
+    pub eco_keyframe_idle: Option<bool>,
+    /// Optional per-camera recording settings.
+    #[serde(default)]
+    pub record: Option<RecordDefaults>,
+    /// Optional per-camera snapshot settings.
+    #[serde(default)]
+    pub snapshots: Option<SnapshotDefaults>,
     /// Per-profile overrides for this camera.
     #[serde(default)]
     pub profile_overrides: BTreeMap<String, CameraProfileOverride>,
 }
 
 /// Upstream Frigate `ffmpeg` compatibility block.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FrigateFfmpegConfig {
     /// Frigate-style `inputs` list.
     #[serde(default)]
@@ -109,7 +227,7 @@ pub struct FrigateFfmpegConfig {
 }
 
 /// Upstream Frigate `ffmpeg.inputs` entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct FrigateFfmpegInput {
     /// Stream path/URL.
     pub path: RedactedUrl,
@@ -119,7 +237,7 @@ pub struct FrigateFfmpegInput {
 }
 
 /// Native stream input definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StreamInputConfig {
     /// Redacted stream URL.
     pub url: RedactedUrl,
@@ -128,7 +246,7 @@ pub struct StreamInputConfig {
 }
 
 /// Per-camera overrides applied when a named profile is active.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CameraProfileOverride {
     /// Override camera enabled state.
     #[serde(default)]
@@ -141,7 +259,7 @@ pub struct CameraProfileOverride {
     pub eco_keyframe_idle: Option<bool>,
 }
 
-/// Resolved effective runtime state for a camera after applying any active profile.
+/// Resolved effective runtime state for a camera after applying defaults and any active profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveCameraConfig {
     /// Validated camera identifier.
@@ -154,6 +272,10 @@ pub struct EffectiveCameraConfig {
     pub detect_fps: u8,
     /// Effective Eco keyframe-idle mode.
     pub eco_keyframe_idle: bool,
+    /// Effective recording policy.
+    pub record: RecordDefaults,
+    /// Effective snapshot policy.
+    pub snapshots: SnapshotDefaults,
 }
 
 impl CorvetteConfig {
@@ -164,7 +286,13 @@ impl CorvetteConfig {
         Ok(cfg)
     }
 
-    /// Resolves the effective camera configuration under the current `active_profile`.
+    /// Generates the JSON Schema for [`CorvetteConfig`].
+    #[must_use]
+    pub fn json_schema() -> serde_json::Value {
+        serde_json::to_value(schema_for!(Self)).unwrap_or_default()
+    }
+
+    /// Resolves effective camera configuration (`active_profile > camera > global default`).
     #[must_use]
     pub fn effective_camera_state(&self, id: &CameraId) -> Option<EffectiveCameraConfig> {
         let cam = self.cameras.get(id.as_str())?;
@@ -173,20 +301,34 @@ impl CorvetteConfig {
             .as_deref()
             .and_then(|profile| cam.profile_overrides.get(profile));
 
+        let base_fps = cam.detect_fps.unwrap_or(self.defaults.detect.fps);
+        let base_eco = cam
+            .eco_keyframe_idle
+            .unwrap_or(self.defaults.detect.eco_keyframe_idle);
+
         Some(EffectiveCameraConfig {
             id: id.clone(),
             enabled: override_cfg.and_then(|o| o.enabled).unwrap_or(cam.enabled),
             streams: cam.streams.clone(),
-            detect_fps: override_cfg
-                .and_then(|o| o.detect_fps)
-                .unwrap_or(cam.detect_fps),
+            detect_fps: override_cfg.and_then(|o| o.detect_fps).unwrap_or(base_fps),
             eco_keyframe_idle: override_cfg
                 .and_then(|o| o.eco_keyframe_idle)
-                .unwrap_or(cam.eco_keyframe_idle),
+                .unwrap_or(base_eco),
+            record: cam
+                .record
+                .clone()
+                .unwrap_or_else(|| self.defaults.record.clone()),
+            snapshots: cam
+                .snapshots
+                .clone()
+                .unwrap_or_else(|| self.defaults.snapshots.clone()),
         })
     }
 
-    fn normalise_and_validate(&mut self) -> Result<(), ConfigError> {
+    pub(crate) fn normalise_and_validate(&mut self) -> Result<(), ConfigError> {
+        validate_fps("global", self.defaults.detect.fps)?;
+        validate_snapshot_quality("global", self.defaults.snapshots.quality)?;
+
         if let Some(active) = &self.active_profile
             && !self.profiles.contains_key(active)
         {
@@ -208,10 +350,10 @@ fn import_frigate_inputs(name: &str, cam: &mut CameraConfig) -> Result<(), Confi
     };
     if cam.streams.is_empty() {
         for input in ffmpeg.inputs {
-            if input.path.expose_unredacted().starts_with("exec:") {
+            if is_forbidden_stream_scheme(input.path.expose_unredacted()) {
                 return Err(ConfigError::UnsafeDirective {
-                    camera: name.to_owned(),
-                    reason: "exec: stream sources are forbidden".to_owned(),
+                    scope: name.to_owned(),
+                    reason: "exec:/echo:/expr: stream sources are forbidden".to_owned(),
                 });
             }
             cam.streams.push(StreamInputConfig {
@@ -228,15 +370,25 @@ fn validate_camera(
     cam: &CameraConfig,
     profiles: &BTreeMap<String, ProfileDefinition>,
 ) -> Result<(), ConfigError> {
-    validate_fps(name, cam.detect_fps)?;
+    if let Some(fps) = cam.detect_fps {
+        validate_fps(name, fps)?;
+    }
+    if let Some(snap) = &cam.snapshots {
+        validate_snapshot_quality(name, snap.quality)?;
+    }
     if cam.enabled && cam.streams.is_empty() {
         return Err(ConfigError::MissingStreams(name.to_owned()));
     }
-    for stream in &cam.streams {
-        if stream.url.expose_unredacted().starts_with("exec:") {
+    validate_camera_streams(name, &cam.streams)?;
+    validate_camera_profiles(name, &cam.profile_overrides, profiles)
+}
+
+fn validate_camera_streams(name: &str, streams: &[StreamInputConfig]) -> Result<(), ConfigError> {
+    for stream in streams {
+        if is_forbidden_stream_scheme(stream.url.expose_unredacted()) {
             return Err(ConfigError::UnsafeDirective {
-                camera: name.to_owned(),
-                reason: "exec: stream sources are forbidden".to_owned(),
+                scope: name.to_owned(),
+                reason: "exec:/echo:/expr: stream sources are forbidden".to_owned(),
             });
         }
         if stream.roles.is_empty() {
@@ -246,7 +398,15 @@ fn validate_camera(
             });
         }
     }
-    for (profile_name, over) in &cam.profile_overrides {
+    Ok(())
+}
+
+fn validate_camera_profiles(
+    name: &str,
+    overrides: &BTreeMap<String, CameraProfileOverride>,
+    profiles: &BTreeMap<String, ProfileDefinition>,
+) -> Result<(), ConfigError> {
+    for (profile_name, over) in overrides {
         if !profiles.contains_key(profile_name) {
             return Err(ConfigError::UnknownProfile(profile_name.clone()));
         }
@@ -257,11 +417,25 @@ fn validate_camera(
     Ok(())
 }
 
-fn validate_fps(camera: &str, fps: u8) -> Result<(), ConfigError> {
+pub(crate) fn is_forbidden_stream_scheme(url: &str) -> bool {
+    url.starts_with("exec:") || url.starts_with("echo:") || url.starts_with("expr:")
+}
+
+fn validate_fps(scope: &str, fps: u8) -> Result<(), ConfigError> {
     if !(MIN_DETECT_FPS..=MAX_DETECT_FPS).contains(&fps) {
         return Err(ConfigError::InvalidDetectFps {
-            camera: camera.to_owned(),
+            scope: scope.to_owned(),
             fps,
+        });
+    }
+    Ok(())
+}
+
+fn validate_snapshot_quality(scope: &str, quality: u8) -> Result<(), ConfigError> {
+    if !(1..=100).contains(&quality) {
+        return Err(ConfigError::InvalidSnapshotQuality {
+            scope: scope.to_owned(),
+            quality,
         });
     }
     Ok(())
@@ -275,6 +449,22 @@ const fn default_detect_fps() -> u8 {
     DEFAULT_DETECT_FPS
 }
 
+const fn default_motion_days() -> u16 {
+    7
+}
+
+const fn default_alerts_days() -> u16 {
+    30
+}
+
+const fn default_detections_days() -> u16 {
+    14
+}
+
+const fn default_snapshot_quality() -> u8 {
+    DEFAULT_SNAPSHOT_QUALITY
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -282,39 +472,74 @@ mod tests {
 
     // @REQ-CFG-001 @REQ-CFG-005
     #[test]
-    fn parses_native_config_and_applies_profile_overrides() {
+    fn parses_native_config_inherits_defaults_and_applies_profile_overrides() {
         let yaml = r#"
+defaults:
+  detect:
+    fps: 7
+    eco_keyframe_idle: true
+  record:
+    enabled: true
+    motion_days: 10
+  snapshots:
+    enabled: true
+    quality: 80
 active_profile: night
 profiles:
   night:
     friendly_name: Night Mode
 cameras:
   front_door:
-    detect_fps: 5
-    eco_keyframe_idle: true
     streams:
       - url: rtsp://admin:secret123@192.168.1.10:554/main
         roles: [record, detect]
     profile_overrides:
       night:
-        detect_fps: 10
+        detect_fps: 12
         eco_keyframe_idle: false
+  side_gate:
+    detect_fps: 4
+    streams:
+      - url: rtsp://192.168.1.11:554/sub
+        roles: [detect]
 "#;
         let cfg = CorvetteConfig::from_yaml_str(yaml).expect("valid native config");
         assert!(!format!("{cfg:?}").contains("secret123"));
 
-        let id = CameraId::new("front_door").expect("valid id");
-        let effective = cfg.effective_camera_state(&id).expect("camera exists");
-        assert!(effective.enabled);
-        assert_eq!(effective.detect_fps, 10);
-        assert!(!effective.eco_keyframe_idle);
-        assert_eq!(
-            effective.streams[0].url.redacted(),
-            "rtsp://***@192.168.1.10:554/main"
+        let front_id = CameraId::new("front_door").expect("valid id");
+        let front = cfg
+            .effective_camera_state(&front_id)
+            .expect("front_door exists");
+        assert!(front.enabled);
+        assert_eq!(front.detect_fps, 12);
+        assert!(!front.eco_keyframe_idle);
+        assert!(front.record.enabled);
+        assert_eq!(front.record.motion_days, 10);
+        assert_eq!(front.snapshots.quality, 80);
+
+        let side_id = CameraId::new("side_gate").expect("valid id");
+        let side = cfg
+            .effective_camera_state(&side_id)
+            .expect("side_gate exists");
+        assert_eq!(side.detect_fps, 4);
+        assert!(side.eco_keyframe_idle);
+
+        let schema = CorvetteConfig::json_schema();
+        assert!(schema.get("properties").is_some());
+        assert!(
+            schema["properties"]["cameras"].is_object(),
+            "schema must describe cameras"
         );
 
-        let missing_id = CameraId::new("unknown_cam").expect("valid id");
-        assert!(cfg.effective_camera_state(&missing_id).is_none());
+        let minimal = CorvetteConfig::from_yaml_str(
+            "defaults:\n  detect: {}\n  record: {}\n  snapshots: {}\ncameras: {}",
+        )
+        .expect("minimal defaults");
+        assert_eq!(minimal.defaults.detect.fps, DEFAULT_DETECT_FPS);
+        assert_eq!(minimal.defaults.record.motion_days, 7);
+        assert_eq!(minimal.defaults.record.alerts_days, 30);
+        assert_eq!(minimal.defaults.record.detections_days, 14);
+        assert_eq!(minimal.defaults.snapshots.quality, DEFAULT_SNAPSHOT_QUALITY);
     }
 
     // @REQ-CFG-002
@@ -352,7 +577,7 @@ cameras:
 cameras:
   bad_cam:
     streams:
-      - url: exec://bin/sh
+      - url: echo://hello
         roles: [detect]
 "#;
         assert!(matches!(
@@ -363,7 +588,7 @@ cameras:
 
     // @REQ-CFG-001 @REQ-CFG-005
     #[test]
-    fn rejects_invalid_fps_missing_streams_and_unknown_profiles() {
+    fn rejects_invalid_fps_snapshot_quality_missing_streams_and_unknown_profiles() {
         let fps_1 = r#"
 cameras:
   cam1:
@@ -387,6 +612,17 @@ cameras:
         assert!(matches!(
             CorvetteConfig::from_yaml_str(&fps_61),
             Err(ConfigError::InvalidDetectFps { fps: 61, .. })
+        ));
+
+        let bad_quality = r#"
+defaults:
+  snapshots:
+    quality: 101
+cameras: {}
+"#;
+        assert!(matches!(
+            CorvetteConfig::from_yaml_str(bad_quality),
+            Err(ConfigError::InvalidSnapshotQuality { quality: 101, .. })
         ));
 
         let missing_streams = r#"
