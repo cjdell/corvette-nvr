@@ -5,6 +5,7 @@ members = [
     "crates/corvette-security",
     "crates/corvette-runtime",
     "crates/corvette-media",
+    "crates/corvette-storage",
     "crates/corvette-config",
     "crates/corvette-reqcheck",
     "bins/corvette-nvr",
@@ -26,6 +27,11 @@ expect_used = "deny"
 [workspace.dependencies]
 thiserror = "2"
 bytes = "1"
+futures-core = "0.3"
+base64 = "0.23"
+url = "2"
+retina = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = "3"
@@ -39,5 +45,6 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 corvette-domain = { version = "0.1.0", path = "crates/corvette-domain" }
 corvette-security = { version = "0.1.0", path = "crates/corvette-security" }
 corvette-runtime = { version = "0.1.0", path = "crates/corvette-runtime" }
+corvette-media = { version = "0.1.0", path = "crates/corvette-media" }
 corvette-config = { version = "0.1.0", path = "crates/corvette-config" }
 corvette-reqcheck = { version = "0.1.0", path = "crates/corvette-reqcheck" }

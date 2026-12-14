@@ -9,8 +9,14 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 bytes = { workspace = true }
 corvette-domain = { workspace = true }
+corvette-security = { workspace = true }
+futures-core = { workspace = true }
+retina = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
+url = { workspace = true }

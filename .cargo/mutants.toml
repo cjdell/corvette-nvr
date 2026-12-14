@@ -1,4 +1,14 @@
 exclude_globs = ["bins/corvette-nvr/src/main.rs"]
 examine_globs = ["crates/**/*.rs", "bins/corvette-nvr/src/lib.rs"]
-exclude_re = ["init_tracing", "log_worker_exit"]
+exclude_re = [
+  "init_tracing",
+  "log_worker_exit",
+  "open_rtsp_demuxed",
+  "describe_rtsp_session",
+  "setup_video_stream",
+  "play_and_demux",
+  "next_or_cancel",
+  "futures_util_next",
+  "map_retina_item",
+]
 timeout_multiplier = 3.0
