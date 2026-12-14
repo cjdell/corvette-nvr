@@ -10,6 +10,7 @@ use corvette_media::{
 
 fn sample_packet(cam: &CameraId, pts: i64) -> Arc<EncodedPacket> {
     Arc::new(EncodedPacket {
+        video: None,
         camera_id: cam.clone(),
         role: StreamRole::Record,
         codec: MediaCodec::H264,

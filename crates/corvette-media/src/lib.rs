@@ -14,7 +14,7 @@ pub use ingest::{
     FileStreamSource, IngestStats, RtspIngestConfig, extract_retina_credentials, run_rtsp_ingest,
     validate_incoming_packet, validate_rtsp_endpoint,
 };
-pub use packet::{EncodedPacket, FramePool, MediaCodec, PooledFrame};
+pub use packet::{EncodedPacket, FramePool, MediaCodec, PooledFrame, VideoStream};
 pub use packet_bus::{BackpressurePolicy, PacketBus, PacketSubscription, PublishReport};
 pub use probe::{
     MAX_FRAME_DIMENSION, MAX_PACKET_PAYLOAD_BYTES, StreamDescriptor, TimestampAligner,

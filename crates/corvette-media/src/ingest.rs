@@ -1,16 +1,20 @@
 //! Native Rust RTSP/RTP (`retina`) and offline stream ingestion into [`PacketBus`].
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use corvette_domain::{CameraId, StreamRole};
 use corvette_security::{RedactedUrl, SsrfPolicy, validate_outbound_host};
 use futures_core::Stream;
 use retina::client::{Credentials, Session, SessionOptions, SetupOptions};
-use retina::codec::CodecItem;
+use retina::codec::{CodecItem, FrameFormat, ParametersRef, VideoFrame, VideoParametersCodec};
 use tokio_util::sync::CancellationToken;
 
-use crate::{EncodedPacket, MAX_PACKET_PAYLOAD_BYTES, MediaCodec, MediaError, PacketBus};
+use crate::{
+    EncodedPacket, MAX_PACKET_PAYLOAD_BYTES, MediaCodec, MediaError, PacketBus, StreamDescriptor,
+    VideoDimensions, VideoStream,
+};
 
 /// Summary of packets and bytes published during an ingestion run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,6 +23,16 @@ pub struct IngestStats {
     pub packets_published: u64,
     /// Total compressed payload bytes published.
     pub bytes_ingested: u64,
+}
+
+impl IngestStats {
+    fn publish(&mut self, bus: &PacketBus, packet: EncodedPacket) {
+        self.bytes_ingested = self
+            .bytes_ingested
+            .saturating_add(packet.payload.len() as u64);
+        self.packets_published = self.packets_published.saturating_add(1);
+        bus.publish(Arc::new(packet));
+    }
 }
 
 /// Configuration for native RTSP/RTP ingestion via `retina`.
@@ -107,10 +121,7 @@ impl FileStreamSource {
         let mut stats = IngestStats::default();
         for pkt in &self.packets {
             validate_incoming_packet(pkt.codec, &pkt.payload, self.max_payload_bytes)?;
-            let len = pkt.payload.len() as u64;
-            let _ = bus.publish(Arc::new(pkt.clone()));
-            stats.packets_published = stats.packets_published.saturating_add(1);
-            stats.bytes_ingested = stats.bytes_ingested.saturating_add(len);
+            stats.publish(bus, pkt.clone());
         }
         Ok(stats)
     }
@@ -122,18 +133,38 @@ pub async fn run_rtsp_ingest(
     bus: Arc<PacketBus>,
     cancel: CancellationToken,
 ) -> Result<IngestStats, MediaError> {
-    let mut demuxed = open_rtsp_demuxed(&cfg.url).await?;
-    let mut stats = IngestStats::default();
-    let max_bytes = effective_max_bytes(cfg.max_payload_bytes);
+    if bus.camera_id() != &cfg.camera_id {
+        return Err(MediaError::InvalidEndpoint(
+            "camera does not match packet bus".into(),
+        ));
+    }
+    let parsed = validate_rtsp_endpoint(&cfg.url)?;
+    let session = describe_rtsp_session(parsed).await?;
+    run_video_session(session, cfg.role, cfg.max_payload_bytes, &bus, &cancel).await
+}
 
-    while let Some(item) = next_or_cancel(&mut demuxed, &cancel).await {
-        let codec_item = item.map_err(|e| MediaError::IngestIo(e.to_string()))?;
-        if let Some(pkt) = map_retina_item(&cfg, codec_item, max_bytes)? {
-            let len = pkt.payload.len() as u64;
-            let _ = bus.publish(Arc::new(pkt));
-            stats.packets_published = stats.packets_published.saturating_add(1);
-            stats.bytes_ingested = stats.bytes_ingested.saturating_add(len);
-        }
+/// Set up the video track of an already described session and publish its frames.
+/// Use `run_rtsp_ingest` for configured URLs so the endpoint policy runs before connection.
+pub async fn run_video_session(
+    mut session: Session<retina::client::Described>,
+    role: StreamRole,
+    max_payload_bytes: usize,
+    bus: &PacketBus,
+    cancel: &CancellationToken,
+) -> Result<IngestStats, MediaError> {
+    setup_video_stream(&mut session).await?;
+    let mut demuxed = play_and_demux(session).await?;
+    let mut stats = IngestStats::default();
+    let mut video = VideoMapper::default();
+    let max_bytes = effective_max_bytes(max_payload_bytes);
+    while let Some(item) = next_or_cancel(&mut demuxed, cancel).await {
+        let CodecItem::VideoFrame(frame) = item.map_err(|e| MediaError::IngestIo(e.to_string()))?
+        else {
+            continue;
+        };
+        let stream = &demuxed.streams()[frame.stream_id()];
+        let packet = video.packet(stream, frame, bus.camera_id(), role, max_bytes)?;
+        stats.publish(bus, packet);
     }
     Ok(stats)
 }
@@ -156,13 +187,6 @@ fn effective_max_bytes(configured: usize) -> usize {
     }
 }
 
-async fn open_rtsp_demuxed(url: &RedactedUrl) -> Result<retina::client::Demuxed, MediaError> {
-    let parsed = validate_rtsp_endpoint(url)?;
-    let mut session = describe_rtsp_session(parsed).await?;
-    setup_video_stream(&mut session).await?;
-    play_and_demux(session).await
-}
-
 async fn describe_rtsp_session(
     parsed: url::Url,
 ) -> Result<Session<retina::client::Described>, MediaError> {
@@ -180,10 +204,13 @@ async fn setup_video_stream(
     session: &mut Session<retina::client::Described>,
 ) -> Result<(), MediaError> {
     let Some(video_idx) = session.streams().iter().position(|s| s.media() == "video") else {
-        return Ok(());
+        return Err(MediaError::MalformedStream("no video track in SDP".into()));
     };
     session
-        .setup(video_idx, SetupOptions::default())
+        .setup(
+            video_idx,
+            SetupOptions::default().frame_format(FrameFormat::MP4),
+        )
         .await
         .map_err(|e| MediaError::IngestIo(format!("RTSP SETUP failed: {e}")))
 }
@@ -205,48 +232,103 @@ async fn futures_util_next(
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *demuxed).poll_next(cx)).await
 }
 
-fn build_ingested_packet(
-    cfg: &RtspIngestConfig,
-    codec: MediaCodec,
-    is_keyframe: bool,
-    payload: Bytes,
-    max_bytes: usize,
-) -> Result<EncodedPacket, MediaError> {
-    validate_incoming_packet(codec, &payload, max_bytes)?;
-    Ok(EncodedPacket {
-        camera_id: cfg.camera_id.clone(),
-        role: cfg.role,
+fn video_descriptor(stream: &retina::client::Stream) -> Result<StreamDescriptor, MediaError> {
+    let Some(ParametersRef::Video(params)) = stream.parameters() else {
+        return Err(MediaError::MalformedStream(
+            "missing video parameters".into(),
+        ));
+    };
+    let codec = match params.codec_params() {
+        VideoParametersCodec::H264 { .. } => MediaCodec::H264,
+        VideoParametersCodec::H265 { .. } => MediaCodec::H265,
+        _ => {
+            return Err(MediaError::MalformedStream(
+                "unsupported video codec".into(),
+            ));
+        }
+    };
+    let (width, height) = params.pixel_dimensions();
+    Ok(StreamDescriptor {
         codec,
-        pts_us: 0,
-        dts_us: 0,
-        is_keyframe,
-        payload,
+        dimensions: Some(VideoDimensions::new(width, height)?),
+        clock_rate: stream.clock_rate_hz(),
+        extradata: Bytes::copy_from_slice(params.extra_data()),
     })
 }
 
-fn map_retina_item(
-    cfg: &RtspIngestConfig,
-    item: CodecItem,
-    max_bytes: usize,
-) -> Result<Option<EncodedPacket>, MediaError> {
-    match item {
-        CodecItem::VideoFrame(frame) => build_ingested_packet(
-            cfg,
-            MediaCodec::H264,
-            false,
-            Bytes::from(frame.into_data()),
-            max_bytes,
-        )
-        .map(Some),
-        CodecItem::AudioFrame(frame) => build_ingested_packet(
-            cfg,
-            MediaCodec::Aac,
-            true,
-            Bytes::copy_from_slice(frame.data()),
-            max_bytes,
-        )
-        .map(Some),
-        _ => Ok(None),
+/// Retina already unwraps the 32-bit RTP clock. Scale the absolute difference
+/// from the first picture, not a succession of rounded frame durations.
+fn relative_us(timestamp: retina::Timestamp, origin: i64) -> Result<i64, MediaError> {
+    let ticks = i128::from(timestamp.timestamp()) - i128::from(origin);
+    crate::probe::ticks_to_us(ticks, timestamp.clock_rate().get())
+        .map_err(|_| MediaError::MalformedStream("video timestamp out of range".into()))
+}
+
+#[derive(Default)]
+struct VideoMapper {
+    video: Option<Arc<VideoStream>>,
+    first_ticks: i64,
+    last_pts_us: i64,
+}
+
+impl VideoMapper {
+    fn packet(
+        &mut self,
+        stream: &retina::client::Stream,
+        frame: VideoFrame,
+        camera_id: &CameraId,
+        role: StreamRole,
+        max_bytes: usize,
+    ) -> Result<EncodedPacket, MediaError> {
+        let timestamp = frame.timestamp();
+        let video = self.parameters(stream, &frame)?;
+        let pts_us = relative_us(timestamp, self.first_ticks)?;
+        // RTP carries presentation time, not a separate DTS. Only accept
+        // decode-order streams until the muxer supports composition offsets.
+        if pts_us < self.last_pts_us {
+            return Err(MediaError::MalformedStream(
+                "reordered video timestamps are unsupported".into(),
+            ));
+        }
+        self.last_pts_us = pts_us;
+        validate_incoming_packet(video.descriptor.codec, frame.data(), max_bytes)?;
+        Ok(EncodedPacket {
+            camera_id: camera_id.clone(),
+            role,
+            codec: video.descriptor.codec,
+            video: Some(video),
+            pts_us,
+            dts_us: pts_us,
+            is_keyframe: frame.is_random_access_point(),
+            payload: Bytes::from(frame.into_data()),
+        })
+    }
+
+    fn parameters(
+        &mut self,
+        stream: &retina::client::Stream,
+        frame: &VideoFrame,
+    ) -> Result<Arc<VideoStream>, MediaError> {
+        let start_unix_us = if let Some(current) = &self.video {
+            if !frame.has_new_parameters() {
+                return Ok(Arc::clone(current));
+            }
+            current.start_unix_us
+        } else {
+            self.first_ticks = frame.timestamp().timestamp();
+            let received = SystemTime::from(frame.start_ctx().received_wall());
+            received
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_micros()).ok())
+                .ok_or_else(|| MediaError::IngestIo("invalid receive time".into()))?
+        };
+        let video = Arc::new(VideoStream {
+            descriptor: video_descriptor(stream)?,
+            start_unix_us,
+        });
+        self.video = Some(Arc::clone(&video));
+        Ok(video)
     }
 }
 
@@ -255,6 +337,17 @@ fn map_retina_item(
 mod tests {
     use super::*;
     use crate::BackpressurePolicy;
+
+    // @REQ-ING-004
+    #[test]
+    fn rescales_unwrapped_ticks_from_the_first_frame_without_rounding_drift() {
+        let rate = std::num::NonZeroU32::new(90_000).expect("rate");
+        let origin = i64::from(u32::MAX);
+        let time = |ticks| retina::Timestamp::new(ticks, rate, 0).expect("timestamp");
+        assert_eq!(relative_us(time(origin + 3003), origin), Ok(33_366));
+        assert_eq!(relative_us(time(origin + 3003 * 30), origin), Ok(1_001_000));
+        assert!(relative_us(time(i64::MAX), origin).is_err());
+    }
 
     // @REQ-ING-001 @REQ-SEC-007
     #[test]
@@ -276,21 +369,8 @@ mod tests {
         assert_eq!(user_only_creds.username, "admin");
         assert_eq!(user_only_creds.password, "");
 
-        let cfg = RtspIngestConfig {
-            camera_id: CameraId::new("porch").expect("valid"),
-            role: StreamRole::Record,
-            url: valid_url,
-            max_payload_bytes: 16,
-        };
-        let built =
-            build_ingested_packet(&cfg, MediaCodec::H264, true, Bytes::from_static(b"idr"), 16)
-                .expect("built");
-        assert_eq!(built.camera_id, cfg.camera_id);
-        assert_eq!(built.role, StreamRole::Record);
-        assert_eq!(built.codec, MediaCodec::H264);
-        assert!(built.is_keyframe);
-        assert_eq!(built.payload.as_ref(), b"idr");
-        assert!(build_ingested_packet(&cfg, MediaCodec::H264, false, Bytes::new(), 16).is_err());
+        let loopback = RedactedUrl::parse("rtsp://127.0.0.1/live").expect("url");
+        assert!(validate_rtsp_endpoint(&loopback).is_err());
 
         let http_url = RedactedUrl::parse("http://192.168.1.50/stream").expect("url");
         assert!(matches!(
@@ -323,6 +403,13 @@ mod tests {
             max_payload_bytes: 0,
         };
         let cancel = CancellationToken::new();
+        let other = Arc::new(PacketBus::new(CameraId::new("other").expect("valid")));
+        assert_eq!(
+            run_rtsp_ingest(cfg.clone(), other, cancel.clone()).await,
+            Err(MediaError::InvalidEndpoint(
+                "camera does not match packet bus".into()
+            ))
+        );
         let err = run_rtsp_ingest(cfg, bus, cancel)
             .await
             .expect_err("ssrf rejected");
@@ -341,6 +428,7 @@ mod tests {
         let ok_src = FileStreamSource::new(
             vec![
                 EncodedPacket {
+                    video: None,
                     camera_id: cam.clone(),
                     role: StreamRole::Record,
                     codec: MediaCodec::H264,
@@ -350,6 +438,7 @@ mod tests {
                     payload: Bytes::from_static(b"idr"),
                 },
                 EncodedPacket {
+                    video: None,
                     camera_id: cam.clone(),
                     role: StreamRole::Audio,
                     codec: MediaCodec::Aac,
@@ -369,6 +458,7 @@ mod tests {
 
         let bad_src = FileStreamSource::new(
             vec![EncodedPacket {
+                video: None,
                 camera_id: cam,
                 role: StreamRole::Record,
                 codec: MediaCodec::H264,

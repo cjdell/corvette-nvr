@@ -46,10 +46,14 @@ pub struct StreamDescriptor {
     pub extradata: Bytes,
 }
 
+pub(crate) fn ticks_to_us(ticks: i128, clock_rate: u32) -> Result<i64, std::num::TryFromIntError> {
+    i64::try_from(ticks * 1_000_000 / i128::from(clock_rate))
+}
+
 /// Converts 32-bit RTP timestamps (with wraparound) into monotonic microsecond timestamps.
 #[derive(Debug, Clone)]
 pub struct TimestampAligner {
-    clock_rate: u64,
+    clock_rate: u32,
     last_rtp: Option<u32>,
     accumulated_ticks: u64,
 }
@@ -63,7 +67,7 @@ impl TimestampAligner {
             ));
         }
         Ok(Self {
-            clock_rate: u64::from(clock_rate),
+            clock_rate,
             last_rtp: None,
             accumulated_ticks: 0,
         })
@@ -80,9 +84,7 @@ impl TimestampAligner {
                 let delta = rtp_ts.wrapping_sub(prev);
                 self.last_rtp = Some(rtp_ts);
                 self.accumulated_ticks = self.accumulated_ticks.saturating_add(u64::from(delta));
-                let us =
-                    (u128::from(self.accumulated_ticks) * 1_000_000) / u128::from(self.clock_rate);
-                i64::try_from(us).unwrap_or(i64::MAX)
+                ticks_to_us(i128::from(self.accumulated_ticks), self.clock_rate).unwrap_or(i64::MAX)
             }
         }
     }

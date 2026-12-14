@@ -6,7 +6,7 @@ use bytes::Bytes;
 use corvette_domain::{CameraId, StreamRole};
 use serde::{Deserialize, Serialize};
 
-use crate::MediaError;
+use crate::{MediaError, StreamDescriptor};
 
 /// Compressed media codec identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,6 +24,15 @@ pub enum MediaCodec {
     Opus,
 }
 
+/// Immutable parameters shared by all frames until a reconnect or format change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoStream {
+    /// Negotiated decoder configuration for these frames, not the latest bus state.
+    pub descriptor: StreamDescriptor,
+    /// Unix time of the first frame received, in microseconds. Add relative PTS for indexing.
+    pub start_unix_us: i64,
+}
+
 /// Immutable compressed media packet shared across recording, restreaming, and live viewers via `Arc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncodedPacket {
@@ -33,7 +42,9 @@ pub struct EncodedPacket {
     pub role: StreamRole,
     /// Elementary stream codec.
     pub codec: MediaCodec,
-    /// Presentation timestamp in microseconds.
+    /// RTSP video configuration and time origin; absent for audio and offline packets.
+    pub video: Option<Arc<VideoStream>>,
+    /// Presentation timestamp in microseconds (relative to stream start for RTSP).
     pub pts_us: i64,
     /// Decoding timestamp in microseconds.
     pub dts_us: i64,

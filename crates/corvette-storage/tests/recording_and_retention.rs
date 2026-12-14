@@ -12,6 +12,7 @@ use corvette_storage::{
 
 fn video_pkt(cam: &CameraId, pts_s: i64, is_keyframe: bool) -> Arc<corvette_media::EncodedPacket> {
     Arc::new(corvette_media::EncodedPacket {
+        video: None,
         camera_id: cam.clone(),
         role: StreamRole::Record,
         codec: MediaCodec::H264,
@@ -110,7 +111,7 @@ fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
         first_bytes[trun_idx + 30],
         first_bytes[trun_idx + 31],
     ]);
-    assert_eq!(sample0_dur, 2_999);
+    assert_eq!(sample0_dur, 90_000);
     assert_eq!(sample1_dur, 90_000);
 
     assert!(
