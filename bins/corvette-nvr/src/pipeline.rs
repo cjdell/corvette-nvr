@@ -260,7 +260,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn drain_then_flush_queued_packets_and_reap_expired_media_during_stall() {
         let dir = tempfile::tempdir().expect("root");
-        let cfg = config("enabled: true, continuous_days: 1");
+        let mut cfg = config("enabled: true, continuous_days: 1");
+        cfg.storage.segment_seconds = 2;
         let cameras = Cameras::prepare(&cfg, dir.path()).expect("prepare");
         assert!(
             Cameras::prepare(&cfg, dir.path()).is_err(),
@@ -281,7 +282,8 @@ mod tests {
                 extradata: vec![1, 66, 0, 10].into(),
             },
         });
-        for pts in [0, 1_000_000] {
+        // A keyframe at 1.5 s must not rotate a two-second segment early.
+        for pts in [0, 1_500_000] {
             bus.publish(Arc::new(EncodedPacket {
                 camera_id: id.clone(),
                 role: StreamRole::Record,
@@ -295,11 +297,16 @@ mod tests {
         }
         input.drain(&sub).await.expect("drain");
         assert!(sub.try_recv().is_none());
+        let root = dir.path().join("recordings");
+        let db = StorageDb::open(&root.join("index.sqlite")).expect("db");
+        assert!(
+            db.list_segments_for_camera(&id)
+                .expect("before target")
+                .is_empty()
+        );
         let hook = &cameras.hooks()[0];
         assert_eq!(hook.name(), "recording");
         hook.flush().await.expect("flush");
-        let root = dir.path().join("recordings");
-        let db = StorageDb::open(&root.join("index.sqlite")).expect("db");
         let rows = db.list_segments_for_camera(&id).expect("segments");
         assert_eq!(rows.len(), 1);
         let file = root.join(&rows[0].relative_path);
