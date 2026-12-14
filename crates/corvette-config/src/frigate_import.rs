@@ -185,6 +185,7 @@ pub fn import_frigate_yaml(
     }
 
     let mut config = CorvetteConfig {
+        storage: Default::default(),
         defaults,
         cameras,
         profiles: raw.profiles,

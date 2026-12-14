@@ -187,3 +187,46 @@ async fn supervisor_reports_timeout_when_worker_ignores_cancellation() {
         .await;
     assert!(summary.timed_out);
 }
+
+struct BlockedFlush;
+impl FlushHook for BlockedFlush {
+    fn name(&self) -> &'static str {
+        "blocked"
+    }
+    fn flush(&self) -> BoxFuture<'static, Result<(), RuntimeError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+// @REQ-FND-001
+#[tokio::test]
+#[allow(clippy::expect_used)]
+async fn blocked_flush_cannot_extend_shutdown_or_hide_completed_hooks() {
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let supervisor = Supervisor::new(
+        SupervisorConfig {
+            backoff: BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(10), 2)
+                .expect("backoff"),
+            shutdown_timeout: Duration::from_millis(20),
+            max_restarts: None,
+        },
+        cancel,
+        Arc::new(StubbornWorker {
+            started: Arc::new(Notify::new()),
+        }),
+        vec![
+            Arc::new(BlockedFlush),
+            Arc::new(CountingFlush {
+                name: "other",
+                should_fail: false,
+                calls: AtomicUsize::new(0),
+            }),
+        ],
+    );
+    let summary = tokio::time::timeout(Duration::from_millis(300), supervisor.run_cameras(vec![]))
+        .await
+        .expect("shutdown bounded");
+    assert!(summary.timed_out);
+    assert_eq!((summary.flushes_succeeded, summary.flushes_failed), (1, 1));
+}

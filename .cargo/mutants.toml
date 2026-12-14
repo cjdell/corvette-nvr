@@ -1,5 +1,5 @@
 exclude_globs = ["bins/corvette-nvr/src/main.rs"]
-examine_globs = ["crates/**/*.rs", "bins/corvette-nvr/src/lib.rs"]
+examine_globs = ["crates/**/*.rs", "bins/corvette-nvr/src/**/*.rs"]
 exclude_re = [
   "init_tracing",
   "log_worker_exit",

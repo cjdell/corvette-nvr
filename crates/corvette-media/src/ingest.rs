@@ -139,7 +139,7 @@ pub async fn run_rtsp_ingest(
         ));
     }
     let parsed = validate_rtsp_endpoint(&cfg.url)?;
-    let session = describe_rtsp_session(parsed).await?;
+    let session = describe_rtsp_session(pin_camera_host(parsed).await?).await?;
     run_video_session(session, cfg.role, cfg.max_payload_bytes, &bus, &cancel).await
 }
 
@@ -187,10 +187,29 @@ fn effective_max_bytes(configured: usize) -> usize {
     }
 }
 
+// Validate the resolved destination and use that exact address for the connection.
+// Retina would otherwise resolve the name again, after validation.
+async fn pin_camera_host(mut url: url::Url) -> Result<url::Url, MediaError> {
+    let blocked = || MediaError::InvalidEndpoint("no permitted RTSP camera address".into());
+    let addr = tokio::net::lookup_host((
+        url.host_str().ok_or_else(blocked)?.trim_matches(['[', ']']),
+        url.port().unwrap_or(554),
+    ))
+    .await
+    .map_err(|_| MediaError::IngestIo("camera name lookup failed".into()))?
+    .find(|addr| corvette_security::validate_ip(addr.ip(), SsrfPolicy::lan_camera()).is_ok())
+    .ok_or_else(blocked)?;
+    url.set_ip_host(addr.ip()).map_err(|_| blocked())?;
+    Ok(url)
+}
+
 async fn describe_rtsp_session(
-    parsed: url::Url,
+    mut parsed: url::Url,
 ) -> Result<Session<retina::client::Described>, MediaError> {
     let creds = extract_retina_credentials(&parsed);
+    let malformed = |_| MediaError::InvalidEndpoint("invalid RTSP URL".into());
+    parsed.set_password(None).map_err(malformed)?;
+    parsed.set_username("").map_err(malformed)?;
     let session_group = Arc::new(retina::client::SessionGroup::default());
     let options = SessionOptions::default()
         .creds(creds)
@@ -337,6 +356,17 @@ impl VideoMapper {
 mod tests {
     use super::*;
     use crate::BackpressurePolicy;
+
+    // @REQ-SEC-007
+    #[tokio::test]
+    async fn resolves_and_pins_camera_addresses_before_connection() {
+        for host in ["localhost", "127.0.0.1", "[::1]", "169.254.169.254"] {
+            let url = url::Url::parse(&format!("rtsp://{host}/video")).expect("url");
+            assert!(pin_camera_host(url).await.is_err());
+        }
+        let url = url::Url::parse("rtsp://192.168.2.1:8554/video").expect("url");
+        assert_eq!(pin_camera_host(url.clone()).await.expect("allowed"), url);
+    }
 
     // @REQ-ING-004
     #[test]

@@ -29,6 +29,9 @@ pub const DEFAULT_SNAPSHOT_QUALITY: u8 = 60;
 /// Configuration parsing and semantic validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// Recording queue or segment duration outside the supported budget.
+    #[error("storage requires queue_packets in 1..=128 and segment_seconds in 1..=60")]
+    StorageLimits,
     /// YAML syntax or deserialisation failure.
     #[error("yaml parse error: {0}")]
     Yaml(#[from] serde_saphyr::Error),
@@ -84,6 +87,9 @@ pub enum ConfigError {
 /// Top-level Corvette NVR configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CorvetteConfig {
+    /// Recorder output and buffer budgets.
+    #[serde(default)]
+    pub storage: StorageConfig,
     /// Global defaults inherited by all cameras unless overridden.
     #[serde(default)]
     pub defaults: GlobalDefaultsConfig,
@@ -96,6 +102,28 @@ pub struct CorvetteConfig {
     /// Currently active profile name, if any.
     #[serde(default)]
     pub active_profile: Option<String>,
+}
+
+/// Recording directory relative to the configuration directory and per-camera budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct StorageConfig {
+    /// Relative subtree holding the index and per-camera files.
+    pub directory: std::path::PathBuf,
+    /// Maximum outstanding packet references per recording input.
+    pub queue_packets: usize,
+    /// Target keyframe-aligned segment length.
+    pub segment_seconds: u32,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            directory: "recordings".into(),
+            queue_packets: 32,
+            segment_seconds: 10,
+        }
+    }
 }
 
 /// Global defaults inherited by cameras.
@@ -337,6 +365,11 @@ impl CorvetteConfig {
     }
 
     pub(crate) fn normalise_and_validate(&mut self) -> Result<(), ConfigError> {
+        if !(1..=128).contains(&self.storage.queue_packets)
+            || !(1..=60).contains(&self.storage.segment_seconds)
+        {
+            return Err(ConfigError::StorageLimits);
+        }
         validate_fps("global", self.defaults.detect.fps)?;
         validate_snapshot_quality("global", self.defaults.snapshots.quality)?;
 
