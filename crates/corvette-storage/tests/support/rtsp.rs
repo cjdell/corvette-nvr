@@ -15,7 +15,7 @@ const IDR: &str = "ZYiEBTyYoAA/vyddeA==";
 const P: &str = "QZo4CXlg";
 const START: u32 = u32::MAX - 20_000;
 
-async fn reply(io: &mut BufReader<TcpStream>, method: &str, headers: &str, body: &str) {
+pub async fn reply(io: &mut BufReader<TcpStream>, method: &str, headers: &str, body: &str) {
     let mut request = String::new();
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(io.read_line(&mut request).await.expect("request"), 0);
@@ -47,11 +47,7 @@ pub const AVC: &[(u32, &str, bool)] = &[
     (7, "QZo4CXiY", true),
 ];
 
-pub async fn camera(
-    listener: &TcpListener,
-    format: String,
-    units: &[(u32, &str, bool)],
-) -> TcpStream {
+pub async fn open(listener: &TcpListener, format: &str) -> BufReader<TcpStream> {
     let (socket, peer) = listener.accept().await.expect("accept camera connection");
     assert_eq!(peer.ip(), listener.local_addr().expect("address").ip());
     let mut io = BufReader::new(socket);
@@ -74,15 +70,33 @@ pub async fn camera(
     .await;
     reply(&mut io, "PLAY", "Session: test\r\n", "").await;
 
+    io
+}
+
+pub fn append_rtp(bytes: &mut Vec<u8>, seq: u16, ticks: u32, marker: bool, nal: &[u8]) {
+    bytes.extend_from_slice(&[b'$', 0]);
+    bytes.extend_from_slice(
+        &u16::try_from(12 + nal.len())
+            .expect("RTP length")
+            .to_be_bytes(),
+    );
+    bytes.extend_from_slice(&[0x80, if marker { 0xe0 } else { 0x60 }]);
+    bytes.extend_from_slice(&seq.to_be_bytes());
+    bytes.extend_from_slice(&START.wrapping_add(ticks).to_be_bytes());
+    bytes.extend_from_slice(&42_u32.to_be_bytes());
+    bytes.extend_from_slice(nal);
+}
+
+pub async fn camera(
+    listener: &TcpListener,
+    format: String,
+    units: &[(u32, &str, bool)],
+) -> TcpStream {
+    let mut io = open(listener, &format).await;
     for (seq, (frame, encoded, marker)) in units.iter().copied().enumerate() {
         let nal = STANDARD.decode(encoded).expect("fixture NAL");
-        let mut bytes = vec![b'$', 0];
-        bytes.extend_from_slice(&(12 + nal.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(&[0x80, if marker { 0xe0 } else { 0x60 }]);
-        bytes.extend_from_slice(&(seq as u16 + 1).to_be_bytes());
-        bytes.extend_from_slice(&START.wrapping_add(frame * 45_000).to_be_bytes());
-        bytes.extend_from_slice(&42_u32.to_be_bytes());
-        bytes.extend_from_slice(&nal);
+        let mut bytes = Vec::new();
+        append_rtp(&mut bytes, seq as u16 + 1, frame * 45_000, marker, &nal);
         io.write_all(&bytes).await.expect("interleaved RTP");
     }
     io.into_inner()

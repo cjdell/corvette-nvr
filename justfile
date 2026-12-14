@@ -24,3 +24,7 @@ mutation:
 # Verify requirements specification and @REQ-* test traceability report
 verify-requirements:
     cargo run --bin corvette-nvr -- verify-requirements docs/requirements .
+
+# Release-only four-camera recording continuity and peak RSS regression gate.
+recording-gate:
+    cargo nextest run --locked --release -p corvette-nvr --test serve --run-ignored only --no-tests fail --no-capture -E 'test(=recording_gate::four_camera_recording_gate)'

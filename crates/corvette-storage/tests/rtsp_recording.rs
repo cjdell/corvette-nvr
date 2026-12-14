@@ -111,17 +111,34 @@ async fn reconnect_resets_media_time_and_separates_identical_formats() {
     fs::remove_dir_all(root).expect("clean up segments");
 }
 
-// @REQ-ING-001 @REQ-ING-004 @REQ-REC-001
+// @REQ-ING-001 @REQ-ING-004 @REQ-REC-001 @REQ-FND-003 @REQ-STR-001
 #[tokio::test]
-async fn real_rtsp_frames_rotate_on_keyframes_and_reconfigure_on_sps_change() {
+async fn real_rtsp_rotates_and_reconfigures_despite_stalled_subscribers() {
     let cam = CameraId::new("fixture").expect("id");
     let bus = PacketBus::new(cam.clone());
+    // Leave all ten queues unread through the complete camera session.
+    let viewers: Vec<_> = (0..10)
+        .map(|_| {
+            bus.subscribe(1, BackpressurePolicy::DropOldest)
+                .expect("viewer")
+        })
+        .collect();
+    let stalled = bus
+        .subscribe(1, BackpressurePolicy::DisconnectSlow)
+        .expect("stalled");
     let before = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .expect("clock");
     let packets = tokio::time::timeout(Duration::from_secs(5), receive(&bus))
         .await
         .expect("camera timeout");
+    assert!(stalled.is_closed());
+    for viewer in viewers {
+        assert_eq!(viewer.dropped_count(), packets.len() as u64 - 1);
+        let newest = viewer.try_recv().expect("latest only");
+        assert!(Arc::ptr_eq(&newest, packets.last().expect("recorded")));
+        assert!(viewer.try_recv().is_none());
+    }
     let first = packets[0].video.as_ref().expect("parameters");
     assert!(first.start_unix_us >= before.as_micros() as i64);
     assert_eq!(first.descriptor.clock_rate, 90_000);
