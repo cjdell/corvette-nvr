@@ -90,6 +90,34 @@ share one RTSP fixture; reconnects and shutdown use the same recording finaliser
 - This is continuous video recording, not live or detect subscribers, audio,
   TLS transport, or a performance guarantee. #19 remains open for representative
   four-camera measurements and dynamic enrichment loading.
+- [Merged as `e8ed071`](https://github.com/luizbon/corvette-nvr/commit/e8ed07101a2efca4d39416bb52572eb59b1da5d9): final 68 tests passed, maximum CRAP 20.01, all 784 viable mutants caught, no timeouts.
+
+**PR 4 — [#107: Four-camera recording gate](https://github.com/luizbon/corvette-nvr/pull/107)**
+
+Partial #19 (REQ-FND-004) and #20 (REQ-FND-005); follow-ups to #16, #18,
+#39, #40 and #62. No closures. [CI checks](https://github.com/luizbon/corvette-nvr/pull/107/checks)
+run preflight and the separate release gate; see the PR for final mutation,
+deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
+
+- `just recording-gate` starts a separate release `serve` process on Unix. The
+  fixture needs a non-loopback IPv4 interface but no external camera or service.
+  Four locally paced streams send synthetic 1280×720 H.264 at 10 fps with a
+  two-second GOP and padded SEI (~2 Mbit/s per camera). This measures compressed
+  recording, not decoding throughput or realistic variable-bitrate bursts.
+- Queue: 32 packets per camera. Segments: 10 seconds. Sample only the NVR's RSS
+  every 100 ms. Report the median from 20 seconds until the first disconnect;
+  require ≥9 samples/s on average over that window. Every reading, including
+  warm-up and reconnects, must be positive and strictly below 50,000,000 bytes.
+  This is a sampled peak, not a guarantee against sub-interval spikes.
+- After 60 seconds, disconnect one camera twice. Require two restarts, SIGTERM
+  flush within five seconds, and every sent frame in order in the right camera's
+  indexed fMP4 payload. The default run checks 2,650 frames in 29 files. For a
+  longer run use `CORVETTE_SOAK_SECONDS=600 just recording-gate` (60–3600 in
+  10-second steps; allow about 1 MB per second of temporary recording space).
+- The storage RTSP test stalls ten drop-oldest subscribers and one disconnecting
+  subscriber while recording. This tests the packet bus, not authenticated live
+  clients. Repeat with live view after #41. #19 still needs model lifecycle and
+  route checks. #20 still needs Criterion benchmarks and hardware profile coverage.
 
 
 ### 1. Prove a recording from the binary
@@ -120,7 +148,7 @@ Start security work after the recording pipeline PRs merge. Live delivery depend
 
 For [#19](https://github.com/luizbon/corvette-nvr/issues/19), begin measuring with PR 3 and repeat after live view. Run a release binary against four repeatable sources in a separate fixture process. Record host, bitrate, GOP interval, buffer limits, warm-up, steady-state RSS and peak RSS. Require **under 50 MB steady-state RSS** with enrichments off, no disabled model allocations or routes and no recording gaps. Run a separate slow-viewer stress case. Automate the regression budget in #20.
 
-The second acceptance criterion of #19 needs hot reload (#33) and real face loading (#73, #76). Test lazy activation with an instrumented loader now, but keep the real-model criterion open or explicitly split it with maintainer approval. Likewise, publish watchdog status to WebSockets in #90 and verify MQTT delivery when #89 lands.
+The second acceptance criterion of #19 needs hot reload (#33) and real face loading (#73, #76). Test lazy activation when the loader exists, but keep the real-model criterion open or explicitly split it with maintainer approval. Likewise, publish watchdog status to WebSockets in #90 and verify MQTT delivery when #89 lands.
 
 ## After M1
 

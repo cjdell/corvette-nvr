@@ -5,7 +5,7 @@
 #[path = "../../../crates/corvette-storage/tests/support/rtsp.rs"]
 mod rtsp;
 use corvette_domain::CameraId;
-use corvette_storage::StorageDb;
+use corvette_storage::{RecordingSegment, StorageDb};
 use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::path::Path;
@@ -74,6 +74,18 @@ async fn listener() -> TcpListener {
         .expect("bind")
 }
 
+fn recorded_payload(dir: &Path, cam: &CameraId, row: &RecordingSegment) -> Vec<u8> {
+    assert_eq!(&row.camera_id, cam);
+    assert!(row.start_time_s > 1_600_000_000 && row.end_time_s > row.start_time_s);
+    let mut media = fs::read(dir.join(&row.relative_path)).expect("recording");
+    assert_eq!(media.len() as u64, row.segment_size_bytes);
+    let boxes = corvette_media::parse_top_level_boxes(&media).expect("mp4");
+    let (kind, len) = *boxes.last().expect("media");
+    assert_eq!(&kind, b"mdat");
+    media.drain(..media.len() - len + 8);
+    media
+}
+
 async fn recorded(dir: &Path, cam: &str, count: usize) {
     let db = StorageDb::open(&dir.join("index.sqlite")).expect("reopen");
     let cam = CameraId::new(cam).expect("id");
@@ -81,19 +93,8 @@ async fn recorded(dir: &Path, cam: &str, count: usize) {
         let rows = db.list_segments_for_camera(&cam).expect("rows");
         if rows.len() >= count {
             assert_eq!(rows.len(), count);
-            for row in rows {
-                assert_eq!(row.camera_id, cam);
-                assert!(row.start_time_s > 1_600_000_000 && row.end_time_s > row.start_time_s);
-                let media = fs::read(dir.join(row.relative_path)).expect("recording");
-                assert_eq!(media.len() as u64, row.segment_size_bytes);
-                assert_eq!(
-                    corvette_media::parse_top_level_boxes(&media)
-                        .expect("mp4")
-                        .last()
-                        .expect("data")
-                        .0,
-                    *b"mdat"
-                );
+            for row in &rows {
+                assert!(!recorded_payload(dir, &cam, row).is_empty());
             }
             return;
         }
@@ -228,3 +229,6 @@ async fn final_write_failure_is_not_a_clean_shutdown() {
     .await
     .expect("bounded failed shutdown");
 }
+
+#[path = "serve/recording_gate.rs"]
+mod recording_gate;

@@ -175,6 +175,7 @@ dependencies = [
  "corvette-storage",
  "rustix",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tokio-util",

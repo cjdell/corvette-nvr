@@ -21,3 +21,15 @@ jobs:
         with:
           tool: cargo-llvm-cov,cargo-nextest,cargo-deny
       - run: just preflight
+
+  recording-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: extractions/setup-just@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: just recording-gate
