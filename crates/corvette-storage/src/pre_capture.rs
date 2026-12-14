@@ -118,6 +118,7 @@ mod tests {
 
     fn pkt(cam: &CameraId, pts_s: i64, key: bool) -> Arc<EncodedPacket> {
         Arc::new(EncodedPacket {
+            video: None,
             camera_id: cam.clone(),
             role: StreamRole::Record,
             codec: MediaCodec::H264,

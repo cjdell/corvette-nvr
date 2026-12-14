@@ -17,9 +17,9 @@ preflight:
 crap:
     python3 scripts/check_crap.py
 
-# Execute mutation testing across the workspace to verify assertion quality
+# Run dependent suites too: storage exercises media through real RTSP sessions.
 mutation:
-    cargo mutants --workspace --jobs 4
+    cargo mutants --workspace --test-workspace true --jobs 4
 
 # Verify requirements specification and @REQ-* test traceability report
 verify-requirements:

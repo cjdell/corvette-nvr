@@ -222,6 +222,7 @@ mod tests {
         assert!(!sub.is_closed());
 
         let pkt = Arc::new(EncodedPacket {
+            video: None,
             camera_id: cam,
             role: StreamRole::Record,
             codec: MediaCodec::H264,

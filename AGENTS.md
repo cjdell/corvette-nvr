@@ -1,0 +1,97 @@
+# Corvette NVR contributor guide
+
+Corvette NVR is a Rust 2024 workspace targeting a single NVR binary. Use the root
+`Cargo.toml` for current workspace members. `docs/architecture.md` also describes
+planned crates and features; check the code before assuming they exist.
+
+## Where to work
+
+- `bins/corvette-nvr/src/lib.rs` dispatches CLI commands through `run` with injectable
+  output streams. Keep `main.rs` thin.
+- `crates/corvette-domain` owns shared types and hardware tiers. Keep it free of I/O.
+- `corvette-config` handles YAML, schema, secret interpolation and Frigate imports.
+  `corvette-security` owns credential wrappers, path confinement and SSRF policy.
+- `corvette-runtime` handles host probing, runtime profiles and camera supervision.
+- `corvette-media` handles RTSP ingest, packet distribution, probing and fMP4 muxing.
+  `corvette-storage` owns pre-capture, recording, SQLite and retention.
+- `corvette-reqcheck` validates requirement documents, the matrix and test tags.
+
+## Changing behaviour
+
+1. Find the relevant acceptance criteria in `docs/requirements/`. When editing
+   requirements, follow the Markdown schema in `docs/requirements/README.md` and
+   keep `traceability-matrix.md` in sync with the requirement IDs.
+2. Add or update a unit test or a crate-level integration test under `tests/`.
+   Put the matching ID directly above the test (e.g. `// @REQ-REC-001`). Only tag
+   behaviour the test asserts. The scanner checks IDs, not assertion coverage.
+3. Run the affected crate's tests and `just verify-requirements` from the root.
+
+## Implementation constraints
+
+- Inherit workspace dependencies and lints. Avoid `unsafe`, `unwrap()` and `expect()`
+  in production. Keep any test-only lint allowances local to the test.
+- Use `SecretValue` and `RedactedUrl`. Never include credentials in errors, logs
+  or debug output. Reuse the path and outbound-host guards for untrusted input.
+  Do not execute shell commands or user-provided media CLI flags in the NVR.
+- Share `Arc<EncodedPacket>` over bounded channels. Keep recording independent
+  of slow consumers and avoid decoding or transcoding the recording stream.
+- Preserve support for older CPUs: detect acceleration at runtime and keep a
+  fallback that does not require AVX2.
+
+## Checks
+
+- `cargo test -p corvette-media` — focused example; substitute the affected package.
+- `just preflight` — CI checks: formatting, Clippy with warnings denied, nextest,
+  doctests, cargo-deny, requirements verification and the per-function CRAP ≤ 30 gate.
+- `just crap` — run the coverage-based gate alone. `just mutation` runs the
+  separate mutation suite with `cargo-mutants`.
+
+Preflight uses stable Rust with rustfmt, Clippy and `llvm-tools-preview`, plus
+`just`, Python 3, `cargo-nextest`, `cargo-deny` and `cargo-llvm-cov`. See
+`.github/workflows/ci.yml` for CI setup and `justfile` for exact commands.
+
+## Uncle Bob mode (UB-mode)
+
+Use Uncle Bob's engineering principles and gate logic only. Do not install,
+invoke or require UB-mode tools. Use the repository's own checks to collect
+verification evidence; the commands above are project tooling, not UB-mode.
+
+- Work in small red–green–refactor steps: write a failing behavioural test,
+  make it pass with the simplest change, then improve the design with tests green.
+- Give functions one responsibility and intention-revealing names. Keep policy
+  separate from I/O. Prefer simple code over speculative abstractions.
+- Remove duplicated decisions and rules, not just similar-looking lines. Keep
+  independent behaviours separate when they change for different reasons.
+
+## Required GitHub PR workflow
+
+Work on **one PR at a time**. Do not start the next PR until the current one
+has passed every gate and GitHub confirms it was merged.
+
+1. Start a focused branch from up-to-date `main`. Identify the GitHub issues,
+   requirement IDs and acceptance criteria in scope. Track the PR number/link,
+   issue numbers, gate results and merge status in `docs/implementation-plan.md`.
+2. Run focused tests and the repository preflight. Verify these three outcomes
+   on the exact commit proposed for merge and record evidence for each:
+   - **CRAP:** every function scores ≤ 30. Reduce branching or test uncovered
+     behaviour rather than suppressing the score.
+   - **Mutation:** zero surviving mutants and no timeouts. Strengthen assertions
+     so a change in observable behaviour causes a test failure.
+   - **Deduplication:** compare the diff with the base branch and existing code.
+     Resolve new duplication of the same business rule or algorithm. Document
+     what was reviewed and why any similar code represents distinct behaviour.
+3. Push the branch to GitHub and open a PR targeting `main`. In the PR body,
+   map each issue to its acceptance tests. Use `Closes #N` only for fully
+   resolved issues; use `Refs #N` for partial work or follow-ups to closed
+   issues. Record remaining work and link the PR from the relevant issues.
+4. Watch GitHub CI with `gh pr checks <number> --watch`. Verify all required
+   checks passed on the latest head SHA. Green preflight alone is insufficient:
+   for any gate not covered by CI, run it locally on that SHA and attach the
+   results to the PR. A missing, skipped, cancelled or timed-out gate is not a
+   pass. Fix failures on the same branch, push and recheck the new head. Never
+   bypass protections or weaken a gate to get a green build.
+5. Once CI, all three gates and required reviews pass, merge the tested head
+   (`gh pr merge <number> --squash --match-head-commit <sha>`). Confirm the PR
+   is `MERGED`, verify issue closures and record the merge commit and outstanding
+   issues. Sync local `main` before starting the next PR. If blocked, report
+   the PR, affected issues and blocker, and stop rather than moving ahead.
