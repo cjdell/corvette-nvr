@@ -28,7 +28,15 @@ Snapshot: 2026-12-15, `main` at `d7f5602`. The [GitHub backlog](https://github.c
 
 ## M1: delivery order
 
-**PR 1 — implemented locally.** Run `cargo test -p corvette-storage --test rtsp_recording`.
+**PR 1 — [#104: RTSP frame metadata](https://github.com/luizbon/corvette-nvr/pull/104)**
+(follow-ups to #35 / REQ-ING-001, #38 / REQ-ING-004 and #62 / REQ-REC-001; no new closures).
+Local preflight: 49 tests passed, maximum CRAP 20.01/30. Deduplication review
+consolidated packet accounting and media clock conversion. See the
+[PR record](https://github.com/luizbon/corvette-nvr/pull/104) for final-head
+mutation results, [CI checks](https://github.com/luizbon/corvette-nvr/pull/104/checks),
+merge status and resulting commit.
+
+Run `cargo test -p corvette-storage --test rtsp_recording`.
 The [loopback fixture](../crates/corvette-storage/tests/rtsp_recording.rs) exercises
 RTSP setup, RTP wraparound, H.264 demux, packet delivery, segment rotation, an
 in-band resolution change and a fresh connection. Independent playback checks
