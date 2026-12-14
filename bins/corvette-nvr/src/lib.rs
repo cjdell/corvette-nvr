@@ -7,13 +7,18 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use corvette_config::{CorvetteConfig, import_frigate_yaml};
-use corvette_domain::{CameraId, HardwareTier};
+mod pipeline;
+mod recording;
+use corvette_config::{
+    CompositeSecretResolver, CorvetteConfig, EnvSecretResolver, FileSecretResolver,
+    import_frigate_yaml,
+};
+use corvette_domain::HardwareTier;
 use corvette_reqcheck::verify_workspace;
-use corvette_runtime::supervisor::BoxFuture;
+
 use corvette_runtime::{
-    BackoffPolicy, CameraWorker, RuntimeError, RuntimeProfile, Supervisor, SupervisorConfig,
-    init_tracing, probe_host_capabilities,
+    BackoffPolicy, RuntimeProfile, Supervisor, SupervisorConfig, init_tracing,
+    probe_host_capabilities,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -175,19 +180,18 @@ fn print_config_summary<W: Write>(cfg: &CorvetteConfig, out: &mut W) {
     }
 }
 
-struct StandbyCameraWorker;
-
-impl CameraWorker for StandbyCameraWorker {
-    fn run(
-        &self,
-        _camera_id: CameraId,
-        cancel: CancellationToken,
-    ) -> BoxFuture<'static, Result<(), RuntimeError>> {
-        Box::pin(async move {
-            cancel.cancelled().await;
-            Ok(())
-        })
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
     }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 fn cmd_serve<W1: Write, W2: Write>(args: &[String], out: &mut W1, err: &mut W2) -> ExitCode {
@@ -215,10 +219,23 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
             return ExitCode::FAILURE;
         }
     };
-    let cfg = match CorvetteConfig::from_yaml_str(&yaml) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            let _ = writeln!(err, "Config validation failed: {e}");
+    let resolver = CompositeSecretResolver::new(
+        Some(FileSecretResolver::new("/run/secrets")),
+        EnvSecretResolver,
+    );
+    let Ok(resolved) = CorvetteConfig::from_yaml_template(&yaml, &resolver) else {
+        // Parser diagnostics can contain fragments of expanded secret values.
+        let _ = writeln!(err, "Config validation or secret resolution failed");
+        return ExitCode::FAILURE;
+    };
+    let base = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let worker = match pipeline::Cameras::prepare(&resolved.config, base) {
+        Ok(worker) => worker,
+        Err(reason) => {
+            let _ = writeln!(err, "Cannot start recording: {reason}");
             return ExitCode::FAILURE;
         }
     };
@@ -241,13 +258,8 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         return ExitCode::FAILURE;
     };
 
-    let cameras: Vec<CameraId> = cfg
-        .cameras
-        .iter()
-        .filter(|(_, cam)| cam.enabled)
-        .filter_map(|(name, _)| CameraId::new(name).ok())
-        .collect();
-
+    let cameras = worker.ids();
+    let hooks = worker.hooks();
     let supervisor = Supervisor::new(
         SupervisorConfig {
             backoff,
@@ -255,25 +267,34 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
             max_restarts: None,
         },
         cancel,
-        Arc::new(StandbyCameraWorker),
-        Vec::new(),
+        Arc::new(worker),
+        hooks,
     );
 
     let summary = rt.block_on(async move {
         if let Some(sig) = signal_hook {
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                let _ = shutdown_signal().await;
                 sig.cancel();
             });
         }
         supervisor.run_cameras(cameras).await
     });
 
+    rt.shutdown_background();
     let _ = writeln!(
         out,
         "Supervisor stopped: {} cameras, {} restarts, timed_out={}",
         summary.cameras_started, summary.total_restarts, summary.timed_out
     );
+    if summary.timed_out || summary.flushes_failed != 0 {
+        let _ = writeln!(
+            err,
+            "Shutdown incomplete: {} failed flushes",
+            summary.flushes_failed
+        );
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 

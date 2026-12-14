@@ -29,6 +29,42 @@ Corvette NVR is engineered to run reliably on **10+ year-old legacy hardware** (
 
 ---
 
+## Record an RTSP camera
+
+Save a `config.yml` beside the directory where you want recordings. Replace the
+example LAN address and stream path. Supply `CORVETTE_CAMERA_PASSWORD` through
+the environment or a file of that name under `/run/secrets`.
+
+```yaml
+storage:
+  directory: recordings
+  queue_packets: 32
+  segment_seconds: 10
+cameras:
+  driveway:
+    record: {enabled: true, continuous_days: 3}
+    streams:
+      - url: 'rtsp://camera:${CORVETTE_CAMERA_PASSWORD}@192.168.1.20:554/stream1'
+        roles: [record]
+```
+
+```bash
+cargo run --release --bin corvette-nvr -- serve config.yml
+```
+
+Use a trusted network: this version records video over plain RTSP/TCP, not
+RTSPS. Use H.264 or H.265 without reordered frames. No external media process is
+required. Recording needs one distinct `record` URL per enabled camera and
+positive continuous retention. Detect-only streams stay idle. No web listener
+or analytics starts with this command.
+
+`storage` is optional; the example shows the defaults. Use a directory beneath
+the config directory, 1–128 queued packets per camera and a target of 1–60
+seconds per segment. An exclusive writer stores fMP4 files per camera and a
+shared `index.sqlite` there. Unprotected footage expires by policy; on Unix,
+free space below 256 MiB also triggers emergency cleanup towards 512 MiB free.
+Stop with Ctrl-C or SIGTERM on Unix. A timed-out or failed flush exits nonzero.
+
 ## Quickstart Developer Commands
 
 ```bash

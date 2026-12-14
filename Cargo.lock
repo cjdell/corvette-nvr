@@ -165,13 +165,20 @@ dependencies = [
 name = "corvette-nvr"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "corvette-config",
  "corvette-domain",
+ "corvette-media",
  "corvette-reqcheck",
  "corvette-runtime",
+ "corvette-security",
+ "corvette-storage",
+ "rustix",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]

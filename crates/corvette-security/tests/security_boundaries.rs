@@ -42,7 +42,7 @@ fn workspace_enforces_no_unsafe_and_supply_chain_policies() {
 
     let forbidden_block = concat!("unsafe", " {");
     let forbidden_fn = concat!("unsafe", " fn ");
-    let forbidden_cmd = concat!("Command", "::new(");
+
     for file in rs_files {
         if file.ends_with("security_boundaries.rs") {
             continue;
@@ -54,7 +54,7 @@ fn workspace_enforces_no_unsafe_and_supply_chain_policies() {
             file.display()
         );
         assert!(
-            !content.contains(forbidden_cmd),
+            !has_process_launch(&file, &content),
             "unexpected shell/process execution in {}",
             file.display()
         );
@@ -65,4 +65,33 @@ fn workspace_enforces_no_unsafe_and_supply_chain_policies() {
 #[test]
 fn zero_shell_execution_policy_holds() {
     workspace_enforces_no_unsafe_and_supply_chain_policies();
+}
+
+// The binary integration fixture needs to signal a real child process. Allow only
+// Cargo's compile-time path to this workspace binary in that one test. Never allow
+// a shell, a user-selected command, or any process launch from production code.
+fn has_process_launch(file: &Path, source: &str) -> bool {
+    let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut calls = compact.split("Command::new(").skip(1);
+    if file.ends_with("bins/corvette-nvr/tests/serve.rs") {
+        return calls.any(|args| !args.starts_with(r#"env!("CARGO_BIN_EXE_corvette-nvr"))"#));
+    }
+    calls.next().is_some()
+}
+
+// @REQ-SEC-007
+#[test]
+fn binary_fixture_permission_does_not_allow_other_processes() {
+    let test = Path::new("bins/corvette-nvr/tests/serve.rs");
+    let run = r#"Command::new(env!("CARGO_BIN_EXE_corvette-nvr"))"#;
+    assert!(!has_process_launch(test, run));
+    assert!(has_process_launch(
+        Path::new("bins/corvette-nvr/src/lib.rs"),
+        run
+    ));
+    assert!(has_process_launch(
+        test,
+        &format!("{run}; Command :: new (path)")
+    ));
+    assert!(has_process_launch(test, r#"Command::new("sh")"#));
 }

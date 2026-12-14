@@ -67,7 +67,30 @@ for the tested SHA, CRAP, mutation, deduplication and [CI checks](https://github
   Existing rows keep their enrichment and protection flags. File-only recovery
   cannot recreate uncommitted analytics or protection flags, repair corrupt media,
   or infer metadata for legacy files. It is not a bitstream integrity check.
-- PR 3 still needs to invoke these APIs from `serve` and schedule retention.
+- [Merged as `449cddf`](https://github.com/luizbon/corvette-nvr/commit/449cddf856be5f1c00e47a220bd8c6c163455af8): 58 tests passed, maximum CRAP 20.01, all 739 viable mutants caught, no timeouts.
+
+**PR 3 — [#106: Record from `serve`](https://github.com/luizbon/corvette-nvr/pull/106)**
+
+Follow-ups to #16 (REQ-FND-001), #18 (REQ-FND-003), #27 (REQ-SEC-007),
+#32 (REQ-CFG-003), #39 (REQ-ING-005), #40 (REQ-STR-001), #62 (REQ-REC-001)
+and #63 (REQ-REC-002). No new closures. See the [PR gate and merge record](https://github.com/luizbon/corvette-nvr/pull/106)
+and [CI checks](https://github.com/luizbon/corvette-nvr/pull/106/checks) for the final head and results.
+Local preflight: 67 tests passed, maximum CRAP 20.01. The binary and storage tests
+share one RTSP fixture; reconnects and shutdown use the same recording finaliser.
+
+- [Run the recorder](../README.md#record-an-rtsp-camera). The supervisor owns
+  restart backoff and one five-second shutdown deadline. The binary owns
+  source selection, exclusive startup recovery, bounded recording subscriptions,
+  blocking disk operations, watchdog transitions and retention.
+- Run `cargo test -p corvette-nvr -p corvette-runtime`. The Unix binary tests
+  require a non-loopback IPv4 interface. They serve synthetic video on that host,
+  force a disconnect, reopen a missing index, deliver both signals, obstruct a
+  final write and check the exit status. A virtual-clock test covers a stalled
+  input and retention. No external RTSP service or physical camera is required.
+- This is continuous video recording, not live or detect subscribers, audio,
+  TLS transport, or a performance guarantee. #19 remains open for representative
+  four-camera measurements and dynamic enrichment loading.
+
 
 ### 1. Prove a recording from the binary
 

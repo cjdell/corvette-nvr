@@ -5,7 +5,6 @@ use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use corvette_domain::{CameraId, StreamRole};
 use corvette_media::{
     BackpressurePolicy, EncodedPacket, MediaCodec, PacketBus, VideoDimensions,
@@ -13,48 +12,11 @@ use corvette_media::{
 };
 use corvette_storage::{RecorderConfig, SegmentRecorder};
 use retina::client::{Session, SessionOptions};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-// Two frames of synthetic black video, libx264 constrained baseline at 2 fps.
-// SPS, PPS and slices are carried individually per RFC 6184, without Annex B prefixes.
-const SPS: &str = "Z0LACtkJbARAAAADAEAAAAMBA8SJkg==";
-const PPS: &str = "aMuDyyA=";
-const IDR: &str = "ZYiEBTyYoAA/vyddeA==";
-const P: &str = "QZo4CXlg";
-const START: u32 = u32::MAX - 20_000;
-
-async fn reply(io: &mut BufReader<TcpStream>, method: &str, headers: &str, body: &str) {
-    let mut request = String::new();
-    while !request.ends_with("\r\n\r\n") {
-        assert_ne!(io.read_line(&mut request).await.expect("request"), 0);
-    }
-    assert!(request.starts_with(method), "{request}");
-    let seq = request
-        .lines()
-        .find_map(|l| l.strip_prefix("CSeq: "))
-        .expect("CSeq");
-    let response = format!(
-        "RTSP/1.0 200 OK\r\nCSeq: {seq}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    io.write_all(response.as_bytes()).await.expect("reply");
-}
-
-// Change resolution from 32x32 to 64x32 at the fourth GOP.
-const AVC: &[(u32, &str, bool)] = &[
-    (0, IDR, true),
-    (1, P, true),
-    (2, IDR, true),
-    (3, P, true),
-    (4, IDR, true),
-    (5, P, true),
-    (6, "Z0LACtkEWwEQAAADABAAAAMAQPEiZIA=", false),
-    (6, PPS, false),
-    (6, "ZYiEBTyYoAA/vycnJ11114A=", true),
-    (7, "QZo4CXiY", true),
-];
+#[path = "support/rtsp.rs"]
+mod rtsp;
 
 // Synthetic black frames, libx265 at 2 fps, no B-frames.
 const HEVC: &[(u32, &str, bool)] = &[
@@ -62,49 +24,8 @@ const HEVC: &[(u32, &str, bool)] = &[
     (1, "AgHQCX4QxvD0UnE=", true),
 ];
 
-async fn camera(listener: TcpListener, format: String, units: &[(u32, &str, bool)]) {
-    let (socket, _) = listener.accept().await.expect("accept camera connection");
-    let mut io = BufReader::new(socket);
-    let sdp = format!(
-        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {format}\r\na=control:track1\r\n"
-    );
-    reply(
-        &mut io,
-        "DESCRIBE",
-        "Content-Type: application/sdp\r\n",
-        &sdp,
-    )
-    .await;
-    reply(
-        &mut io,
-        "SETUP",
-        "Session: test\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",
-        "",
-    )
-    .await;
-    reply(&mut io, "PLAY", "Session: test\r\n", "").await;
-
-    for (seq, (frame, encoded, marker)) in units.iter().copied().enumerate() {
-        let nal = STANDARD.decode(encoded).expect("fixture NAL");
-        let mut bytes = vec![b'$', 0];
-        bytes.extend_from_slice(&(12 + nal.len() as u16).to_be_bytes());
-        bytes.extend_from_slice(&[0x80, if marker { 0xe0 } else { 0x60 }]);
-        bytes.extend_from_slice(&(seq as u16 + 1).to_be_bytes());
-        bytes.extend_from_slice(&START.wrapping_add(frame * 45_000).to_be_bytes());
-        bytes.extend_from_slice(&42_u32.to_be_bytes());
-        bytes.extend_from_slice(&nal);
-        io.write_all(&bytes).await.expect("interleaved RTP");
-    }
-    io.shutdown().await.expect("end of video");
-}
-
 async fn receive(bus: &PacketBus) -> Vec<Arc<EncodedPacket>> {
-    receive_format(
-        bus,
-        format!("H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets={SPS},{PPS}"),
-        AVC,
-    )
-    .await
+    receive_format(bus, rtsp::h264(), rtsp::AVC).await
 }
 
 async fn receive_format(
@@ -114,7 +35,9 @@ async fn receive_format(
 ) -> Vec<Arc<EncodedPacket>> {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind camera");
     let url = format!("rtsp://{}/video/", listener.local_addr().expect("address"));
-    let server = tokio::spawn(camera(listener, format, units));
+    let server = tokio::spawn(async move {
+        drop(rtsp::camera(&listener, format, units).await);
+    });
     // Inject the described session rather than relaxing the NVR's loopback policy.
     let session = Session::describe(url.parse().expect("URL"), SessionOptions::default())
         .await

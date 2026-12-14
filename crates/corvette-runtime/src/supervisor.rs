@@ -8,6 +8,7 @@ use std::time::Duration;
 use corvette_domain::CameraId;
 use thiserror::Error;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -90,7 +91,7 @@ pub trait FlushHook: Send + Sync + 'static {
 pub struct SupervisorConfig {
     /// Restart delay policy on worker failure or panic.
     pub backoff: BackoffPolicy,
-    /// Maximum time to wait for camera tasks to drain after cancellation.
+    /// Shared deadline for draining camera tasks and flushing storage after cancellation.
     pub shutdown_timeout: Duration,
     /// Optional cap on restarts per camera (`None` = unlimited).
     pub max_restarts: Option<u32>,
@@ -107,7 +108,7 @@ pub struct SupervisorSummary {
     pub flushes_succeeded: usize,
     /// Number of flush hooks that failed on shutdown.
     pub flushes_failed: usize,
-    /// Whether any camera task exceeded `shutdown_timeout`.
+    /// Whether the camera drain or any flush exceeded `shutdown_timeout`.
     pub timed_out: bool,
 }
 
@@ -151,16 +152,17 @@ impl Supervisor {
         self.root_cancel.cancelled().await;
         info!(cameras = cameras_started, "supervisor shutdown initiated");
 
-        let (total_restarts, timed_out) =
-            drain_camera_tasks(&mut join_set, self.config.shutdown_timeout).await;
-        let (flushes_succeeded, flushes_failed) = run_flush_hooks(&self.flush_hooks).await;
+        let deadline = Instant::now() + self.config.shutdown_timeout;
+        let (total_restarts, drain_timeout) = drain_camera_tasks(&mut join_set, deadline).await;
+        let (flushes_succeeded, flushes_failed, flush_timeout) =
+            run_flush_hooks(&self.flush_hooks, deadline).await;
 
         SupervisorSummary {
             cameras_started,
             total_restarts,
             flushes_succeeded,
             flushes_failed,
-            timed_out,
+            timed_out: drain_timeout || flush_timeout,
         }
     }
 }
@@ -218,9 +220,9 @@ fn log_worker_exit(
     }
 }
 
-async fn drain_camera_tasks(join_set: &mut JoinSet<u32>, timeout: Duration) -> (u32, bool) {
+async fn drain_camera_tasks(join_set: &mut JoinSet<u32>, deadline: Instant) -> (u32, bool) {
     let mut total_restarts: u32 = 0;
-    let deadline = tokio::time::sleep(timeout);
+    let deadline = tokio::time::sleep_until(deadline);
     tokio::pin!(deadline);
 
     loop {
@@ -240,25 +242,38 @@ async fn drain_camera_tasks(join_set: &mut JoinSet<u32>, timeout: Duration) -> (
     }
 }
 
-async fn run_flush_hooks(hooks: &[Arc<dyn FlushHook>]) -> (usize, usize) {
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
+async fn run_flush_hooks(hooks: &[Arc<dyn FlushHook>], deadline: Instant) -> (usize, usize, bool) {
+    let mut tasks = JoinSet::new();
     for hook in hooks {
-        match hook.flush().await {
-            Ok(()) => succeeded += 1,
-            Err(err) => {
-                failed += 1;
+        let hook = Arc::clone(hook);
+        tasks.spawn(async move {
+            hook.flush().await.inspect_err(|err| {
                 error!(hook = hook.name(), error = %err, "shutdown flush hook failed");
-            }
+            })
+        });
+    }
+    let mut succeeded = 0;
+    let mut failed = 0;
+    loop {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(Ok(Ok(())))) => succeeded += 1,
+            Ok(Some(_)) => failed += 1,
+            Ok(None) => return (succeeded, failed, false),
+            Err(_) => return (succeeded, failed + tasks.len(), true),
         }
     }
-    (succeeded, failed)
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    // @REQ-FND-001
+    #[tokio::test]
+    async fn no_flush_hooks_complete_even_at_the_shutdown_deadline() {
+        assert_eq!(run_flush_hooks(&[], Instant::now()).await, (0, 0, false));
+    }
 
     // @REQ-FND-001
     #[test]

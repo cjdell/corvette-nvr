@@ -25,6 +25,8 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
+rustix = "1"
+corvette-storage = { version = "0.1.0", path = "crates/corvette-storage" }
 thiserror = "2"
 tempfile = { version = "3", default-features = false }
 bytes = "1"
