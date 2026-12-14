@@ -119,6 +119,14 @@ impl StorageDb {
         &self,
         segments: &[NewRecordingSegment],
     ) -> Result<usize, StorageError> {
+        self.write_batch(segments, false)
+    }
+
+    pub(crate) fn write_batch(
+        &self,
+        segments: &[NewRecordingSegment],
+        recover: bool,
+    ) -> Result<usize, StorageError> {
         if segments.is_empty() {
             return Ok(0);
         }
@@ -129,15 +137,20 @@ impl StorageDb {
         let tx = conn.transaction()?;
         let mut inserted = 0usize;
         {
-            let mut stmt = tx.prepare_cached(
+            let mut sql = String::from(
                 "INSERT INTO recording_segments (
                     camera_id, relative_path, start_time_s, end_time_s,
                     motion_count, object_count, has_alert, has_detection,
                     segment_size_bytes, protected
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
+            );
+            if recover {
+                // A restart must never overwrite enrichment or protection flags.
+                sql.push_str(" ON CONFLICT(relative_path) DO NOTHING");
+            }
+            let mut stmt = tx.prepare_cached(&sql)?;
             for seg in segments {
-                stmt.execute(params![
+                inserted += stmt.execute(params![
                     seg.camera_id.as_str(),
                     seg.relative_path,
                     seg.start_time_s,
@@ -149,7 +162,6 @@ impl StorageDb {
                     i64::try_from(seg.segment_size_bytes).unwrap_or(i64::MAX),
                     i32::from(seg.protected),
                 ])?;
-                inserted += 1;
             }
         }
         tx.commit()?;

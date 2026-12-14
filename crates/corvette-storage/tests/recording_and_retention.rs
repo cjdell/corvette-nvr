@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,13 +13,21 @@ use corvette_storage::{
 };
 
 fn video_pkt(cam: &CameraId, pts_s: i64, is_keyframe: bool) -> Arc<corvette_media::EncodedPacket> {
+    video_pkt_us(cam, pts_s * 1_000_000, is_keyframe)
+}
+
+fn video_pkt_us(
+    cam: &CameraId,
+    pts_us: i64,
+    is_keyframe: bool,
+) -> Arc<corvette_media::EncodedPacket> {
     Arc::new(corvette_media::EncodedPacket {
         video: None,
         camera_id: cam.clone(),
         role: StreamRole::Record,
         codec: MediaCodec::H264,
-        pts_us: pts_s * 1_000_000,
-        dts_us: pts_s * 1_000_000,
+        pts_us,
+        dts_us: pts_us,
         is_keyframe,
         payload: Bytes::from_static(b"compressed-h264-sample"),
     })
@@ -25,7 +35,6 @@ fn video_pkt(cam: &CameraId, pts_s: i64, is_keyframe: bool) -> Arc<corvette_medi
 
 // @REQ-REC-001
 #[test]
-#[allow(clippy::expect_used)]
 fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
     let base = std::env::temp_dir().join(format!("corvette_rec_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -42,16 +51,8 @@ fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
     assert!(precapture[0].is_keyframe);
     assert!(ring.buffered_duration_us() >= 5_000_000);
 
-    let mut recorder = SegmentRecorder::new(RecorderConfig {
-        camera_id: cam.clone(),
-        recordings_root: rec_root.clone(),
-        segment_duration_us: 10_000_000,
-        codec: MediaCodec::H264,
-        dimensions: VideoDimensions::new(1920, 1080).expect("valid"),
-        timescale: 90_000,
-        extradata: Bytes::new(),
-    })
-    .expect("valid recorder");
+    let mut recorder =
+        SegmentRecorder::new(test_recorder_config(&rec_root, &cam)).expect("valid recorder");
 
     let mut completed = Vec::new();
     for t in 100..=122 {
@@ -76,7 +77,7 @@ fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
     }
 
     assert_eq!(completed[0].start_time_s, 100);
-    assert_eq!(completed[0].end_time_s, 109);
+    assert_eq!(completed[0].end_time_s, 110);
 
     let first_bytes = fs::read(rec_root.join(&completed[0].relative_path)).expect("read first");
     let tfdt_idx = first_bytes
@@ -127,7 +128,8 @@ fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
     let db = StorageDb::open(&db_path).expect("open wal db");
     assert_eq!(db.journal_mode().expect("journal mode"), "wal");
     assert_eq!(
-        db.insert_segments_batch(&completed).expect("batch insert"),
+        db.commit_recordings(&rec_root, &completed)
+            .expect("batch insert"),
         3
     );
     let listed = db.list_segments_for_camera(&cam).expect("list");
@@ -146,9 +148,19 @@ fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
     let _ = fs::remove_dir_all(&base);
 }
 
+fn retention_config() -> RetentionConfig {
+    RetentionConfig {
+        continuous_days: 3,
+        motion_days: 7,
+        detections_days: 14,
+        alerts_days: 30,
+        emergency_free_min_bytes: 5_000,
+        emergency_high_water_bytes: 6_000,
+    }
+}
+
 // @REQ-REC-002
 #[test]
-#[allow(clippy::expect_used)]
 fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     let base = std::env::temp_dir().join(format!("corvette_ret_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -229,14 +241,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     let db = StorageDb::open_in_memory().expect("in-memory db");
     assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 6);
 
-    let cfg = RetentionConfig {
-        continuous_days: 3,
-        motion_days: 7,
-        detections_days: 14,
-        alerts_days: 30,
-        emergency_free_min_bytes: 5_000,
-        emergency_high_water_bytes: 6_000,
-    };
+    let cfg = retention_config();
 
     // Tiered expiry only: 4-day continuous segment expires; exact 3d boundary, 4d motion, 10d detection, 20d alert, and protected remain
     let rep1 = reap_segments(&db, &rec_root, &cam, &cfg, now_s, 10_000).expect("reap 1");
@@ -268,4 +273,333 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+fn test_recorder_config(root: &Path, cam: &CameraId) -> RecorderConfig {
+    RecorderConfig {
+        camera_id: cam.clone(),
+        recordings_root: root.to_owned(),
+        segment_duration_us: 10_000_000,
+        codec: MediaCodec::H264,
+        dimensions: VideoDimensions::new(1920, 1080).expect("valid"),
+        timescale: 90_000,
+        extradata: Bytes::new(),
+    }
+}
+
+fn record_one(cfg: &RecorderConfig, time: i64) -> NewRecordingSegment {
+    let mut recorder = SegmentRecorder::new(cfg.clone()).expect("open recorder");
+    recorder
+        .push_packet(&video_pkt(&cfg.camera_id, time, true))
+        .expect("append");
+    recorder.flush().expect("flush").expect("recording")
+}
+
+// @REQ-REC-001
+#[test]
+fn same_timestamp_restart_never_replaces_a_recording() {
+    let root = tempfile::tempdir().expect("directory");
+    let cam = CameraId::new("porch").expect("camera");
+    let cfg = test_recorder_config(root.path(), &cam);
+    let first = record_one(&cfg, 7);
+    let second = record_one(&cfg, 7);
+    assert_ne!(first.relative_path, second.relative_path);
+    for seg in [first, second] {
+        assert_eq!(
+            fs::metadata(root.path().join(seg.relative_path))
+                .expect("file")
+                .len(),
+            seg.segment_size_bytes
+        );
+    }
+}
+
+// @REQ-REC-001
+#[test]
+fn failed_flush_preserves_buffer_until_retry() {
+    let root = tempfile::tempdir().expect("directory");
+    let cam = CameraId::new("retry").expect("camera");
+    let mut recorder =
+        SegmentRecorder::new(test_recorder_config(root.path(), &cam)).expect("recorder");
+    // The single frame spans the second boundary at 9s (8.990s + 1/30s).
+    recorder
+        .push_packet(&video_pkt_us(&cam, 8_990_000, true))
+        .expect("append");
+    let dir = root.path().join(cam.as_str());
+    fs::remove_dir(&dir).expect("simulate disk loss");
+    assert!(recorder.flush().is_err());
+    fs::create_dir(&dir).expect("restore");
+    let segment = recorder.flush().expect("retry").expect("retained segment");
+    assert_eq!((segment.start_time_s, segment.end_time_s), (8, 10));
+    let data = fs::read(root.path().join(segment.relative_path)).expect("recording");
+    assert!(data.ends_with(b"compressed-h264-sample"));
+    assert!(recorder.flush().expect("already flushed").is_none());
+}
+
+// @REQ-REC-001
+#[test]
+fn incompatible_timing_or_camera_cannot_contaminate_a_segment() {
+    let root = tempfile::tempdir().expect("directory");
+    let cam = CameraId::new("timing").expect("camera");
+    let mut recorder =
+        SegmentRecorder::new(test_recorder_config(root.path(), &cam)).expect("recorder");
+    assert!(recorder.push_packet(&video_pkt(&cam, -1, true)).is_err());
+    recorder
+        .push_packet(&video_pkt(&cam, 8, true))
+        .expect("append");
+    let mut reordered = video_pkt(&cam, 9, false);
+    Arc::make_mut(&mut reordered).dts_us = 8_010_000;
+    let mut wrong_codec = video_pkt(&cam, 9, false);
+    Arc::make_mut(&mut wrong_codec).codec = MediaCodec::H265;
+    let other = CameraId::new("other").expect("camera");
+    for packet in [
+        reordered,
+        wrong_codec,
+        video_pkt(&cam, 7, false),
+        video_pkt(&other, 9, true),
+    ] {
+        assert!(recorder.push_packet(&packet).is_err());
+    }
+    let segment = recorder.flush().expect("flush").expect("retained segment");
+    assert_eq!(segment.start_time_s, 8);
+    assert_eq!(segment.end_time_s, 9);
+}
+
+// @REQ-REC-001
+#[test]
+fn byte_sample_and_time_caps_seal_the_prefix_then_wait_for_a_keyframe() {
+    use corvette_storage::SegmentLimits;
+    let root = tempfile::tempdir().expect("directory");
+    let cam = CameraId::new("limits").expect("camera");
+    let cfg = test_recorder_config(root.path(), &cam);
+    let bytes = video_pkt(&cam, 0, true).payload.len();
+    for (max_bytes, max_samples, third) in
+        [(2 * bytes, 4, 1), (4 * bytes, 2, 1), (4 * bytes, 4, 20)]
+    {
+        let mut recorder = SegmentRecorder::with_limits(
+            cfg.clone(),
+            SegmentLimits {
+                max_bytes,
+                max_samples,
+            },
+        )
+        .expect("recorder");
+        for key in [true, false] {
+            assert!(
+                recorder
+                    .push_packet(&video_pkt(&cam, 0, key))
+                    .expect("within cap")
+                    .is_none()
+            );
+        }
+        let seg = recorder
+            .push_packet(&video_pkt(&cam, third, false))
+            .expect("at limit")
+            .expect("sealed");
+        let data = fs::read(root.path().join(seg.relative_path)).expect("read");
+        let mdat = parse_top_level_boxes(&data)
+            .expect("boxes")
+            .pop()
+            .expect("mdat");
+        assert_eq!(mdat, (*b"mdat", 8 + bytes * 2));
+        assert!(
+            recorder
+                .push_packet(&video_pkt(&cam, 21, false))
+                .expect("skip")
+                .is_none()
+        );
+        assert!(recorder.flush().expect("waiting for IDR").is_none());
+        recorder
+            .push_packet(&video_pkt(&cam, 22, true))
+            .expect("resume");
+        assert_eq!(
+            recorder
+                .flush()
+                .expect("flush")
+                .expect("new segment")
+                .start_time_s,
+            22
+        );
+    }
+    let mut invalid = cfg.clone();
+    invalid.segment_duration_us = 0;
+    assert!(SegmentRecorder::new(invalid).is_err());
+    assert!(
+        SegmentRecorder::with_limits(
+            cfg.clone(),
+            SegmentLimits {
+                max_bytes: 0,
+                max_samples: 1
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        SegmentRecorder::with_limits(
+            cfg.clone(),
+            SegmentLimits {
+                max_bytes: bytes,
+                max_samples: 0
+            }
+        )
+        .is_err()
+    );
+    let mut small = SegmentRecorder::with_limits(
+        cfg,
+        SegmentLimits {
+            max_bytes: bytes - 1,
+            max_samples: 1,
+        },
+    )
+    .expect("recorder");
+    assert!(small.push_packet(&video_pkt(&cam, 0, true)).is_err());
+    assert!(small.flush().expect("no packet").is_none());
+}
+
+// @REQ-REC-001
+#[test]
+fn fractional_frame_rate_uses_rounded_ticks_and_next_keyframe_boundary() {
+    let root = tempfile::tempdir().expect("directory");
+    let cam = CameraId::new("ntsc").expect("camera");
+    let mut cfg = test_recorder_config(root.path(), &cam);
+    cfg.segment_duration_us = 100_000;
+    let mut rec = SegmentRecorder::new(cfg).expect("open");
+    let mut completed = None;
+    for (pts, key) in [(0, true), (33_366, false), (66_733, false), (150_000, true)] {
+        completed = rec
+            .push_packet(&video_pkt_us(&cam, pts, key))
+            .expect("frame");
+    }
+    let data =
+        fs::read(root.path().join(completed.expect("rotation").relative_path)).expect("recording");
+    let trun = data.windows(4).position(|w| w == b"trun").expect("trun");
+    let durations = [16, 28, 40].map(|offset| {
+        u32::from_be_bytes(
+            data[trun + offset..trun + offset + 4]
+                .try_into()
+                .expect("duration"),
+        )
+    });
+    assert_eq!(durations, [3003, 3003, 7494]);
+
+    assert!(rec.flush().expect("last keyframe").is_some());
+}
+
+// @REQ-REC-001 @REQ-REC-002
+#[test]
+fn failed_camera_batch_rolls_back_and_restart_recovers_only_complete_unindexed_files() {
+    let root = tempfile::tempdir().expect("directory");
+    let path = root.path().join("recordings.db");
+    let a = CameraId::new("door").expect("camera");
+    let b = CameraId::new("garage").expect("camera");
+    let cfg = test_recorder_config(root.path(), &a);
+    let mut saved = record_one(&cfg, 1);
+    saved.protected = true;
+    saved.has_alert = true;
+    saved.motion_count = 39;
+    let batch = [
+        record_one(&cfg, 2),
+        record_one(&test_recorder_config(root.path(), &b), 3),
+    ];
+    let db = StorageDb::open(&path).expect("db");
+    assert_eq!(
+        db.commit_recordings(root.path(), &[saved]).expect("save"),
+        1
+    );
+    let fault = rusqlite::Connection::open(&path).expect("trigger");
+    fault
+        .execute_batch(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON recording_segments
+                         WHEN NEW.camera_id='garage'
+                         BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+        )
+        .expect("fault");
+    assert!(db.commit_recordings(root.path(), &batch).is_err());
+    assert_eq!(db.list_segments_for_camera(&a).expect("rollback").len(), 1);
+    assert!(
+        db.list_segments_for_camera(&b)
+            .expect("rollback")
+            .is_empty()
+    );
+    fault
+        .execute_batch("DROP TRIGGER fail_second")
+        .expect("recover");
+    drop(fault);
+    drop(db);
+    let dir = root.path().join(a.as_str());
+    let part = dir.join(".corvette-0123456789ABCDEF.part");
+    fs::write(&part, b"partial").expect("partial");
+    let other = dir.join(".corvette-unrelated.part");
+    fs::write(&other, b"keep").expect("unrelated");
+    let truncated = record_one(&cfg, 5);
+    fs::write(root.path().join(&truncated.relative_path), b"broken").expect("truncate");
+    let db = StorageDb::open(&path).expect("reopen");
+    assert!(db.commit_recordings(root.path(), &[truncated]).is_err());
+    let mut mismatch = batch[0].clone();
+    mismatch.camera_id = b.clone();
+    assert!(db.commit_recordings(root.path(), &[mismatch]).is_err());
+    let mut inconsistent = batch[0].clone();
+    inconsistent.end_time_s = 12;
+    assert!(db.commit_recordings(root.path(), &[inconsistent]).is_err());
+    assert_eq!(db.recover_recordings(root.path(), &a).expect("restart"), 1);
+    assert!(!part.exists());
+    assert!(other.exists());
+    assert_eq!(db.recover_recordings(root.path(), &b).expect("restart"), 1);
+    assert_eq!(
+        db.recover_recordings(root.path(), &a).expect("idempotent"),
+        0
+    );
+    let rows = db.list_segments_for_camera(&a).expect("listed");
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].protected && rows[0].has_alert);
+    assert_eq!(rows[0].motion_count, 39);
+    assert_eq!(rows[1].relative_path, batch[0].relative_path);
+    assert_eq!(rows[1].segment_size_bytes, batch[0].segment_size_bytes);
+    assert_eq!((rows[1].start_time_s, rows[1].end_time_s), (2, 3));
+    assert_eq!(
+        db.list_segments_for_camera(&b).expect("other camera")[0].relative_path,
+        batch[1].relative_path
+    );
+    // Under disk pressure only the unprotected, recovered row may be reaped.
+    let report = reap_segments(&db, root.path(), &a, &retention_config(), 10, 0).expect("low disk");
+    assert_eq!(report.emergency_deleted, 1);
+    assert_eq!(report.bytes_reclaimed, batch[0].segment_size_bytes);
+    assert!(root.path().join(&rows[0].relative_path).is_file());
+    assert!(!root.path().join(&rows[1].relative_path).exists());
+    assert_eq!(
+        db.recover_recordings(root.path(), &a)
+            .expect("after reaping"),
+        0
+    );
+}
+
+// @REQ-SEC-007 @REQ-REC-001
+#[cfg(unix)]
+#[test]
+fn recovery_and_publication_reject_links_even_within_the_media_root() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().expect("directory");
+    let db = StorageDb::open_in_memory().expect("db");
+    let cam = CameraId::new("front").expect("camera");
+    let cfg = test_recorder_config(root.path(), &cam);
+    let dir = root.path().join(cam.as_str());
+    let other = root.path().join("garage");
+    fs::create_dir(&other).expect("other camera");
+    symlink(&other, &dir).expect("redirect camera");
+    assert!(SegmentRecorder::new(cfg.clone()).is_err());
+    assert!(db.recover_recordings(root.path(), &cam).is_err());
+    fs::remove_file(&dir).expect("remove link");
+    let seg = record_one(&cfg, 5);
+    let published = root.path().join(&seg.relative_path);
+    let target = other.join("original.mp4");
+    fs::rename(&published, &target).expect("move recording");
+    symlink(&target, &published).expect("redirect file");
+    let part = dir.join(".corvette-0123456789abcdef.part");
+    symlink(&target, &part).expect("redirect temp");
+    assert!(db.commit_recordings(root.path(), &[seg]).is_err());
+    assert_eq!(
+        db.recover_recordings(root.path(), &cam).expect("restart"),
+        0
+    );
+    assert!(part.is_symlink() && published.is_symlink() && target.is_file());
 }

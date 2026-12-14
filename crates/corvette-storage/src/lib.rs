@@ -4,6 +4,7 @@ pub mod db;
 pub mod pre_capture;
 pub mod recorder;
 pub mod retention;
+mod segment_file;
 
 use corvette_media::MediaError;
 use corvette_security::SecurityError;
@@ -11,7 +12,7 @@ use thiserror::Error;
 
 pub use db::{NewRecordingSegment, RecordingSegment, StorageDb};
 pub use pre_capture::GopRingBuffer;
-pub use recorder::{RecorderConfig, SegmentRecorder};
+pub use recorder::{RecorderConfig, SegmentLimits, SegmentRecorder};
 pub use retention::{ReapReport, RetentionConfig, effective_retention_days, reap_segments};
 
 /// Errors produced by recording storage, SQLite WAL indexing, and retention reaping.

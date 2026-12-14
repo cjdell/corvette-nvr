@@ -33,8 +33,8 @@ Snapshot: 2026-12-15, `main` at `d7f5602`. The [GitHub backlog](https://github.c
 Local preflight: 49 tests passed, maximum CRAP 20.01/30. Deduplication review
 consolidated packet accounting and media clock conversion. See the
 [PR record](https://github.com/luizbon/corvette-nvr/pull/104) for final-head
-mutation results, [CI checks](https://github.com/luizbon/corvette-nvr/pull/104/checks),
-merge status and resulting commit.
+mutation results and [CI checks](https://github.com/luizbon/corvette-nvr/pull/104/checks). PR 1
+merged as [`20910e6`](https://github.com/luizbon/corvette-nvr/commit/20910e6dabe15a110d2fcafd77dfd879cad10796) after all 636 viable mutants were caught.
 
 Run `cargo test -p corvette-storage --test rtsp_recording`.
 The [loopback fixture](../crates/corvette-storage/tests/rtsp_recording.rs) exercises
@@ -46,6 +46,28 @@ frame arrival, not the camera's capture clock. Only video with nondecreasing
 presentation times is supported; reordered frames need decode timing and MP4
 composition offsets. The HEVC fixture checks H.265 parameters, keyframes and hvcC output. This fixture does
 not run `serve`; binary integration remains PR 3.
+
+**PR 2 — [#105: Durable segments and indexing](https://github.com/luizbon/corvette-nvr/pull/105)**
+(follow-ups to #62 / REQ-REC-001, #63 / REQ-REC-002 and #27 / REQ-SEC-007; no new closures).
+Run `cargo test -p corvette-storage` for the 15 storage tests, including forced
+collision, disk exhaustion, flush retry, malformed files, camera isolation,
+cross-camera rollback and protected retention after recovery. Publication and
+recovery share one file naming scheme; normal and recovery batches share one
+SQLite transaction implementation. See the [gate results and merge record](https://github.com/luizbon/corvette-nvr/pull/105)
+for the tested SHA, CRAP, mutation, deduplication and [CI checks](https://github.com/luizbon/corvette-nvr/pull/105/checks).
+
+- `SegmentRecorder` defaults to 8 MiB of compressed samples and 4,096 packets per
+  segment. At twice the target duration, or before exceeding a capacity limit,
+  seal the decodable prefix and wait for a keyframe. Retry a failed push with
+  the same packet or retry `flush` before proceeding.
+- Use `StorageDb::commit_recordings` for published files. If the transaction
+  fails, retry the batch. At **exclusive startup**, before writers and retention,
+  call `recover_recordings` per camera. It removes only owned partial names and
+  indexes missing `cv1` files by canonical name and byte length in bounded batches.
+  Existing rows keep their enrichment and protection flags. File-only recovery
+  cannot recreate uncommitted analytics or protection flags, repair corrupt media,
+  or infer metadata for legacy files. It is not a bitstream integrity check.
+- PR 3 still needs to invoke these APIs from `serve` and schedule retention.
 
 ### 1. Prove a recording from the binary
 
