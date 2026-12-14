@@ -1,6 +1,6 @@
 //! Direct-to-disk keyframe-aligned fMP4 segment recorder (zero `/tmp` remux copies).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,9 +11,8 @@ use corvette_media::{
     EncodedPacket, FragmentSample, MediaCodec, VideoDimensions, VideoStream, build_init_segment,
     build_media_fragment,
 };
-use corvette_security::confine_relative_path;
 
-use crate::{NewRecordingSegment, StorageError};
+use crate::{NewRecordingSegment, StorageError, segment_file};
 
 /// Configuration for [`SegmentRecorder`].
 #[derive(Debug, Clone)]
@@ -34,42 +33,68 @@ pub struct RecorderConfig {
     pub extradata: Bytes,
 }
 
-/// Writes compressed `Arc<EncodedPacket>` streams directly to confined fMP4 segment files on disk.
+/// Hard per-recorder limits. The time ceiling is twice the target duration.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentLimits {
+    /// Maximum sum of compressed packet payload sizes.
+    pub max_bytes: usize,
+    /// Independent limit for tiny packets and frozen timestamps.
+    pub max_samples: usize,
+}
+
+impl Default for SegmentLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: corvette_media::MAX_PACKET_PAYLOAD_BYTES,
+            max_samples: 4096,
+        }
+    }
+}
+
+/// Keyframe-aligned fMP4 recorder. On I/O failure retry the same operation.
 pub struct SegmentRecorder {
     cfg: RecorderConfig,
+    limits: SegmentLimits,
     init_segment: Bytes,
     video: Option<Arc<VideoStream>>,
     sequence_number: u32,
-    active_samples: Vec<FragmentSample>,
-    segment_start_pts_us: Option<i64>,
-    last_pts_us: i64,
+    samples: Vec<FragmentSample>,
+    buffered_bytes: usize,
+    start_us: i64,
+    last_us: i64,
+    // Keep the published identity if syncing the directory fails.
+    published: Option<NewRecordingSegment>,
 }
 
 impl SegmentRecorder {
-    /// Creates a [`SegmentRecorder`] and ensures the camera recording subdirectory exists.
     pub fn new(cfg: RecorderConfig) -> Result<Self, StorageError> {
-        if cfg.segment_duration_us <= 0 || cfg.timescale == 0 {
+        Self::with_limits(cfg, SegmentLimits::default())
+    }
+
+    pub fn with_limits(cfg: RecorderConfig, limits: SegmentLimits) -> Result<Self, StorageError> {
+        if cfg.segment_duration_us <= 0 || [limits.max_bytes, limits.max_samples].contains(&0) {
             return Err(StorageError::InvalidConfig(
-                "segment_duration_us and timescale must be > 0".to_owned(),
+                "segment limits must be positive".into(),
             ));
         }
-        fs::create_dir_all(&cfg.recordings_root)?;
-        let cam_dir = confine_relative_path(
-            &cfg.recordings_root,
-            std::path::Path::new(cfg.camera_id.as_str()),
-        )?;
-        fs::create_dir_all(cam_dir)?;
-
         let init_segment =
             build_init_segment(1, cfg.codec, cfg.dimensions, cfg.timescale, &cfg.extradata)?;
+        fs::create_dir_all(&cfg.recordings_root)?;
+        fs::create_dir_all(segment_file::camera_dir(
+            &cfg.recordings_root,
+            &cfg.camera_id,
+        )?)?;
         Ok(Self {
             cfg,
+            limits,
             init_segment,
             video: None,
             sequence_number: 1,
-            active_samples: Vec::new(),
-            segment_start_pts_us: None,
-            last_pts_us: 0,
+            samples: Vec::new(),
+            buffered_bytes: 0,
+            start_us: 0,
+            last_us: 0,
+            published: None,
         })
     }
 
@@ -97,16 +122,40 @@ impl SegmentRecorder {
         Ok(rotated)
     }
 
-    fn media_ticks(&self, us: i64) -> u128 {
-        (u128::from(us.max(0) as u64) * u128::from(self.cfg.timescale)) / 1_000_000
+    fn ticks(&self, us: i64) -> u64 {
+        // Round absolute timestamps before subtracting; 33,366 us at 90 kHz is 3003 ticks.
+        let scaled = u128::from(us as u64) * u128::from(self.cfg.timescale);
+        u64::try_from((scaled + 500_000) / 1_000_000).unwrap_or(u64::MAX)
     }
 
-    /// Pushes a compressed packet, rotating and writing an fMP4 segment on keyframe boundaries
-    /// once `segment_duration_us` has elapsed.
+    fn validate(&self, packet: &EncodedPacket) -> Result<(), StorageError> {
+        let codec = packet
+            .video
+            .as_ref()
+            .map_or(self.cfg.codec, |v| v.descriptor.codec);
+        if packet.codec != codec
+            || packet.camera_id != self.cfg.camera_id
+            || packet.dts_us != packet.pts_us
+            || packet.pts_us < 0
+        {
+            return Err(StorageError::InvalidConfig(
+                "incompatible codec, camera or decode timestamp".into(),
+            ));
+        }
+        corvette_media::validate_incoming_packet(
+            packet.codec,
+            &packet.payload,
+            self.limits.max_bytes,
+        )?;
+        Ok(())
+    }
+
+    /// At a hard limit, finish the decodable prefix and wait for a new keyframe.
     pub fn push_packet(
         &mut self,
         packet: &Arc<EncodedPacket>,
     ) -> Result<Option<NewRecordingSegment>, StorageError> {
+        self.validate(packet)?;
         let mut rotated = match &packet.video {
             Some(video) => self.select_video(video)?,
             None if self.video.is_some() => {
@@ -116,92 +165,103 @@ impl SegmentRecorder {
             }
             None => None,
         };
-        if let Some(start_us) = self.segment_start_pts_us
-            && packet.is_keyframe
-            && packet.pts_us.saturating_sub(start_us) >= self.cfg.segment_duration_us
-        {
-            rotated = self.flush()?;
+        if !self.samples.is_empty() {
+            rotated = self.advance(packet)?;
         }
-
-        if self.segment_start_pts_us.is_none() {
+        if self.samples.is_empty() {
             if !packet.is_keyframe {
                 return Ok(rotated);
             }
-            self.segment_start_pts_us = Some(packet.pts_us);
+            self.start_us = packet.pts_us;
         }
-
-        let delta_us = if self.active_samples.is_empty() {
-            33_333
-        } else {
-            packet.pts_us.saturating_sub(self.last_pts_us).max(1)
-        };
-        let duration_ticks = u32::try_from(self.media_ticks(delta_us))
-            .unwrap_or(3000)
-            .max(1);
-
-        // In decode order the arrival of this sample fixes the previous one's duration.
-        if let Some(previous) = self.active_samples.last_mut() {
-            previous.duration = duration_ticks;
-        }
-        self.last_pts_us = packet.pts_us;
-        self.active_samples.push(FragmentSample {
-            duration: duration_ticks,
+        let duration = self
+            .samples
+            .last()
+            .map_or_else(|| self.duration(0, 33_333), |s| s.duration);
+        self.samples.push(FragmentSample {
+            duration,
             is_keyframe: packet.is_keyframe,
             payload: packet.payload.clone(),
         });
+        self.last_us = packet.pts_us;
+        self.buffered_bytes += packet.payload.len();
         Ok(rotated)
     }
 
-    /// Finalises any open in-progress segment to disk (used on rotation and shutdown).
-    pub fn flush(&mut self) -> Result<Option<NewRecordingSegment>, StorageError> {
-        let Some(start_us) = self.segment_start_pts_us.take() else {
-            return Ok(None);
-        };
-        if self.active_samples.is_empty() {
-            return Ok(None);
+    fn duration(&self, from: i64, to: i64) -> u32 {
+        u32::try_from(self.ticks(to).saturating_sub(self.ticks(from)))
+            .unwrap_or(u32::MAX)
+            .max(1)
+    }
+
+    fn advance(
+        &mut self,
+        packet: &EncodedPacket,
+    ) -> Result<Option<NewRecordingSegment>, StorageError> {
+        if packet.pts_us < self.last_us {
+            return Err(StorageError::InvalidConfig(
+                "backwards presentation time".into(),
+            ));
         }
+        let elapsed = packet.pts_us - self.start_us;
+        if elapsed >= self.cfg.segment_duration_us.saturating_mul(2) || self.published.is_some() {
+            return self.flush();
+        }
+        // The next frame also determines the last duration at a normal rotation.
+        let duration = self.duration(self.last_us, packet.pts_us);
+        if let Some(previous) = self.samples.last_mut() {
+            previous.duration = duration;
+        }
+        let at_target = packet.is_keyframe && elapsed >= self.cfg.segment_duration_us;
+        if at_target
+            || self.samples.len() == self.limits.max_samples
+            || self.buffered_bytes.saturating_add(packet.payload.len()) > self.limits.max_bytes
+        {
+            return self.flush();
+        }
+        Ok(None)
+    }
 
-        // Only paths and the retention index use Unix time. Keep tfdt media-relative.
-        let origin = self.video.as_ref().map_or(0, |video| video.start_unix_us);
-        let wall_start = origin.saturating_add(start_us);
-        let start_s = wall_start / 1_000_000;
-        let end_s = (origin.saturating_add(self.last_pts_us) / 1_000_000).max(start_s + 1);
-        let file_time = if self.video.is_some() {
-            wall_start
-        } else {
-            start_s
+    /// Finalise an open segment. Samples and sequence survive a failed write.
+    pub fn flush(&mut self) -> Result<Option<NewRecordingSegment>, StorageError> {
+        let Some(last) = self.samples.last() else {
+            return Ok(None);
         };
-        let rel_path = format!("{}/{file_time}.mp4", self.cfg.camera_id.as_str());
-        let abs_path =
-            confine_relative_path(&self.cfg.recordings_root, std::path::Path::new(&rel_path))?;
-
-        let base_decode_time = u64::try_from(self.media_ticks(start_us)).unwrap_or(0);
-        let frag = build_media_fragment(
-            self.sequence_number,
-            1,
-            base_decode_time,
-            &self.active_samples,
-        )?;
+        if self.published.is_none() {
+            let frag = build_media_fragment(
+                self.sequence_number,
+                1,
+                self.ticks(self.start_us),
+                &self.samples,
+            )?;
+            let origin = self.video.as_ref().map_or(0, |v| v.start_unix_us);
+            let start = origin.saturating_add(self.start_us) / 1_000_000;
+            let duration =
+                (u64::from(last.duration) * 1_000_000).div_ceil(u64::from(self.cfg.timescale));
+            let end_us = origin
+                .saturating_add(self.last_us)
+                .saturating_add(duration as i64);
+            let end = end_us.saturating_add(999_999) / 1_000_000;
+            self.published = Some(segment_file::publish(
+                &self.cfg.recordings_root,
+                &self.cfg.camera_id,
+                start,
+                end,
+                |file| {
+                    file.write_all(&self.init_segment)?;
+                    file.write_all(&frag)
+                },
+            )?);
+        }
+        #[cfg(unix)]
+        fs::File::open(segment_file::camera_dir(
+            &self.cfg.recordings_root,
+            &self.cfg.camera_id,
+        )?)?
+        .sync_all()?;
         self.sequence_number = self.sequence_number.saturating_add(1);
-        self.active_samples.clear();
-
-        let mut file = File::create(&abs_path)?;
-        file.write_all(&self.init_segment)?;
-        file.write_all(&frag)?;
-        file.sync_data()?;
-
-        let size_bytes = (self.init_segment.len() + frag.len()) as u64;
-        Ok(Some(NewRecordingSegment {
-            camera_id: self.cfg.camera_id.clone(),
-            relative_path: rel_path,
-            start_time_s: start_s,
-            end_time_s: end_s,
-            motion_count: 0,
-            object_count: 0,
-            has_alert: false,
-            has_detection: false,
-            segment_size_bytes: size_bytes,
-            protected: false,
-        }))
+        self.samples.clear();
+        self.buffered_bytes = 0;
+        Ok(self.published.take())
     }
 }
