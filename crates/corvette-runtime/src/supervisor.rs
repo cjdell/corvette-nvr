@@ -254,20 +254,26 @@ async fn run_flush_hooks(hooks: &[Arc<dyn FlushHook>], deadline: Instant) -> (us
     }
     let mut succeeded = 0;
     let mut failed = 0;
-    while !tasks.is_empty() {
+    loop {
         match tokio::time::timeout_at(deadline, tasks.join_next()).await {
             Ok(Some(Ok(Ok(())))) => succeeded += 1,
-            Ok(_) => failed += 1,
+            Ok(Some(_)) => failed += 1,
+            Ok(None) => return (succeeded, failed, false),
             Err(_) => return (succeeded, failed + tasks.len(), true),
         }
     }
-    (succeeded, failed, false)
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    // @REQ-FND-001
+    #[tokio::test]
+    async fn no_flush_hooks_complete_even_at_the_shutdown_deadline() {
+        assert_eq!(run_flush_hooks(&[], Instant::now()).await, (0, 0, false));
+    }
 
     // @REQ-FND-001
     #[test]
