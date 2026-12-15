@@ -1,7 +1,7 @@
 //! Corvette NVR CLI entrypoint logic.
 
 use std::fs;
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -37,6 +37,7 @@ where
         Some("verify-requirements") => cmd_verify_requirements(&argv[1..], out, err),
         Some("validate-config") => cmd_validate_config(&argv[1..], out, err),
         Some("import-frigate-config") => cmd_import_frigate_config(&argv[1..], out, err),
+        Some("init-admin") => cmd_init_admin(&argv[1..], err),
         Some("serve") => cmd_serve(&argv[1..], out, err),
         _ => print_usage(err),
     }
@@ -194,6 +195,50 @@ async fn shutdown_signal() -> std::io::Result<()> {
     tokio::signal::ctrl_c().await
 }
 
+fn config_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn cmd_init_admin<W: Write>(args: &[String], err: &mut W) -> ExitCode {
+    let [config] = args else {
+        return print_usage(err);
+    };
+    let path = Path::new(config);
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() || !path.is_file() {
+        let _ = writeln!(
+            err,
+            "Provide an existing configuration and pipe one password on stdin"
+        );
+        return ExitCode::FAILURE;
+    }
+    // 256 UTF-8 characters plus CRLF and one byte to detect overflow.
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(1027));
+    let result = stdin
+        .take(1027)
+        .read_to_string(&mut line)
+        .ok()
+        .and_then(|_| {
+            let raw = line
+                .strip_suffix("\r\n")
+                .or_else(|| line.strip_suffix('\n'))
+                .unwrap_or(&line);
+            let password = corvette_security::SecretValue::new(raw).ok()?;
+            let tier = HardwareTier::classify(&probe_host_capabilities());
+            corvette_security::admin::Admin::create(config_dir(path), &password, tier).ok()
+        });
+    if result.is_some() {
+        return ExitCode::SUCCESS;
+    }
+    let _ = writeln!(
+        err,
+        "Cannot initialize admin; require 15–256 characters on one line and no existing admin.phc"
+    );
+    ExitCode::FAILURE
+}
+
 fn cmd_serve<W1: Write, W2: Write>(args: &[String], out: &mut W1, err: &mut W2) -> ExitCode {
     let Some(path) = args.first() else {
         let _ = writeln!(err, "Usage: corvette-nvr serve <path>");
@@ -228,10 +273,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         let _ = writeln!(err, "Config validation or secret resolution failed");
         return ExitCode::FAILURE;
     };
-    let base = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let base = config_dir(config_path);
     let worker = match pipeline::Cameras::prepare(&resolved.config, base) {
         Ok(worker) => worker,
         Err(reason) => {
@@ -318,7 +360,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
 fn print_usage<W: Write>(err: &mut W) -> ExitCode {
     let _ = writeln!(
         err,
-        "Usage: corvette-nvr <version|hardware-info|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|serve <path>>"
+        "Usage: corvette-nvr <version|hardware-info|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|serve <path>>"
     );
     ExitCode::FAILURE
 }

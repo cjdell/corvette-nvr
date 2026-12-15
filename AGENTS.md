@@ -10,8 +10,9 @@ planned crates and features; check the code before assuming they exist.
   output streams. Keep `main.rs` thin.
 - `crates/corvette-domain` owns shared types and hardware tiers. Keep it free of I/O.
 - `corvette-config` handles YAML, schema, secret interpolation and Frigate imports.
-  `corvette-security` owns credential wrappers, path confinement and SSRF policy.
-- `corvette-api` owns the opt-in loopback HTTPS listener and Rustls identity rotation.
+  `corvette-security` owns credential wrappers, admin verifiers, path confinement and SSRF policy.
+- `corvette-api` owns loopback HTTPS, Rustls renewal, login limits and sessions.
+  Register protected routes behind the existing session middleware.
 - `corvette-runtime` handles host probing, runtime profiles and camera supervision.
 - `corvette-media` handles RTSP ingest, packet distribution, probing and fMP4 muxing.
   `corvette-storage` owns pre-capture, recording, SQLite and retention.
