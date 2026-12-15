@@ -6,6 +6,7 @@ mod rest;
 pub use catalog::{Catalog, HealthFeed};
 mod identity;
 mod limits;
+mod live;
 mod sessions;
 mod ws;
 

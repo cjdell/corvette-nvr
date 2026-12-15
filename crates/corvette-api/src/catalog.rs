@@ -1,7 +1,7 @@
 //! One pre-filtered projection per identity. Never store raw configuration or URLs.
 use corvette_config::{EffectiveCameraConfig, HttpsConfig};
 use corvette_domain::CameraId;
-use corvette_media::{StreamHealthSnapshot, StreamStatus};
+use corvette_media::{StreamHealthSnapshot, StreamStatus, live::Feed};
 use corvette_storage::StorageDb;
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -29,6 +29,7 @@ struct Camera {
     record: bool,
     snapshots: bool,
     fps: u8,
+    live: Feed,
     health: watch::Receiver<Option<Sample>>,
 }
 
@@ -56,15 +57,19 @@ impl Camera {
 
 /// A writer for one authorized camera. Overwrite the last sample, never queue video.
 #[derive(Clone)]
-pub struct HealthFeed(watch::Sender<Option<Sample>>);
+pub struct HealthFeed {
+    health: watch::Sender<Option<Sample>>,
+    pub live: Feed,
+}
 
 impl HealthFeed {
     pub fn publish(&self, health: StreamHealthSnapshot, pts_us: i64) {
         let fps = stream_fps(health.packets_received, pts_us);
-        self.0.send_replace(Some(Sample { health, fps }));
+        self.health.send_replace(Some(Sample { health, fps }));
     }
     pub fn disconnect(&self) {
-        self.0.send_modify(|last| {
+        self.live.disconnect();
+        self.health.send_modify(|last| {
             if let Some(sample) = last {
                 sample.fps = 0.0;
                 sample.health.status = StreamStatus::Offline;
@@ -105,6 +110,7 @@ impl Catalog {
             return None;
         }
         let (tx, health) = watch::channel(None);
+        let live = Feed::default();
         self.cameras.insert(
             cam.id.to_string(),
             Arc::new(Camera {
@@ -112,10 +118,11 @@ impl Catalog {
                 record: cam.record.enabled,
                 snapshots: cam.snapshots.enabled,
                 fps: cam.detect_fps,
+                live: live.clone(),
                 health,
             }),
         );
-        Some(HealthFeed(tx))
+        Some(HealthFeed { health: tx, live })
     }
 
     pub fn attach_recordings(&mut self, index: Arc<StorageDb>) {
@@ -123,9 +130,13 @@ impl Catalog {
     }
 
     pub(crate) fn authorize(&self, id: &CameraId) -> Result<(), axum::http::StatusCode> {
+        self.live(id).map(|_| ())
+    }
+
+    pub(crate) fn live(&self, id: &CameraId) -> Result<&Feed, axum::http::StatusCode> {
         self.cameras
             .get(id.as_str())
-            .map(|_| ())
+            .map(|camera| &camera.live)
             .ok_or(axum::http::StatusCode::FORBIDDEN)
     }
 

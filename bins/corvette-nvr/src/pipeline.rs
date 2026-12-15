@@ -3,8 +3,8 @@ use crate::recording::{Archive, Recording};
 use corvette_config::{CorvetteConfig, EffectiveCameraConfig};
 use corvette_domain::{CameraId, StreamRole};
 use corvette_media::{
-    BackpressurePolicy, MAX_PACKET_PAYLOAD_BYTES, PacketBus, PacketSubscription, RtspIngestConfig,
-    StreamStatus, StreamWatchdog, run_rtsp_ingest, validate_rtsp_endpoint,
+    MAX_PACKET_PAYLOAD_BYTES, PacketBus, PacketSubscription, RtspIngestConfig, StreamStatus,
+    StreamWatchdog, run_rtsp_ingest, validate_rtsp_endpoint,
 };
 use corvette_runtime::{CameraWorker, FlushHook, RuntimeError, supervisor::BoxFuture};
 use std::collections::BTreeMap;
@@ -18,8 +18,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 struct Input {
     config: RtspIngestConfig,
+    audio: bool,
     capacity: usize,
-    recording: Recording,
+    recording: Option<Recording>,
     feed: Option<corvette_api::HealthFeed>,
 }
 
@@ -28,19 +29,24 @@ pub(crate) struct Cameras {
     inputs: BTreeMap<CameraId, Option<Input>>,
 }
 
-fn source(cam: &EffectiveCameraConfig) -> Result<Option<RtspIngestConfig>, &'static str> {
-    if !cam.record.enabled || cam.record.continuous_days == 0 {
-        return Ok(None);
+fn source(
+    cam: &EffectiveCameraConfig,
+    live: bool,
+) -> Result<Option<RtspIngestConfig>, &'static str> {
+    let record = cam.record.enabled && cam.record.continuous_days != 0;
+    let has_role = |role| cam.streams.iter().any(|s| s.roles.contains(&role));
+    if record && !has_role(StreamRole::Record) {
+        return Err("continuous recording requires a record input");
     }
-    let mut sources = cam
-        .streams
-        .iter()
-        .filter(|s| s.roles.contains(&StreamRole::Record));
-    let input = sources
-        .next()
-        .ok_or("continuous recording requires a record input")?;
+    let mut sources = cam.streams.iter().filter(|s| {
+        (record && s.roles.contains(&StreamRole::Record))
+            || (live && s.roles.contains(&StreamRole::Live))
+    });
+    let Some(input) = sources.next() else {
+        return Ok(None);
+    };
     if sources.any(|s| s.url != input.url) {
-        return Err("multiple distinct record inputs for one camera");
+        return Err("record and live require a shared RTSP source");
     }
     let endpoint = validate_rtsp_endpoint(&input.url).map_err(|_| "invalid recording endpoint")?;
     if endpoint.scheme() != "rtsp" {
@@ -48,7 +54,11 @@ fn source(cam: &EffectiveCameraConfig) -> Result<Option<RtspIngestConfig>, &'sta
     }
     Ok(Some(RtspIngestConfig {
         camera_id: cam.id.clone(),
-        role: StreamRole::Record,
+        role: if record {
+            StreamRole::Record
+        } else {
+            StreamRole::Live
+        },
         url: input.url.clone(),
         max_payload_bytes: MAX_PACKET_PAYLOAD_BYTES,
     }))
@@ -66,13 +76,13 @@ impl Cameras {
                 .as_ref()
                 .and_then(|https| catalog.register(https, &cam));
             if cam.enabled {
-                plans.push((source(&cam)?, cam, feed));
+                plans.push((source(&cam, feed.is_some())?, cam, feed));
             }
         }
         // Resolve every source before touching the filesystem. An idle NVR needs no archive.
         let archive = plans
             .iter()
-            .any(|(plan, ..)| plan.is_some())
+            .any(|(plan, ..)| plan.as_ref().is_some_and(|p| p.role == StreamRole::Record))
             .then(|| Archive::open(base, &cfg.storage))
             .transpose()
             .map_err(|_| "cannot open recording storage")?;
@@ -81,23 +91,32 @@ impl Cameras {
         }
         let mut inputs = BTreeMap::new();
         for (plan, cam, feed) in plans {
-            let input = match (plan, &archive) {
-                (Some(config), Some(store)) => {
-                    let recording = Recording::recover(
-                        Arc::clone(store),
-                        cam.id.clone(),
-                        &cam.record,
-                        &cfg.storage,
-                    )
-                    .map_err(|_| "cannot recover recording index")?;
-                    Some(Input {
-                        config,
-                        capacity: cfg.storage.queue_packets,
-                        recording,
-                        feed,
+            let input = if let Some(config) = plan {
+                let recording = archive
+                    .as_ref()
+                    .filter(|_| config.role == StreamRole::Record)
+                    .map(|store| {
+                        Recording::recover(
+                            Arc::clone(store),
+                            cam.id.clone(),
+                            &cam.record,
+                            &cfg.storage,
+                        )
                     })
-                }
-                _ => None,
+                    .transpose()
+                    .map_err(|_| "cannot recover recording index")?;
+                Some(Input {
+                    audio: cam
+                        .streams
+                        .iter()
+                        .any(|s| s.roles.contains(&StreamRole::Audio) && s.url == config.url),
+                    config,
+                    capacity: cfg.storage.queue_packets,
+                    recording,
+                    feed,
+                })
+            } else {
+                None
             };
             inputs.insert(cam.id, input);
         }
@@ -115,7 +134,8 @@ impl Cameras {
         self.inputs
             .values()
             .flatten()
-            .map(|i| Arc::new(i.recording.clone()) as Arc<dyn FlushHook>)
+            .filter_map(|i| i.recording.clone())
+            .map(|recording| Arc::new(recording) as Arc<dyn FlushHook>)
             .collect()
     }
 }
@@ -157,11 +177,18 @@ fn check_transition(
 
 impl Input {
     async fn run(self, cancel: CancellationToken) -> Result<(), RuntimeError> {
-        self.recording.finish().await?;
+        if let Some(recording) = &self.recording {
+            recording.finish().await?;
+        }
         let bus = Arc::new(PacketBus::new(self.config.camera_id.clone()));
         let sub = bus
-            .subscribe(self.capacity, BackpressurePolicy::DisconnectSlow)
+            .subscribe_video(self.capacity)
             .map_err(|_| stream_error())?;
+        let mut relay = JoinSet::new();
+        if let Some(feed) = &self.feed {
+            let live = bus.subscribe_live(self.audio).map_err(|_| stream_error())?;
+            relay.spawn(feed.live.clone().relay(live));
+        }
         let mut session = JoinSet::new();
         session.spawn(run_rtsp_ingest(
             self.config.clone(),
@@ -170,12 +197,15 @@ impl Input {
         ));
         let result = self.pump(&mut session, &sub, &cancel).await;
         if let Some(feed) = &self.feed {
+            relay.shutdown().await;
             feed.disconnect();
         }
         // Stop the producer before draining; DESCRIBE/SETUP may still be pending.
         session.shutdown().await;
         self.drain(&sub).await?;
-        self.recording.finish().await?;
+        if let Some(recording) = &self.recording {
+            recording.finish().await?;
+        }
         result
     }
 
@@ -197,7 +227,9 @@ impl Input {
             .collect();
         let count = packets.len() as u64;
         let last_pts = packets.last().ok_or_else(stream_error)?.pts_us;
-        self.recording.write(packets).await?;
+        if let Some(recording) = &self.recording {
+            recording.write(packets).await?;
+        }
         Ok((count, last_pts))
     }
 
@@ -239,7 +271,7 @@ impl Input {
                     check_transition(change)?;
                 }
                 _ = retention.tick() => {
-                    if let Err(error) = self.recording.reap().await {
+                    if let Some(recording)=&self.recording && let Err(error) = recording.reap().await {
                         tracing::warn!(%error, "recording retention failed");
                     }
                 }
@@ -271,6 +303,7 @@ mod tests {
         ] {
             let cameras = Cameras::prepare(&config(policy), dir.path()).expect("idle");
             assert!(cameras.hooks().is_empty());
+            assert!(cameras.inputs.values().all(Option::is_none));
             assert_eq!(cameras.ids().len(), 1);
         }
         let mut cfg = config("enabled: true, continuous_days: 1");
@@ -281,6 +314,29 @@ mod tests {
         streams.push(other);
         assert!(Cameras::prepare(&cfg, dir.path()).is_err());
         assert!(!dir.path().join("recordings").exists());
+    }
+
+    // @REQ-STR-002 @REQ-STR-001
+    #[test]
+    fn live_requires_a_permitted_source_and_explicit_audio_from_that_input() {
+        let dir = tempfile::tempdir().expect("root");
+        let id = CameraId::new("door").expect("cam");
+        for (roles, enabled, audio) in [
+            ("record", false, false),
+            ("detect", false, false),
+            ("live", true, false),
+            ("live,audio", true, true),
+        ] {
+            let cfg=CorvetteConfig::from_yaml_str(&format!("https: {{port: 8971, certificate: chain.pem, private_key: key.pem}}\ncameras:\n  door:\n    record: {{enabled: false, continuous_days: 0}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [{roles}]}},{{url: 'rtsp://192.0.2.2/audio', roles: [audio]}}]\n")).expect("config");
+            let cameras = Cameras::prepare(&cfg, dir.path()).expect("prepare");
+            assert_eq!(
+                cameras.inputs[&id].as_ref().map(|p| p.audio),
+                enabled.then_some(audio)
+            );
+        }
+        let mut cfg = config("enabled: true, continuous_days: 1");
+        cfg.cameras.get_mut("door").expect("camera").streams.clear();
+        assert!(Cameras::prepare(&cfg, dir.path()).is_err());
     }
 
     // @REQ-ING-005 @REQ-STR-001 @REQ-REC-002
@@ -297,9 +353,7 @@ mod tests {
         let id = CameraId::new("door").expect("camera");
         let input = cameras.inputs[&id].as_ref().expect("recording");
         let bus = PacketBus::new(id.clone());
-        let sub = bus
-            .subscribe(2, BackpressurePolicy::DisconnectSlow)
-            .expect("queue");
+        let sub = bus.subscribe_video(2).expect("queue");
         let video = Arc::new(VideoStream {
             start_unix_us: 1_000_000,
             descriptor: StreamDescriptor {

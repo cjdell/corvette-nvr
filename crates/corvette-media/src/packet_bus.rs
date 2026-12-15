@@ -1,8 +1,9 @@
 //! Zero-copy `Arc<EncodedPacket>` fan-out bus with per-subscriber bounded backpressure.
 
+use crate::fmp4::Aac;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use corvette_domain::CameraId;
 use tokio::sync::Notify;
@@ -29,8 +30,16 @@ pub struct PublishReport {
     pub disconnected_slow: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tracks {
+    Published,
+    VideoOnly,
+    WithAac,
+}
+
 #[derive(Debug)]
 struct SubscriberQueue {
+    tracks: Tracks,
     capacity: usize,
     policy: BackpressurePolicy,
     queue: Mutex<VecDeque<Arc<EncodedPacket>>>,
@@ -43,12 +52,14 @@ struct SubscriberQueue {
 #[derive(Debug)]
 pub struct PacketSubscription {
     inner: Arc<SubscriberQueue>,
+    pub(crate) audio: Arc<OnceLock<Aac>>,
 }
 
 /// Single-publisher, multi-subscriber zero-copy packet fan-out bus for one camera.
 #[derive(Debug)]
 pub struct PacketBus {
     camera_id: CameraId,
+    pub(crate) audio: Arc<OnceLock<Aac>>,
     subscribers: Mutex<Vec<std::sync::Weak<SubscriberQueue>>>,
 }
 
@@ -58,6 +69,7 @@ impl PacketBus {
     pub fn new(camera_id: CameraId) -> Self {
         Self {
             camera_id,
+            audio: Arc::default(),
             subscribers: Mutex::new(Vec::new()),
         }
     }
@@ -74,6 +86,43 @@ impl PacketBus {
         capacity: usize,
         policy: BackpressurePolicy,
     ) -> Result<PacketSubscription, MediaError> {
+        self.add_queue(capacity, policy, Tracks::Published)
+    }
+
+    pub fn subscribe_video(&self, capacity: usize) -> Result<PacketSubscription, MediaError> {
+        self.add_queue(
+            capacity,
+            BackpressurePolicy::DisconnectSlow,
+            Tracks::VideoOnly,
+        )
+    }
+
+    /// AAC is negotiated only for an explicitly enabled live subscriber.
+    pub fn subscribe_live(&self, audio: bool) -> Result<PacketSubscription, MediaError> {
+        self.add_queue(
+            256,
+            BackpressurePolicy::DropOldest,
+            if audio {
+                Tracks::WithAac
+            } else {
+                Tracks::VideoOnly
+            },
+        )
+    }
+    pub(crate) fn wants_audio(&self) -> bool {
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|s| s.upgrade())
+            .any(|s| s.tracks == Tracks::WithAac)
+    }
+    fn add_queue(
+        &self,
+        capacity: usize,
+        policy: BackpressurePolicy,
+        tracks: Tracks,
+    ) -> Result<PacketSubscription, MediaError> {
         if capacity == 0 {
             return Err(MediaError::InvalidCapacity(
                 "subscription capacity must be > 0".to_owned(),
@@ -81,6 +130,7 @@ impl PacketBus {
         }
         let inner = Arc::new(SubscriberQueue {
             capacity,
+            tracks,
             policy,
             queue: Mutex::new(VecDeque::with_capacity(capacity)),
             closed: AtomicBool::new(false),
@@ -92,7 +142,10 @@ impl PacketBus {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         subs.push(Arc::downgrade(&inner));
-        Ok(PacketSubscription { inner })
+        Ok(PacketSubscription {
+            inner,
+            audio: self.audio.clone(),
+        })
     }
 
     /// Publishes an `Arc<EncodedPacket>` to all active subscribers without copying payloads.
@@ -109,6 +162,10 @@ impl PacketBus {
             };
             if sub.closed.load(Ordering::Acquire) {
                 return false;
+            }
+            if sub.tracks == Tracks::VideoOnly && packet.role == corvette_domain::StreamRole::Audio
+            {
+                return true;
             }
             push_to_subscriber(&sub, &packet, &mut report)
         });

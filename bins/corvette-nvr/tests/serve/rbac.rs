@@ -1,6 +1,4 @@
 use super::*;
-const VIEWER: &str = "separate viewer password";
-const ORIGIN: &str = "https://localhost";
 
 async fn deny_management(rest: &mut Rest, cookie: &str) {
     for (method, path) in [

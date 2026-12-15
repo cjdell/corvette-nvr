@@ -206,6 +206,36 @@ producer in M1. The server closes malformed, duplicate, unknown or unauthorized
 subscriptions, lagging review consumers and revoked sessions. Limits: 32 sockets,
 4 KiB inbound messages, two seconds per write. No camera commands are accepted.
 
+## Authenticated live video
+
+Enable HTTPS, sign in, and use a camera granted to that account. An active
+`record` input also supplies live video. To stream without recording, set
+`continuous_days: 0` and use `roles: [live]`. To include optional AAC from the
+same RTSP input, use `[live, audio]` or `[record, live, audio]`. Recording stays
+video-only. Active live and record roles must use one URL per camera. A live-only
+source connects at startup; the fMP4 mux waits for a viewer.
+
+For camera `driveway`, use the same origin and session cookie on every request:
+
+- `wss://127.0.0.1:8971/api/live/driveway/mse` (HTTP/1.1 WebSocket): append the
+  first binary message (`ftyp` + `moov`) and subsequent binary messages (`moof`
+  + `mdat`) to a compatible MediaSource buffer in order. Start at the first
+  buffered timestamp. Reconnect with a fresh buffer after a source change or
+  slow-reader disconnect. This is a receive-only socket, not a `/ws` topic.
+- `https://127.0.0.1:8971/api/live/driveway/index.m3u8`: retry `503` while
+  waiting for the first complete keyframe interval. Follow relative `EXT-X-MAP`
+  and `.m4s` URLs. Reload the playlist on an expired fragment (`404`). Both the
+  manifest and media require authentication (`401`) and camera access (`403`).
+
+Use H.264 or H.265 without reordered frames. Browser codec support varies;
+there is no transcoder. Use a keyframe every second for low latency. Each
+fragment closes at the next keyframe; intervals longer than four seconds or
+larger than 8 MiB are discarded until a fresh keyframe. This is standard HLS,
+not LL-HLS. The playlist targets 12 seconds, with up to 32 seconds of history
+bounded by 128 fragments and 16 MiB per active camera. Inactive clients do not
+block recording. HLS demand expires after 32 seconds without a request. MSE and
+`/ws` share the 32-socket limit.
+
 ## Quickstart Developer Commands
 
 ```bash

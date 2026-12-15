@@ -33,14 +33,13 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
     // Register only scoped, read-only handlers in this group. The fallback requires
     // management rights, including unimplemented media and administrative paths.
     crate::rest::routes()
-        .route(
-            "/ws",
-            get(crate::ws::upgrade).layer(Extension(Arc::new(tokio::sync::Semaphore::new(32)))),
-        )
+        .merge(crate::live::routes())
+        .route("/ws", get(crate::ws::upgrade))
         .route(
             "/api/profile",
             get(|Extension(profile): Extension<Profile>| async move { Json(profile) }),
         )
+        .layer(Extension(Arc::new(tokio::sync::Semaphore::new(32))))
         .route_layer(middleware::from_fn_with_state(
             (auth.clone(), Policy::Read),
             require_session,

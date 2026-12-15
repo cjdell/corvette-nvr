@@ -94,17 +94,21 @@ fn recorded_payload(dir: &Path, cam: &CameraId, row: &RecordingSegment) -> Vec<u
 async fn recorded(dir: &Path, cam: &str, count: usize) {
     let db = StorageDb::open(&dir.join("index.sqlite")).expect("reopen");
     let cam = CameraId::new(cam).expect("id");
-    loop {
-        let rows = db.list_segments_for_camera(&cam).expect("rows");
-        if rows.len() >= count {
-            assert_eq!(rows.len(), count);
-            for row in &rows {
-                assert!(!recorded_payload(dir, &cam, row).is_empty());
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let rows = db.list_segments_for_camera(&cam).expect("rows");
+            if rows.len() >= count {
+                assert_eq!(rows.len(), count);
+                for row in &rows {
+                    assert!(!recorded_payload(dir, &cam, row).is_empty());
+                }
+                return;
             }
-            return;
+            sleep(Duration::from_millis(10)).await;
         }
-        sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("fixture segment was not indexed");
 }
 
 // @REQ-FND-001 @REQ-FND-003 @REQ-STR-001 @REQ-REC-001 @REQ-CFG-003 @REQ-ING-005

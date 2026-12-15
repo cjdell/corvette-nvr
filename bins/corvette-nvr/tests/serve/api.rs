@@ -9,6 +9,9 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
+const ORIGIN: &str = "https://localhost";
+const VIEWER: &str = "separate viewer password";
+
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
 struct Rest(http2::SendRequest<Empty<Bytes>>);
 impl Client {
@@ -45,23 +48,49 @@ impl Rest {
         self.call("GET", path, cookie, status).await
     }
     async fn call(&mut self, method: &str, path: &str, cookie: &str, status: u16) -> Value {
+        let bytes = self
+            .fetch(method, path, cookie, status, "application/json")
+            .await;
+        if status == 200 {
+            redacted_json(&bytes)
+        } else {
+            Value::Null
+        }
+    }
+    async fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        mime: &str,
+    ) -> hyper::Response<hyper::body::Incoming> {
         let req = Request::builder()
             .method(method)
             .uri(format!("https://localhost/api/{path}"))
             .header("cookie", cookie)
-            .header("accept", "application/json")
+            .header("accept", mime)
             .body(Empty::new())
             .expect("request");
         let res = self.0.send_request(req).await.expect("response");
         assert_eq!(res.version(), hyper::Version::HTTP_2);
+        res
+    }
+    async fn fetch(
+        &mut self,
+        method: &str,
+        path: &str,
+        cookie: &str,
+        status: u16,
+        mime: &str,
+    ) -> Bytes {
+        let res = self.send(method, path, cookie, mime).await;
         assert_eq!(res.status(), status, "{path}");
         if status != 200 {
-            return Value::Null;
+            return Bytes::new();
         }
         assert_eq!(res.headers()["cache-control"], "no-store");
-        assert_eq!(res.headers()["content-type"], "application/json");
-        let bytes = res.into_body().collect().await.expect("body").to_bytes();
-        redacted_json(&bytes)
+        assert_eq!(res.headers()["content-type"], mime);
+        res.into_body().collect().await.expect("body").to_bytes()
     }
 }
 fn redacted_json(bytes: &[u8]) -> Value {
@@ -259,3 +288,6 @@ async fn protected_http2_and_multiplexed_topics_use_the_same_camera_grants() {
 
 #[path = "rbac.rs"]
 mod rbac;
+
+#[path = "live.rs"]
+mod live;

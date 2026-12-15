@@ -2,6 +2,7 @@
 
 pub mod fmp4;
 pub mod ingest;
+pub mod live;
 pub mod packet;
 pub mod packet_bus;
 pub mod probe;
