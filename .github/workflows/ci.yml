@@ -33,3 +33,18 @@ jobs:
         with:
           tool: cargo-nextest
       - run: just recording-gate
+
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts && npm run check
+        working-directory: web
+      - run: cargo test --locked --release -p corvette-nvr --test serve --no-run
+      - run: npm test
+        working-directory: web

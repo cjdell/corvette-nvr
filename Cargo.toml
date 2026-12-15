@@ -34,6 +34,8 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc", "pass
 getrandom = "0.4"
 sha2 = "0.10"
 corvette-api = { version = "0.1.0", path = "crates/corvette-api" }
+rust-embed = { version = "8.14", features = ["debug-embed", "deterministic-timestamps"] }
+flate2 = "1"
 axum = { version = "0.8", default-features = false, features = ["json", "ws", "query"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }

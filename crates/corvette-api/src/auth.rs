@@ -1,4 +1,4 @@
-//! Deny by default. Only the password exchange is outside session middleware.
+//! Deny by default. Public routes serve the shell, session presence and password exchange only.
 use crate::{
     accounts::{Accounts, MANAGE, READ, Role},
     limits::Limits,
@@ -34,6 +34,7 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
     // management rights, including unimplemented media and administrative paths.
     crate::rest::routes()
         .merge(crate::live::routes())
+        .route("/api/favorites", get(crate::favorites::read))
         .route("/ws", get(crate::ws::upgrade))
         .route(
             "/api/profile",
@@ -44,18 +45,25 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
             (auth.clone(), Policy::Read),
             require_session,
         ))
-        .route(
-            "/api/logout",
-            post(logout).layer(middleware::from_fn_with_state(
-                (auth.clone(), Policy::Logout),
-                require_session,
-            )),
+        .merge(
+            Router::new()
+                .route("/api/logout", post(logout))
+                .route(
+                    "/api/favorites",
+                    post(crate::favorites::replace).layer(DefaultBodyLimit::max(16384)),
+                )
+                .route_layer(middleware::from_fn_with_state(
+                    (auth.clone(), Policy::SelfService),
+                    require_session,
+                )),
         )
         .fallback(
             axum::routing::any(|| async { StatusCode::NOT_FOUND }).layer(
                 middleware::from_fn_with_state((auth.clone(), Policy::Manage), require_session),
             ),
         )
+        .merge(crate::ui::routes())
+        .route("/session", get(session_present))
         .route("/api/login", post(login).layer(DefaultBodyLimit::max(4096)))
         .with_state(auth)
 }
@@ -63,13 +71,13 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
 #[derive(Clone, Copy)]
 enum Policy {
     Read,
-    Logout,
+    SelfService,
     Manage,
 }
 
 #[derive(Clone, serde::Serialize)]
-struct Profile {
-    username: String,
+pub(crate) struct Profile {
+    pub(crate) username: String,
     role: Role,
 }
 
@@ -176,6 +184,15 @@ fn set_cookie(token: &str, seconds: u64) -> Response {
         .into_response()
 }
 
+// No cookie, username or camera information is exposed to the public shell.
+async fn session_present(State(auth): State<Auth>, headers: HeaderMap) -> impl IntoResponse {
+    let sessions = auth.sessions.lock().await;
+    let active = session_id(&headers)
+        .and_then(|id| sessions.owner(id, Instant::now()))
+        .is_some();
+    ([(header::CACHE_CONTROL, "no-store")], Json(active))
+}
+
 fn session_id(headers: &HeaderMap) -> Option<DigestId> {
     let mut tokens = headers
         .get_all(header::COOKIE)
@@ -217,7 +234,7 @@ async fn require_session(
         .to_owned();
     let account = auth.accounts.get(&username).ok_or(DENIED)?;
     let needed = match (policy, request.method().as_str()) {
-        (Policy::Read, "GET" | "HEAD") | (Policy::Logout, "POST") => READ,
+        (Policy::Read, "GET" | "HEAD") | (Policy::SelfService, "POST") => READ,
         _ => MANAGE,
     };
     if !account.role.permits(needed) {
@@ -228,6 +245,7 @@ async fn require_session(
         role: account.role,
     });
     request.extensions_mut().insert(account.view.clone());
+    request.extensions_mut().insert(account.favorites.clone());
     let session = Session {
         id,
         sessions: auth.sessions,

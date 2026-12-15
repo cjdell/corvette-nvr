@@ -23,6 +23,7 @@ impl Role {
 
 pub(crate) struct Account {
     pub verifier: Verifier,
+    pub favorites: crate::favorites::Favorites,
     pub role: Role,
     pub view: Arc<Catalog>,
 }
@@ -43,6 +44,7 @@ pub(crate) fn load(
         accounts.insert(
             name.as_str().to_owned(),
             Arc::new(Account {
+                favorites: Default::default(),
                 verifier,
                 role: Role::Viewer,
                 view: Arc::new(catalog.restrict(grants)),
@@ -52,6 +54,7 @@ pub(crate) fn load(
     accounts.insert(
         ADMIN.into(),
         Arc::new(Account {
+            favorites: Default::default(),
             verifier,
             role: Role::Admin,
             view: catalog,

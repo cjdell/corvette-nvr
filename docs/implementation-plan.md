@@ -207,6 +207,22 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [checks](https://github.com/luizbon/corvette-nvr/pull/112/checks) track final
   CRAP, mutation, duplication, playback evidence and merge status.
 
+**PR 10 — [#113: Embedded live dashboard](https://github.com/luizbon/corvette-nvr/pull/113)**
+
+- #96 (REQ-UI-003): [Chrome desktop and mobile](../web/tests/live.spec.ts)
+  exercise the release binary, installation prerequisites, real H.264 playback,
+  camera groups, focus, two-core paging, reload and socket cleanup. [Asset
+  tests](../crates/corvette-api/src/ui.rs) verify gzip and identity responses.
+- Follow-ups: #23 (REQ-SEC-003), #26 (REQ-SEC-006) and #90 (REQ-INT-002)
+  use the existing sign-in and filtered configuration. [HTTPS tests](../bins/corvette-nvr/tests/serve/dashboard.rs)
+  verify the public boundary, revocation, atomic favorite updates and account
+  isolation. #41 (REQ-STR-002) supplies MSE and native HLS; the Chrome gate
+  exercises MSE. WebRTC and MJPEG remain separate work (#42, #43).
+- [Operator guide](../README.md#embedded-live-dashboard). Reuse session policy,
+  the scoped catalog and RTSP fixture. [PR record](https://github.com/luizbon/corvette-nvr/pull/113)
+  and [checks](https://github.com/luizbon/corvette-nvr/pull/113/checks) track
+  exact-head browser, CRAP, mutation and duplication evidence and merge status.
+
 ### 1. Prove a recording from the binary
 
 Track these as follow-ups to closed issues, not new feature requirements. Start with H.264 video and continuous recording; do not wait for a UI, inference model or physical camera.

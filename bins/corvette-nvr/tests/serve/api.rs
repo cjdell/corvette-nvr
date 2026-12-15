@@ -64,9 +64,14 @@ impl Rest {
         cookie: &str,
         mime: &str,
     ) -> hyper::Response<hyper::body::Incoming> {
+        let path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/api/{path}")
+        };
         let req = Request::builder()
             .method(method)
-            .uri(format!("https://localhost/api/{path}"))
+            .uri(format!("https://localhost{path}"))
             .header("cookie", cookie)
             .header("accept", mime)
             .body(Empty::new())
@@ -291,3 +296,6 @@ mod rbac;
 
 #[path = "live.rs"]
 mod live;
+
+#[path = "dashboard.rs"]
+mod dashboard;

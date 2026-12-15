@@ -21,3 +21,8 @@
 .idea/
 .vscode/
 *.swp
+
+# React / Playwright tooling
+/web/node_modules/
+/web/test-results/
+/web/playwright-report/
