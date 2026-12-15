@@ -1,4 +1,4 @@
-import { expect, test, chromium, type Page } from '@playwright/test';
+import { expect, test, chromium, type Page, type WebSocket } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { X509Certificate, createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -50,13 +50,19 @@ for (const mobile of [false, true]) {
       const errors: string[] = [];
       page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
       page.on('pageerror', err => errors.push(err.message));
-      const streams = new Set<string>();
+      // A reload discards the previous JS context. Count individual sockets even on the same URL.
+      const streams = new Map<WebSocket, string>();
+      page.on('framenavigated', frame => {
+        if (frame === page.mainFrame()) streams.clear();
+      });
+      const onlyStream = (camera: string) =>
+        expect.poll(() => [...streams.values()]).toEqual([`/api/live/${camera}/mse`]);
       const opened: string[] = [];
       page.on('websocket', ws => {
         const path = new URL(ws.url()).pathname;
         opened.push(path);
-        streams.add(path);
-        ws.on('close', () => streams.delete(path));
+        streams.set(ws, path);
+        ws.on('close', () => streams.delete(ws));
       });
       const cdp = await page.context().newCDPSession(page);
       await cdp.send('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: 4 });
@@ -77,34 +83,44 @@ for (const mobile of [false, true]) {
       await page.getByRole('button', { name: 'Favorite door' }).click();
       await page.getByRole('button', { name: 'Favorites' }).click();
       await playing(page, 1);
-      await expect.poll(() => [...streams]).toEqual(['/api/live/door/mse']);
+      await onlyStream('door');
       await page.getByRole('button', { name: 'All cameras' }).click();
       await playing(page, 2);
       await page.getByRole('button', { name: 'Focus yard' }).click();
       await playing(page, 1);
-      await expect.poll(() => [...streams]).toEqual(['/api/live/yard/mse']);
+      await onlyStream('yard');
       await page.getByRole('button', { name: 'Back to grid' }).click();
       await playing(page, 2);
       expect(opened.sort()).toEqual(['door','door','yard','yard'].map(id => `/api/live/${id}/mse`));
       await page.reload();
       await page.getByRole('button', { name: 'Favorites' }).click();
       await playing(page, 1);
+      await onlyStream('door');
       await expect(page.getByRole('button', { name: 'Favorite door' })).toHaveAttribute('aria-pressed', 'true');
       if (!mobile) {
         await cdp.send('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: 2 });
         await page.reload();
         await playing(page, 1);
-        await expect.poll(() => [...streams]).toEqual(['/api/live/door/mse']);
+        await onlyStream('door');
         await page.getByRole('button', {name:'Next cameras'}).click();
         await playing(page, 1);
-        await expect.poll(() => [...streams]).toEqual(['/api/live/yard/mse']);
+        await onlyStream('yard');
         await page.getByRole('button', {name:'Previous cameras'}).click();
         await playing(page, 1);
-        await expect.poll(() => [...streams]).toEqual(['/api/live/door/mse']);
+        await onlyStream('door');
       }
+      const requests: string[] = [];
+      page.on('request', req => {
+        const path = new URL(req.url()).pathname;
+        if (path === '/session' || path.startsWith('/api/')) requests.push(`${req.method()} ${path}`);
+      });
       await page.getByRole('button', { name: 'Sign out' }).click();
       await expect(page.getByLabel('Username')).toBeVisible();
       await expect.poll(() => streams.size).toBe(0);
+      expect(requests).toEqual(['POST /api/logout']);
+      await page.reload();
+      await expect(page.getByLabel('Username')).toBeVisible();
+      await expect(page.locator('video')).toHaveCount(0);
       expect(await page.evaluate(async () => [localStorage.length, sessionStorage.length, ...(await caches.keys())])).toEqual([0, 0]);
       expect(errors).toEqual([]);
     } finally {
