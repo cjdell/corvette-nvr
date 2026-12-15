@@ -184,8 +184,7 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [bounded timeline reads](../crates/corvette-storage/tests/recording_and_retention.rs).
   Live streaming, snapshot and export handlers must use the same scope when
   implemented. There is no remote user management or live config reload.
-- [Operator guide](../README.md#read-only-viewers). Preflight: 90 tests passed;
-  the only duplicated block after sharing fixture setup was a test declaration.
+- [Operator guide](../README.md#read-only-viewers). The only duplicated block after sharing fixture setup was a test declaration.
   See the [PR record](https://github.com/luizbon/corvette-nvr/pull/111) and
   [CI checks](https://github.com/luizbon/corvette-nvr/pull/111/checks) for
   final-head CRAP, mutation counts, recording performance and merge status.

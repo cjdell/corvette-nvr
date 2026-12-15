@@ -4,15 +4,15 @@ use corvette_config::HttpsConfig;
 use corvette_security::admin::{ADMIN, Verifier};
 use std::{collections::HashMap, io, path::Path, sync::Arc};
 
-pub(crate) const READ: u8 = 1;
-pub(crate) const MANAGE: u8 = 2;
+pub(crate) const READ: u8 = 0b01;
+pub(crate) const MANAGE: u8 = 0b10;
 
 #[derive(Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub(crate) enum Role {
     Viewer = READ,
-    Admin = READ | MANAGE,
+    Admin = 0b11, // READ and MANAGE; future permission bits remain opt-in.
 }
 
 impl Role {
@@ -67,6 +67,20 @@ mod tests {
     use corvette_config::CorvetteConfig;
     use corvette_domain::HardwareTier;
     use corvette_security::SecretValue;
+
+    // @REQ-SEC-006
+    #[test]
+    fn roles_grant_only_the_declared_permissions() {
+        assert!(Role::Viewer.permits(READ));
+        assert!(!Role::Viewer.permits(MANAGE));
+        assert!(!Role::Viewer.permits(READ | MANAGE));
+        assert!(Role::Admin.permits(READ));
+        assert!(Role::Admin.permits(MANAGE));
+        assert!(Role::Admin.permits(READ | MANAGE));
+        for role in [Role::Admin, Role::Viewer] {
+            assert!(!role.permits(0b100));
+        }
+    }
 
     // @REQ-SEC-003 @REQ-SEC-006
     #[test]
