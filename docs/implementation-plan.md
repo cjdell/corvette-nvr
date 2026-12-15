@@ -118,7 +118,23 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   subscriber while recording. This tests the packet bus, not authenticated live
   clients. Repeat with live view after #41. #19 still needs model lifecycle and
   route checks. #20 still needs Criterion benchmarks and hardware profile coverage.
+- [Merged as `ade059c`](https://github.com/luizbon/corvette-nvr/commit/ade059c79c31497d49ea8addbf10f370d201d899) with both CI jobs green, no new duplication, all 784 viable mutants caught and no timeouts.
 
+**PR 5 — [#108: Loopback HTTPS and live certificate renewal](https://github.com/luizbon/corvette-nvr/pull/108)**
+
+- #22 (REQ-SEC-002): `corvette-api` binds only `127.0.0.1` when [configured](../README.md#optional-loopback-https).
+  The `https` config test rejects incomplete settings and address overrides.
+  The binary tests cover isolated TLS 1.3/1.2 handshakes, bad identities and
+  bind failures, a mismatched renewal, replacement on a new handshake, and
+  recording before and after rotation on one RTSP connection without a restart.
+- Follow-up #21 (REQ-SEC-001): Rustls/AWS-LC with version-specific ISC license
+  reviews, not a global allowlist change. No OpenSSL transport dependency.
+- Partial #23 (REQ-SEC-003): deny HTTP requests with 401. No authentication,
+  account bootstrap, session management or throttling yet. Keep #23 open.
+- [CI checks](https://github.com/luizbon/corvette-nvr/pull/108/checks) and the
+  [PR record](https://github.com/luizbon/corvette-nvr/pull/108) track the final
+  tested SHA, CRAP, mutation, deduplication and merge result. Local preflight:
+  72 tests passed, maximum CRAP 20.01; no new duplicated logic.
 
 ### 1. Prove a recording from the binary
 

@@ -13,6 +13,15 @@ allow = [
     "Zlib",
 ]
 
+# Rustls/AWS-LC transport: reviewed permissive ISC notices. Require a new review
+# on version changes rather than admitting ISC for unrelated dependencies.
+exceptions = [
+    { crate = "aws-lc-rs@1.20.0", allow = ["ISC"] },
+    { crate = "aws-lc-sys@0.48.0", allow = ["ISC"] },
+    { crate = "rustls-webpki@0.103.17", allow = ["ISC"] },
+    { crate = "untrusted@0.9.0", allow = ["ISC"] },
+]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

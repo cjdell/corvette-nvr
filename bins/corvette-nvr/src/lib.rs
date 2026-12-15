@@ -258,6 +258,16 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         return ExitCode::FAILURE;
     };
 
+    let https = match resolved.config.https {
+        Some(config) => match rt.block_on(corvette_api::Https::bind(base, config)) {
+            Ok(transport) => Some(transport),
+            Err(reason) => {
+                let _ = writeln!(err, "Cannot start HTTPS: {reason}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let cameras = worker.ids();
     let hooks = worker.hooks();
     let supervisor = Supervisor::new(
@@ -278,7 +288,14 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
                 sig.cancel();
             });
         }
-        supervisor.run_cameras(cameras).await
+        let recording = supervisor.run_cameras(cameras);
+        match https {
+            None => recording.await,
+            Some(listener) => tokio::select! {
+                summary = recording => summary,
+                never = listener.serve() => never,
+            },
+        }
     });
 
     rt.shutdown_background();

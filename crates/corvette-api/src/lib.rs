@@ -1,0 +1,94 @@
+//! Opt-in, loopback-only HTTPS transport for the NVR.
+mod identity;
+
+use axum::{Router, http::StatusCode};
+use corvette_config::HttpsConfig;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+    service::TowerToHyperService,
+};
+use identity::{Files, Identity};
+use std::{net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::{self, timeout},
+};
+use tokio_rustls::TlsAcceptor;
+
+/// Bound before starting cameras. Dropping `serve` closes the listener and its tasks.
+pub struct Https {
+    socket: TcpListener,
+    files: Arc<Files>,
+    identity: Identity,
+}
+
+impl Https {
+    pub async fn bind(base: &Path, config: HttpsConfig) -> Result<Self, &'static str> {
+        let address = (Ipv4Addr::LOCALHOST, config.port.get());
+        let files = Arc::new(Files {
+            base: base
+                .canonicalize()
+                .map_err(|_| "invalid configuration directory")?,
+            config,
+        });
+        let identity = files
+            .load(None)
+            .await
+            .ok()
+            .flatten()
+            .ok_or("invalid TLS identity")?;
+        let socket = TcpListener::bind(address)
+            .await
+            .map_err(|_| "loopback bind failed")?;
+        Ok(Self {
+            socket,
+            files,
+            identity,
+        })
+    }
+
+    pub async fn serve(mut self) -> ! {
+        // No public handler until authentication is installed (#23).
+        let app = Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
+        let mut clients = JoinSet::new();
+        let mut renew = time::interval(Duration::from_millis(500));
+        renew.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut failed = false;
+        loop {
+            tokio::select! {
+                _ = renew.tick() => {
+                    let update = self.files.load(Some(&self.identity)).await;
+                    let warn = !failed;
+                    failed = update.is_err();
+                    match update {
+                        Ok(Some(next)) => {
+                            self.identity = next;
+                            tracing::info!("HTTPS certificate reloaded");
+                        }
+                        Err(()) if warn => tracing::warn!("HTTPS renewal failed; keeping previous TLS identity"),
+                        _ => {}
+                    }
+                }
+                _ = clients.join_next(), if !clients.is_empty() => {}
+                incoming = self.socket.accept(), if clients.len() < 32 => match incoming {
+                    Ok((tcp, _)) => {
+                        clients.spawn(connection(tcp, self.identity.acceptor.clone(), app.clone()));
+                    }
+                    Err(_) => time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        }
+    }
+}
+
+async fn connection(tcp: TcpStream, acceptor: TlsAcceptor, app: Router) {
+    let Ok(Ok(tls)) = timeout(Duration::from_secs(5), acceptor.accept(tcp)).await else {
+        return;
+    };
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http2().max_concurrent_streams(16);
+    let request = http.serve_connection(TokioIo::new(tls), TowerToHyperService::new(app));
+    let _ = timeout(Duration::from_secs(30), request).await;
+}
