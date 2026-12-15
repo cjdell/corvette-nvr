@@ -1,4 +1,5 @@
 //! Opt-in, loopback-only HTTPS transport for the NVR.
+mod accounts;
 mod auth;
 mod catalog;
 mod rest;
@@ -10,7 +11,6 @@ mod ws;
 
 use axum::{Extension, Router};
 use corvette_config::HttpsConfig;
-use corvette_security::admin::Admin;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto,
@@ -55,14 +55,16 @@ impl Https {
         let socket = TcpListener::bind(address)
             .await
             .map_err(|_| "loopback bind failed")?;
-        let base = files.base.clone();
-        let admin = tokio::task::spawn_blocking(move || Admin::load(&base))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or("invalid administrator file")?;
+        let source = files.clone();
+        let users = tokio::task::spawn_blocking(move || {
+            accounts::load(&source.base, &source.config, catalog)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("invalid account file")?;
         Ok(Self {
-            app: auth::routes(admin).layer(Extension(catalog)),
+            app: auth::routes(users),
             socket,
             files,
             identity,

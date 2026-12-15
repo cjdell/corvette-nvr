@@ -99,7 +99,7 @@ port or file paths.
 Configure loopback HTTPS above. As the NVR service account, initialize the one
 `admin` account **before starting `serve`** (or restart after setup). Use a
 separate, operator-controlled directory per installation. All configurations in
-the same directory share the same `admin.phc` file. There is no default password
+the same directory share the same administrator and viewer verifier files. There is no default password
 and no network setup endpoint.
 
 ```bash
@@ -118,18 +118,54 @@ a missing file keeps access locked.
 
 | Request | Result |
 | --- | --- |
-| `POST /api/login` | Send JSON with `user` set to `admin` and `password` over verified HTTPS. Success: 204 with a Secure, HttpOnly, SameSite=Strict `__Host-corvette` cookie. |
-| `GET /api/profile` | Send the session cookie to get the current username. Missing, expired or revoked session: 401. |
+| `POST /api/login` | Send JSON with `user` (admin or configured viewer name) and `password` over verified HTTPS. Success: 204 with a Secure, HttpOnly, SameSite=Strict `__Host-corvette` cookie. |
+| `GET /api/profile` | Send the session cookie to get the current username and role. Missing, expired or revoked session: 401. |
 | `POST /api/logout` | With the cookie, revokes that session and clears the cookie (204). |
 
-Sessions expire after one hour, on restart or when evicted (16 most recent).
+Sessions expire after one hour, on restart or when evicted (16 most recent across all users).
 Only one password check runs at once. A busy verifier or the fifth failed
 login returns **429** with `Retry-After` and emits a `login_throttled` warning
 on the `audit` tracing target. Delay doubles from one to 64 seconds. Limits
-are in memory per socket IP and administrator account, reset on successful
+are in memory per socket IP and configured account, reset on successful
 login for that IP/account, after 15 minutes of inactivity or on restart.
 Forwarded identity and IP headers are ignored. MFA and trusted proxy login
 are not implemented.
+
+## Read-only viewers
+
+Initialize the administrator first. For each viewer, create a separate local
+verifier using a new password, following the same password and file rules:
+
+```bash
+python3 -c 'import getpass; print(getpass.getpass("Viewer password: "))' | corvette-nvr init-viewer config.yml guest
+```
+
+The command creates `viewer-guest.phc` without overwriting it. Names must be
+1–64 lowercase ASCII letters, digits, `_` or `-`, starting with a letter or
+digit. `admin` is reserved. Put **only camera IDs**, not passwords, under
+`https.viewers` in the existing HTTPS block. For example:
+
+```yaml
+https:
+  port: 8971
+  certificate: tls/chain.pem
+  private_key: tls/key.pem
+  viewers:
+    guest: [driveway]
+```
+
+Restart `serve` to apply account or grant changes. This invalidates all old
+sessions and sockets. Both the named verifier and the YAML entry are required;
+a missing administrator locks all accounts. With an administrator present,
+a missing or invalid configured viewer file prevents startup. To revoke a
+viewer, remove the YAML entry and restart; securely retire the verifier before
+reusing that name. `guest: []` permits login but no camera access.
+
+Viewers can read the filtered configuration, stats, events and recording
+metadata, subscribe to authorized topics and log out. They cannot change
+settings, delete recordings or start Media Sync. Unclassified routes, including
+as-yet unimplemented snapshot, stream and export downloads, are denied to
+viewers (403). This does not create those media or administrative services.
 
 ## Authenticated REST and WebSockets
 
@@ -137,7 +173,7 @@ Use the login cookie above on the same HTTPS listener. Optionally add
 `allowed_cameras: [driveway]` inside `https` to limit what the local admin can
 see. Omit the key for all configured cameras or use `[]` for none. Unknown IDs
 and `null` are rejected. Restart to change access. This limits API visibility,
-not recording. There are no separate viewer accounts yet.
+not recording. Viewers can never exceed this limit.
 
 | GET request | Response over HTTP/2 or HTTP/1.1 |
 | --- | --- |
@@ -145,13 +181,17 @@ not recording. There are no separate viewer accounts yet.
 | `/api/config` | Public camera settings only; no source URLs, credential fields or file paths. |
 | `/api/stats` | Service uptime and per-camera watchdog status, counters and quality. `camera_fps` averages frame intervals using stream timestamps since connection; idle, stalled and disconnected cameras report zero. |
 | `/api/events?cameras=driveway&limit=10` | Empty JSON array until detection events exist. Optional `cameras` (alias `camera`) takes `all` or comma-separated visible IDs; `limit` is 1–65535. |
+| `/api/{camera}/recordings` | Up to 100 indexed segments, newest first, with `camera`, `start_time` and `end_time` in Unix seconds. No file paths or media bytes. |
 
 Unknown query parameters return 400. An inaccessible or unknown camera in the
 events filter returns 403. These endpoints implement the M1 subset, not all
 Frigate filters or analytics fields.
 
 Connect to `wss://localhost:8971/ws` using the same authenticated session and
-an HTTP/1.1 upgrade. Browser origins must match the HTTPS host and port. Send a
+an HTTP/1.1 upgrade. Browser origins must match the HTTPS host and port.
+Optionally narrow a socket to one authorized camera with `/ws?camera=driveway`.
+Forbidden cameras get HTTP 403 before upgrade. A forbidden subscription after
+upgrade closes the socket with code 1008 and reason `403 Forbidden`. Send a
 text frame to **replace** this socket's subscriptions, for example:
 
 ```json

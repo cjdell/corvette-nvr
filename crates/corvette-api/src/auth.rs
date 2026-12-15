@@ -1,5 +1,6 @@
 //! Deny by default. Only the password exchange is outside session middleware.
 use crate::{
+    accounts::{Accounts, MANAGE, READ, Role},
     limits::Limits,
     sessions::{self, DigestId, Sessions},
 };
@@ -11,25 +12,26 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use corvette_security::{SecretValue, admin::Admin};
+use corvette_security::{SecretValue, admin::ADMIN};
 use serde::Deserialize;
 use std::{net::IpAddr, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
-const ADMIN: &str = "admin";
 const COOKIE: &str = "__Host-corvette=";
 const DENIED: StatusCode = StatusCode::UNAUTHORIZED;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
 #[derive(Clone)]
 struct Auth {
-    admin: Option<Arc<Admin>>,
+    accounts: Arc<Accounts>,
     limits: Arc<Mutex<Limits>>,
     sessions: Arc<Mutex<Sessions>>,
 }
 
-pub(crate) fn routes(admin: Option<Admin>) -> Router {
-    let auth = Auth::new(admin);
+pub(crate) fn routes(accounts: Accounts) -> Router {
+    let auth = Auth::new(accounts);
+    // Register only scoped, read-only handlers in this group. The fallback requires
+    // management rights, including unimplemented media and administrative paths.
     crate::rest::routes()
         .route(
             "/ws",
@@ -37,21 +39,39 @@ pub(crate) fn routes(admin: Option<Admin>) -> Router {
         )
         .route(
             "/api/profile",
-            get(|| async { Json(Profile { username: ADMIN }) }),
+            get(|Extension(profile): Extension<Profile>| async move { Json(profile) }),
         )
-        .route("/api/logout", post(logout))
-        .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(middleware::from_fn_with_state(
-            auth.clone(),
+        .route_layer(middleware::from_fn_with_state(
+            (auth.clone(), Policy::Read),
             require_session,
         ))
+        .route(
+            "/api/logout",
+            post(logout).layer(middleware::from_fn_with_state(
+                (auth.clone(), Policy::Logout),
+                require_session,
+            )),
+        )
+        .fallback(
+            axum::routing::any(|| async { StatusCode::NOT_FOUND }).layer(
+                middleware::from_fn_with_state((auth.clone(), Policy::Manage), require_session),
+            ),
+        )
         .route("/api/login", post(login).layer(DefaultBodyLimit::max(4096)))
         .with_state(auth)
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy)]
+enum Policy {
+    Read,
+    Logout,
+    Manage,
+}
+
+#[derive(Clone, serde::Serialize)]
 struct Profile {
-    username: &'static str,
+    username: String,
+    role: Role,
 }
 
 #[derive(Deserialize)]
@@ -62,39 +82,46 @@ struct Login {
 }
 
 enum Outcome {
-    Granted,
+    Granted(String),
     Rejected,
     Throttled(u64),
 }
 
 impl Auth {
-    fn new(admin: Option<Admin>) -> Self {
+    fn new(accounts: Accounts) -> Self {
         Self {
-            admin: admin.map(Arc::new),
+            accounts: Arc::new(accounts),
             limits: Arc::default(),
             sessions: Arc::default(),
         }
     }
 
     async fn verify(&self, peer: IpAddr, input: Login) -> Result<Outcome, StatusCode> {
-        let admin = self.admin.clone().ok_or(DENIED)?;
+        // Unknown users still pay the cost of one password check.
+        let account = self.accounts.get(&input.user);
+        let name = account.map(|_| input.user);
+        let check = account
+            .or_else(|| self.accounts.get(ADMIN))
+            .ok_or(DENIED)?
+            .clone();
         // Hold the sole verification slot through failure accounting, even if the
         // HTTP request is cancelled. Never queue passwords behind other hashes.
         let Ok(mut limits) = self.limits.clone().try_lock_owned() else {
             return Ok(Outcome::Throttled(1));
         };
-        let known = input.user == ADMIN;
-        let delay = limits.retry(peer, known, Instant::now());
+        let delay = limits.retry(peer, name.as_deref(), Instant::now());
         if delay != 0 {
             return Ok(Outcome::Throttled(delay));
         }
         tokio::task::spawn_blocking(move || {
             // Always verify, including unknown usernames.
-            if admin.accepts(&input.password) && known {
-                limits.success(peer);
-                return Outcome::Granted;
+            if check.verifier.accepts(&input.password)
+                && let Some(user) = name
+            {
+                limits.success(peer, &user);
+                return Outcome::Granted(user);
             }
-            match limits.failure(peer, known, Instant::now()) {
+            match limits.failure(peer, name.as_deref(), Instant::now()) {
                 0 => Outcome::Rejected,
                 seconds => Outcome::Throttled(seconds),
             }
@@ -112,12 +139,12 @@ async fn login(
     // Do not reflect parser diagnostics (which may include user input).
     let Json(input) = body.map_err(|error| error.status())?;
     match auth.verify(peer, input).await? {
-        Outcome::Granted => {
+        Outcome::Granted(user) => {
             let token = auth
                 .sessions
                 .lock()
                 .await
-                .issue(Instant::now())
+                .issue(Instant::now(), user)
                 .map_err(|_| BUSY)?;
             Ok(set_cookie(&token, sessions::LIFETIME.as_secs()))
         }
@@ -168,23 +195,44 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) async fn valid(&self) -> bool {
-        self.sessions.lock().await.valid(self.id, Instant::now())
+        self.sessions
+            .lock()
+            .await
+            .owner(self.id, Instant::now())
+            .is_some()
     }
 }
 
 async fn require_session(
-    State(auth): State<Auth>,
+    State((auth, policy)): State<(Auth, Policy)>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let id = session_id(request.headers()).ok_or(DENIED)?;
+    let username = auth
+        .sessions
+        .lock()
+        .await
+        .owner(id, Instant::now())
+        .ok_or(DENIED)?
+        .to_owned();
+    let account = auth.accounts.get(&username).ok_or(DENIED)?;
+    let needed = match (policy, request.method().as_str()) {
+        (Policy::Read, "GET" | "HEAD") | (Policy::Logout, "POST") => READ,
+        _ => MANAGE,
+    };
+    if !account.role.permits(needed) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    request.extensions_mut().insert(Profile {
+        username,
+        role: account.role,
+    });
+    request.extensions_mut().insert(account.view.clone());
     let session = Session {
         id,
         sessions: auth.sessions,
     };
-    if !session.valid().await {
-        return Err(DENIED);
-    }
     request.headers_mut().remove(header::COOKIE);
     request.extensions_mut().insert(session);
     let mut response = next.run(request).await;
@@ -204,14 +252,22 @@ async fn logout(Extension(session): Extension<Session>) -> Response {
 mod tests {
     use super::*;
     use corvette_domain::HardwareTier;
+    use corvette_security::admin::Verifier;
 
     // @REQ-SEC-003
     #[tokio::test]
     async fn busy_verifier_rejects_immediately_instead_of_queuing_passwords() {
         let base = tempfile::tempdir().expect("directory");
         let password = SecretValue::new("fixture password").expect("password");
-        Admin::create(base.path(), &password, HardwareTier::EcoLegacy).expect("admin");
-        let auth = Auth::new(Admin::load(base.path()).expect("verifier"));
+        Verifier::create(base.path(), None, &password, HardwareTier::EcoLegacy).expect("admin");
+        let config = corvette_config::CorvetteConfig::from_yaml_str(
+            "https: {port: 8971, certificate: a, private_key: b}",
+        )
+        .expect("config");
+        let auth = Auth::new(
+            crate::accounts::load(base.path(), &config.https.expect("https"), Arc::default())
+                .expect("accounts"),
+        );
         let _held = auth.limits.lock().await;
         let result = auth
             .verify(

@@ -2,7 +2,7 @@
 use crate::catalog::{Catalog, VERSION};
 use axum::{
     Extension, Json, Router,
-    extract::{Query, rejection::QueryRejection},
+    extract::{Path, Query, rejection::QueryRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -39,6 +39,7 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             get(|_: Query<NoParams>, Extension(view): View| async move { Json(view.stats()) }),
         )
         .route("/api/events", get(events))
+        .route("/api/{camera}/recordings", get(recordings))
 }
 
 async fn version(_: Query<NoParams>, headers: HeaderMap) -> Response {
@@ -61,9 +62,17 @@ async fn events(
         && ids != "all"
     {
         for id in ids.split(',') {
-            CameraId::new(id).map_err(|_| StatusCode::BAD_REQUEST)?;
-            view.status(id).ok_or(StatusCode::FORBIDDEN)?;
+            let camera = CameraId::new(id).map_err(|_| StatusCode::BAD_REQUEST)?;
+            view.authorize(&camera)?;
         }
     }
     Ok(Json(json!([])))
+}
+
+async fn recordings(
+    Extension(view): View,
+    Path(camera): Path<CameraId>,
+    _: Query<NoParams>,
+) -> Result<Json<Value>, StatusCode> {
+    view.recordings(camera).await.map(Json)
 }

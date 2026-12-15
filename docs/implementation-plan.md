@@ -171,6 +171,25 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   and the [PR record](https://github.com/luizbon/corvette-nvr/pull/110) for
   exact-head CRAP, mutation, release recording results and merge status.
 
+**PR 8 — [#111: Viewer roles and per-camera access](https://github.com/luizbon/corvette-nvr/pull/111)**
+
+- #26 (REQ-SEC-006): [binary role test](../bins/corvette-nvr/tests/serve/rbac.rs)
+  exercises admin and viewer sessions on the same HTTP/2 connection, explicit
+  camera grants, denied reads and writes, scoped WebSocket handshakes, subscription
+  rejection, logout and changed grants after restart. Role permission bits and
+  filtered camera maps are compiled at startup. Unknown routes deny viewers.
+- Follow-ups: #23 (REQ-SEC-003) reuses local one-time bootstrap and separates
+  account penalties; #25 (REQ-SEC-005) protects viewer credentials; #90
+  (REQ-INT-002) filters activity, reviews and stats; #62 (REQ-REC-001) adds
+  [bounded timeline reads](../crates/corvette-storage/tests/recording_and_retention.rs).
+  Live streaming, snapshot and export handlers must use the same scope when
+  implemented. There is no remote user management or live config reload.
+- [Operator guide](../README.md#read-only-viewers). Preflight: 90 tests passed;
+  the only duplicated block after sharing fixture setup was a test declaration.
+  See the [PR record](https://github.com/luizbon/corvette-nvr/pull/111) and
+  [CI checks](https://github.com/luizbon/corvette-nvr/pull/111/checks) for
+  final-head CRAP, mutation counts, recording performance and merge status.
+
 ### 1. Prove a recording from the binary
 
 Track these as follow-ups to closed issues, not new feature requirements. Start with H.264 video and continuous recording; do not wait for a UI, inference model or physical camera.

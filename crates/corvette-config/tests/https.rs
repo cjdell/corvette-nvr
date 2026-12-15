@@ -42,3 +42,26 @@ fn camera_scope_cannot_silently_expand_on_invalid_input() {
         assert!(parse(valid).is_ok(), "{valid}");
     }
 }
+
+// @REQ-SEC-006
+#[test]
+fn viewer_names_are_path_safe_and_every_grant_is_explicit() {
+    let parse = |map: &str| {
+        CorvetteConfig::from_yaml_str(&format!(
+            "https: {{port: 8971, certificate: a, private_key: b, viewers: {map}}}\ncameras: {{door: {{enabled: false}}}}"
+        ))
+    };
+    for bad in [
+        "{admin: []}",
+        "{Admin: []}",
+        "{'../escape': []}",
+        "{'': []}",
+        "{guest: [missing]}",
+        "{guest: null}",
+        "{guest: ['*']}",
+        "{guest: [], guest: [door]}",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    assert!(parse("{guest: [], desk_2: [door]}").is_ok());
+}

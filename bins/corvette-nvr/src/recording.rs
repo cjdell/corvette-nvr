@@ -16,7 +16,7 @@ use corvette_storage::{
 
 pub(crate) struct Archive {
     root: PathBuf,
-    db: StorageDb,
+    pub(crate) db: Arc<StorageDb>,
     // Recovery may remove partial files. Exclude a second writer until the last I/O completes.
     _lock: File,
 }
@@ -50,7 +50,7 @@ impl Archive {
         let db = StorageDb::open(&child(&root, Path::new("index.sqlite"))?)?;
         Ok(Arc::new(Self {
             root,
-            db,
+            db: Arc::new(db),
             _lock: lock,
         }))
     }

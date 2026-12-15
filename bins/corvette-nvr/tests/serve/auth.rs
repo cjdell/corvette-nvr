@@ -5,9 +5,28 @@ use std::os::unix::fs::PermissionsExt;
 const PASSWORD: &str = "local-fixture credential";
 
 fn bootstrap(config: &Path, password: &str, success: bool) {
+    provision(config, None, password, success);
+}
+
+fn provision(config: &Path, viewer: Option<&str>, password: &str, success: bool) {
+    initialize(
+        if viewer.is_some() {
+            "init-viewer"
+        } else {
+            "init-admin"
+        },
+        config,
+        viewer,
+        password,
+        success,
+    );
+}
+
+fn initialize(command: &str, config: &Path, viewer: Option<&str>, password: &str, success: bool) {
     let mut child = binary()
-        .arg("init-admin")
+        .arg(command)
         .arg(config)
+        .args(viewer)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -70,7 +89,18 @@ impl Client {
     }
 
     async fn session(&self) -> String {
-        let login = self.login(PASSWORD, 204).await;
+        self.sign_in("admin", PASSWORD).await
+    }
+
+    async fn sign_in(&self, user: &str, password: &str) -> String {
+        let login = self
+            .request(
+                "login",
+                "",
+                &serde_json::json!({"user":user,"password":password}).to_string(),
+                204,
+            )
+            .await;
         let issued = login
             .lines()
             .find_map(|l| l.strip_prefix("set-cookie: "))
