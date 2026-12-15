@@ -1,8 +1,12 @@
 //! Opt-in, loopback-only HTTPS transport for the NVR.
+mod auth;
 mod identity;
+mod limits;
+mod sessions;
 
-use axum::{Router, http::StatusCode};
+use axum::{Extension, Router};
 use corvette_config::HttpsConfig;
+use corvette_security::admin::Admin;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto,
@@ -19,6 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 /// Bound before starting cameras. Dropping `serve` closes the listener and its tasks.
 pub struct Https {
+    app: Router,
     socket: TcpListener,
     files: Arc<Files>,
     identity: Identity,
@@ -42,7 +47,14 @@ impl Https {
         let socket = TcpListener::bind(address)
             .await
             .map_err(|_| "loopback bind failed")?;
+        let base = files.base.clone();
+        let admin = tokio::task::spawn_blocking(move || Admin::load(&base))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("invalid administrator file")?;
         Ok(Self {
+            app: auth::routes(admin),
             socket,
             files,
             identity,
@@ -50,8 +62,6 @@ impl Https {
     }
 
     pub async fn serve(mut self) -> ! {
-        // No public handler until authentication is installed (#23).
-        let app = Router::new().fallback(|| async { StatusCode::UNAUTHORIZED });
         let mut clients = JoinSet::new();
         let mut renew = time::interval(Duration::from_millis(500));
         renew.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -73,8 +83,9 @@ impl Https {
                 }
                 _ = clients.join_next(), if !clients.is_empty() => {}
                 incoming = self.socket.accept(), if clients.len() < 32 => match incoming {
-                    Ok((tcp, _)) => {
-                        clients.spawn(connection(tcp, self.identity.acceptor.clone(), app.clone()));
+                    Ok((tcp, peer)) => {
+                        let app = self.app.clone().layer(Extension(peer.ip()));
+                        clients.spawn(connection(tcp, self.identity.acceptor.clone(), app));
                     }
                     Err(_) => time::sleep(Duration::from_millis(100)).await,
                 }

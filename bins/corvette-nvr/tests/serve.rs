@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_corvette-nvr"))
+}
+
 struct Server(Option<Child>);
 impl Drop for Server {
     fn drop(&mut self) {
@@ -26,7 +30,7 @@ impl Drop for Server {
 impl Server {
     fn start(path: &Path) -> Self {
         Self(Some(
-            Command::new(env!("CARGO_BIN_EXE_corvette-nvr"))
+            binary()
                 .arg("serve")
                 .arg(path)
                 .env("RUST_LOG", "info")

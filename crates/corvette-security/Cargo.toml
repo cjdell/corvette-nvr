@@ -9,6 +9,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+argon2.workspace = true
+getrandom.workspace = true
+tempfile.workspace = true
+corvette-domain.workspace = true
 serde = { workspace = true }
 schemars = { workspace = true }
 thiserror = { workspace = true }

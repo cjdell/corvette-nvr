@@ -135,6 +135,24 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [PR record](https://github.com/luizbon/corvette-nvr/pull/108) track the final
   tested SHA, CRAP, mutation, deduplication and merge result. Local preflight:
   72 tests passed, maximum CRAP 20.01; no new duplicated logic.
+- [Merged as `57666f7`](https://github.com/luizbon/corvette-nvr/commit/57666f76ad70e96cdcff09336530ccdebbb6dd68): both jobs green, 799 viable mutants caught, no timeouts. #22 closed.
+
+**PR 6 — [#109: Local administrator bootstrap and throttled authentication](https://github.com/luizbon/corvette-nvr/pull/109)**
+
+- #23 (REQ-SEC-003): [local setup](../README.md#local-administrator-setup),
+  hardware-tiered Argon2id and a single blocking verification slot. The
+  [binary test](../bins/corvette-nvr/tests/serve/auth.rs) checks 401 before setup,
+  no overwrite, login, logout, restart invalidation, 429, Retry-After and audit
+  redaction. Unit tests check bounded memory costs and independent IP/account
+  delays, including exact expiry and saturation boundaries.
+- Partial #24 (REQ-SEC-004): bounded, revocable one-hour sessions and hardened
+  cookies. Ignore proxy headers. Keep open for passkeys, TOTP, MFA challenges
+  and trusted proxy authentication. Follow-up #25 (REQ-SEC-005): redacted
+  credentials and sensitive session headers; no plaintext password on disk.
+- Preflight: 79 tests, max CRAP 20.01. Deduplication: only test declaration
+  boilerplate repeated. See [checks](https://github.com/luizbon/corvette-nvr/pull/109/checks)
+  and the [PR record](https://github.com/luizbon/corvette-nvr/pull/109) for the
+  exact-head mutation gate, tested commit and merge status.
 
 ### 1. Prove a recording from the binary
 

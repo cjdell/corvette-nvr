@@ -1,0 +1,186 @@
+use super::*;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+
+const PASSWORD: &str = "local-fixture credential";
+
+fn bootstrap(config: &Path, password: &str, success: bool) {
+    let mut child = binary()
+        .arg("init-admin")
+        .arg(config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("bootstrap");
+    writeln!(child.stdin.take().expect("pipe"), "{password}").expect("password");
+    let output = child.wait_with_output().expect("bootstrap exited");
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!logs.contains(password));
+    assert_eq!(output.status.success(), success, "{logs}");
+}
+
+struct Client {
+    addr: SocketAddr,
+    roots: RootCertStore,
+}
+impl Client {
+    async fn start(&self, config: &Path) -> Server {
+        let mut server = Server::start(config);
+        while TcpStream::connect(self.addr).await.is_err() {
+            assert!(
+                server
+                    .0
+                    .as_mut()
+                    .expect("server")
+                    .try_wait()
+                    .expect("status")
+                    .is_none(),
+                "server exited during startup"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        server
+    }
+
+    async fn request(&self, path: &str, cookie: &str, body: &str, expected: u16) -> String {
+        let mut tls = connect(self.addr, &self.roots, &version::TLS13).await;
+        let method = if path == "profile" { "GET" } else { "POST" };
+        let req = format!(
+            "{method} /api/{path} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-User: admin\r\nX-Forwarded-For: 203.0.113.42\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tls.write_all(req.as_bytes()).await.expect("request");
+        let mut bytes = Vec::new();
+        while !bytes.windows(4).any(|chunk| chunk == b"\r\n\r\n") {
+            assert_ne!(tls.read_buf(&mut bytes).await.expect("read"), 0);
+        }
+        let response = String::from_utf8(bytes).expect("headers");
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {expected} ")),
+            "unexpected status: {:?}",
+            response.lines().next()
+        );
+        assert!(!response.contains(PASSWORD));
+        response
+    }
+
+    async fn session(&self) -> String {
+        let login = self.login(PASSWORD, 204).await;
+        let issued = login
+            .lines()
+            .find_map(|l| l.strip_prefix("set-cookie: "))
+            .expect("cookie");
+        let (cookie, attributes) = issued.split_once(';').expect("cookie attributes");
+        assert_eq!(
+            attributes,
+            " Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600"
+        );
+        assert_eq!(
+            cookie
+                .strip_prefix("__Host-corvette=")
+                .expect("host-only")
+                .len(),
+            43
+        );
+        assert!(login.contains("cache-control: no-store"));
+        cookie.to_owned()
+    }
+
+    async fn login(&self, password: &str, expected: u16) -> String {
+        self.request(
+            "login",
+            "",
+            &format!(r#"{{"user":"admin","password":"{password}"}}"#),
+            expected,
+        )
+        .await
+    }
+}
+
+// @REQ-SEC-003
+#[tokio::test]
+async fn local_bootstrap_protects_routes_revokes_sessions_and_audits_throttling() {
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path();
+    let config = dir.join("config.yml");
+    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("port")
+        .local_addr()
+        .expect("addr");
+    let pair = identity();
+    fs::write(dir.join("chain.pem"), pair.cert.pem()).expect("cert");
+    fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).expect("key");
+    fs::write(&config, https(addr.port())).expect("config");
+    let mut roots = RootCertStore::empty();
+    roots.add(pair.cert.der().clone()).expect("trust fixture");
+    let client = Client { addr, roots };
+    timeout(Duration::from_secs(25), async {
+        let fresh = client.start(&config).await;
+        client.request("profile", "", "", 401).await;
+        client.login(PASSWORD, 401).await;
+        fresh.stop(Signal::TERM, true).await;
+        bootstrap(&dir.join("missing.yml"), PASSWORD, false);
+        bootstrap(&config, "too short", false);
+        bootstrap(&config, PASSWORD, true);
+        let file = dir.join("admin.phc");
+        assert_eq!(
+            fs::metadata(&file).expect("file").permissions().mode() & 0o777,
+            0o600
+        );
+        let phc = fs::read_to_string(&file).expect("hash");
+        assert!(phc.starts_with("$argon2id$v=19$"));
+        assert!(!phc.contains(PASSWORD));
+        bootstrap(&config, "second setup refused", false);
+        assert_eq!(fs::read_to_string(&file).expect("unchanged"), phc);
+        let server = client.start(&config).await;
+        client
+            .request("profile", "__Host-corvette=fake", "", 401)
+            .await;
+        client.request("login", "", "{", 400).await;
+        client.request("login", "", &" ".repeat(4097), 413).await;
+        client
+            .request(
+                "login",
+                "",
+                &format!(r#"{{"user":"other","password":"{PASSWORD}"}}"#),
+                401,
+            )
+            .await;
+        let cookie = client.session().await;
+        client
+            .request("profile", &format!("{cookie}; {cookie}"), "", 401)
+            .await;
+        client.request("profile", &cookie, "", 200).await;
+        server.stop(Signal::TERM, true).await;
+        let server = client.start(&config).await;
+        client.request("profile", &cookie, "", 401).await;
+        let fresh_cookie = client.session().await;
+        let cookie = fresh_cookie.as_str();
+        client
+            .request("profile", &format!("other=1; {cookie}"), "", 200)
+            .await;
+        let logout = client.request("logout", cookie, "", 204).await;
+        assert!(logout.contains("Max-Age=0"));
+        client.request("profile", cookie, "", 401).await;
+        for _ in 0..4 {
+            client.login("invalid-password", 401).await;
+        }
+        let blocked = client.login("invalid-password", 429).await;
+        assert!(blocked.contains("retry-after: 1\r\n"));
+        client.login(PASSWORD, 429).await;
+        let log = server.stop(Signal::TERM, true).await;
+        assert!(log.contains("login_throttled"), "{log}");
+        assert!(log.contains("127.0.0.1"));
+        for secret in [PASSWORD, "invalid-password", cookie, &phc, "203.0.113.42"] {
+            assert!(!log.contains(secret));
+        }
+    })
+    .await
+    .expect("auth deadline");
+}

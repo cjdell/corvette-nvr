@@ -77,8 +77,8 @@ https:
 ```
 
 `serve` binds **127.0.0.1 only**, with TLS 1.3 or 1.2 and no plaintext port.
-Until authentication is implemented, the Axum fallback returns **401**; there
-is no public configuration, camera endpoint or dashboard. This listener does
+Protected requests without a valid session return **401**. There is no public
+configuration, camera endpoint or dashboard. This listener does
 not encrypt the separate RTSP camera connection.
 
 Use regular files smaller than 1 MiB each beneath the configuration directory.
@@ -93,6 +93,43 @@ A missing, unreadable or mismatched replacement leaves the previous identity
 active and is retried. New connections use the replacement once loaded;
 established connections and recording sessions continue. Restart to change the
 port or file paths.
+
+## Local administrator setup
+
+Configure loopback HTTPS above. As the NVR service account, initialize the one
+`admin` account **before starting `serve`** (or restart after setup). Use a
+separate, operator-controlled directory per installation. All configurations in
+the same directory share the same `admin.phc` file. There is no default password
+and no network setup endpoint.
+
+```bash
+# Example with a hidden prompt; the password is not an argument or shell literal.
+python3 -c 'import getpass; print(getpass.getpass("New admin password: "))' | corvette-nvr init-admin config.yml
+corvette-nvr serve config.yml
+```
+
+`init-admin` requires an existing config file and reads a single UTF-8 line
+(15–256 characters, no controls) from non-terminal stdin. It never replaces
+an existing verifier. Protect `admin.phc` like the TLS key. Only a salted
+Argon2id verifier is persisted (Unix mode 0600). Setup on EcoLegacy uses 19 MiB,
+two passes; other tiers use 32 MiB, three passes. Verification uses the stored
+profile. With HTTPS enabled, a malformed or symlinked file prevents startup;
+a missing file keeps access locked.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/login` | Send JSON with `user` set to `admin` and `password` over verified HTTPS. Success: 204 with a Secure, HttpOnly, SameSite=Strict `__Host-corvette` cookie. |
+| `GET /api/profile` | Send the session cookie to get the current username. Missing, expired or revoked session: 401. |
+| `POST /api/logout` | With the cookie, revokes that session and clears the cookie (204). |
+
+Sessions expire after one hour, on restart or when evicted (16 most recent).
+Only one password check runs at once. A busy verifier or the fifth failed
+login returns **429** with `Retry-After` and emits a `login_throttled` warning
+on the `audit` tracing target. Delay doubles from one to 64 seconds. Limits
+are in memory per socket IP and administrator account, reset on successful
+login for that IP/account, after 15 minutes of inactivity or on restart.
+Forwarded identity and IP headers are ignored. MFA and trusted proxy login
+are not implemented.
 
 ## Quickstart Developer Commands
 

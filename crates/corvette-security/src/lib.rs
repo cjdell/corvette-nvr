@@ -1,5 +1,6 @@
 //! Zero-trust credential protection, path confinement, SSRF guards, and URL redaction.
 
+pub mod admin;
 pub mod path_guard;
 pub mod ssrf;
 

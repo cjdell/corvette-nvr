@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+zeroize.workspace = true
 corvette-api.workspace = true
 corvette-media.workspace = true
 corvette-storage.workspace = true

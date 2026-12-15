@@ -179,3 +179,5 @@ async fn tls_rotation_preserves_connections_and_the_same_recording_session() {
     .await
     .expect("TLS rotation and recording deadline");
 }
+
+mod auth;
