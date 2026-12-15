@@ -154,6 +154,23 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   and the [PR record](https://github.com/luizbon/corvette-nvr/pull/109) for the
   exact-head mutation gate, tested commit and merge status.
 
+**PR 7 — [#110: Authenticated HTTP/2 REST and multiplexed WebSockets](https://github.com/luizbon/corvette-nvr/pull/110)**
+
+- #90 (REQ-INT-002): [binary contract test](../bins/corvette-nvr/tests/serve/api.rs)
+  covers four protected HTTP/2 routes and two independent WebSocket subscriptions,
+  including topic replacement and logout. [Topic tests](../crates/corvette-api/src/ws.rs)
+  inject scoped reviews; the M1 event list is empty until detection lands.
+- Partial #26 (REQ-SEC-006): one server-side scope for the local administrator;
+  [grant tests](../crates/corvette-config/tests/https.rs) and the binary contract
+  reject stale grants and hidden cameras. Keep open for users, roles and media ACLs.
+  Follow-ups: #25 (REQ-SEC-005) checks redaction; #39 (REQ-ING-005) reports
+  frame counts, stream rate, stalls and disconnects. MQTT remains separate.
+- [Operator guide](../README.md#authenticated-rest-and-websockets). Preflight:
+  85 tests passed. Deduplication: only test declarations repeated; REST and
+  WebSockets share the same filtered catalog. See [checks](https://github.com/luizbon/corvette-nvr/pull/110/checks)
+  and the [PR record](https://github.com/luizbon/corvette-nvr/pull/110) for
+  exact-head CRAP, mutation, release recording results and merge status.
+
 ### 1. Prove a recording from the binary
 
 Track these as follow-ups to closed issues, not new feature requirements. Start with H.264 video and continuous recording; do not wait for a UI, inference model or physical camera.

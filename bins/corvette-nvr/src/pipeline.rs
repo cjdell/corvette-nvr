@@ -20,9 +20,11 @@ struct Input {
     config: RtspIngestConfig,
     capacity: usize,
     recording: Recording,
+    feed: Option<corvette_api::HealthFeed>,
 }
 
 pub(crate) struct Cameras {
+    pub(crate) catalog: Arc<corvette_api::Catalog>,
     inputs: BTreeMap<CameraId, Option<Input>>,
 }
 
@@ -54,23 +56,28 @@ fn source(cam: &EffectiveCameraConfig) -> Result<Option<RtspIngestConfig>, &'sta
 
 impl Cameras {
     pub(crate) fn prepare(cfg: &CorvetteConfig, base: &Path) -> Result<Self, &'static str> {
+        let mut catalog = corvette_api::Catalog::default();
         let mut plans = Vec::new();
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;
             let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
+            let feed = cfg
+                .https
+                .as_ref()
+                .and_then(|https| catalog.register(https, &cam));
             if cam.enabled {
-                plans.push((source(&cam)?, cam));
+                plans.push((source(&cam)?, cam, feed));
             }
         }
         // Resolve every source before touching the filesystem. An idle NVR needs no archive.
         let archive = plans
             .iter()
-            .any(|(plan, _)| plan.is_some())
+            .any(|(plan, ..)| plan.is_some())
             .then(|| Archive::open(base, &cfg.storage))
             .transpose()
             .map_err(|_| "cannot open recording storage")?;
         let mut inputs = BTreeMap::new();
-        for (plan, cam) in plans {
+        for (plan, cam, feed) in plans {
             let input = match (plan, &archive) {
                 (Some(config), Some(store)) => {
                     let recording = Recording::recover(
@@ -84,13 +91,17 @@ impl Cameras {
                         config,
                         capacity: cfg.storage.queue_packets,
                         recording,
+                        feed,
                     })
                 }
                 _ => None,
             };
             inputs.insert(cam.id, input);
         }
-        Ok(Self { inputs })
+        Ok(Self {
+            inputs,
+            catalog: Arc::new(catalog),
+        })
     }
 
     pub(crate) fn ids(&self) -> Vec<CameraId> {
@@ -155,6 +166,9 @@ impl Input {
             cancel.child_token(),
         ));
         let result = self.pump(&mut session, &sub, &cancel).await;
+        if let Some(feed) = &self.feed {
+            feed.disconnect();
+        }
         // Stop the producer before draining; DESCRIBE/SETUP may still be pending.
         session.shutdown().await;
         self.drain(&sub).await?;
@@ -173,12 +187,15 @@ impl Input {
         &self,
         first: Arc<corvette_media::EncodedPacket>,
         sub: &PacketSubscription,
-    ) -> Result<(), RuntimeError> {
-        let packets = std::iter::once(first)
+    ) -> Result<(u64, i64), RuntimeError> {
+        let packets: Vec<_> = std::iter::once(first)
             .chain(std::iter::from_fn(|| sub.try_recv()))
             .take(self.capacity)
             .collect();
-        self.recording.write(packets).await
+        let count = packets.len() as u64;
+        let last_pts = packets.last().ok_or_else(stream_error)?.pts_us;
+        self.recording.write(packets).await?;
+        Ok((count, last_pts))
     }
 
     async fn pump(
@@ -203,12 +220,19 @@ impl Input {
                 _ = session.join_next() => return Err(stream_error()),
                 packet = sub.recv() => {
                     let packet = packet.ok_or_else(stream_error)?;
-                    let change = health.record_packet(Instant::now().into_std(), sub.dropped_count());
+                    let now = Instant::now().into_std();
+                    let (count, last_pts) = self.batch(packet, sub).await?;
+                    let (snapshot, change) = health.record_batch(now, count, sub.dropped_count());
+                    if let Some(feed) = &self.feed {
+                        feed.publish(snapshot, last_pts);
+                    }
                     check_transition(change)?;
-                    self.batch(packet, sub).await?;
                 }
                 _ = check.tick() => {
-                    let (_, change) = health.evaluate(Instant::now().into_std());
+                    let (snapshot, change) = health.evaluate(Instant::now().into_std());
+                    if let (Some(feed), Some(_)) = (&self.feed, &change) {
+                        feed.publish(snapshot, 0);
+                    }
                     check_transition(change)?;
                 }
                 _ = retention.tick() => {

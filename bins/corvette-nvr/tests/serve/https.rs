@@ -66,6 +66,15 @@ async fn connect(
     roots: &RootCertStore,
     version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
 ) -> TlsStream<TcpStream> {
+    connect_alpn(addr, roots, version, b"http/1.1").await
+}
+
+async fn connect_alpn(
+    addr: SocketAddr,
+    roots: &RootCertStore,
+    version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
+    protocol: &[u8],
+) -> TlsStream<TcpStream> {
     // Fresh client config for a full authenticated handshake, not a resumed session.
     let mut config = ClientConfig::builder_with_provider(Arc::new(
         tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
@@ -74,7 +83,7 @@ async fn connect(
     .expect("client versions")
     .with_root_certificates(roots.clone())
     .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![protocol.to_vec()];
     let tcp = TcpStream::connect(addr)
         .await
         .expect("local HTTPS listener");
@@ -82,10 +91,7 @@ async fn connect(
         .connect("localhost".try_into().expect("DNS name"), tcp)
         .await
         .expect("TLS handshake");
-    assert_eq!(
-        tls.get_ref().1.alpn_protocol(),
-        Some(b"http/1.1".as_slice())
-    );
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(protocol));
     tls
 }
 

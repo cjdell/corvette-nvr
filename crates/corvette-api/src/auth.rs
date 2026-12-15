@@ -30,7 +30,11 @@ struct Auth {
 
 pub(crate) fn routes(admin: Option<Admin>) -> Router {
     let auth = Auth::new(admin);
-    Router::new()
+    crate::rest::routes()
+        .route(
+            "/ws",
+            get(crate::ws::upgrade).layer(Extension(Arc::new(tokio::sync::Semaphore::new(32)))),
+        )
         .route(
             "/api/profile",
             get(|| async { Json(Profile { username: ADMIN }) }),
@@ -157,17 +161,32 @@ fn session_id(headers: &HeaderMap) -> Option<DigestId> {
     tokens.next().is_none().then(|| sessions::digest(token))
 }
 
+#[derive(Clone)]
+pub(crate) struct Session {
+    id: DigestId,
+    sessions: Arc<Mutex<Sessions>>,
+}
+impl Session {
+    pub(crate) async fn valid(&self) -> bool {
+        self.sessions.lock().await.valid(self.id, Instant::now())
+    }
+}
+
 async fn require_session(
     State(auth): State<Auth>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let id = session_id(request.headers()).ok_or(DENIED)?;
-    if !auth.sessions.lock().await.valid(id, Instant::now()) {
+    let session = Session {
+        id,
+        sessions: auth.sessions,
+    };
+    if !session.valid().await {
         return Err(DENIED);
     }
     request.headers_mut().remove(header::COOKIE);
-    request.extensions_mut().insert(id);
+    request.extensions_mut().insert(session);
     let mut response = next.run(request).await;
     response
         .headers_mut()
@@ -175,8 +194,8 @@ async fn require_session(
     Ok(response)
 }
 
-async fn logout(State(auth): State<Auth>, Extension(id): Extension<DigestId>) -> Response {
-    auth.sessions.lock().await.revoke(id);
+async fn logout(Extension(session): Extension<Session>) -> Response {
+    session.sessions.lock().await.revoke(session.id);
     set_cookie("", 0)
 }
 

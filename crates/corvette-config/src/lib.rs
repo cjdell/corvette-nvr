@@ -32,6 +32,9 @@ pub enum ConfigError {
     /// Recording queue or segment duration outside the supported budget.
     #[error("storage requires queue_packets in 1..=128 and segment_seconds in 1..=60")]
     StorageLimits,
+    /// Do not silently accept a stale or misspelled access list.
+    #[error("unknown camera in HTTPS allowlist")]
+    UnknownCameraGrant,
     /// YAML syntax or deserialisation failure.
     #[error("yaml parse error: {0}")]
     Yaml(#[from] serde_saphyr::Error),
@@ -94,6 +97,21 @@ pub struct HttpsConfig {
     pub certificate: std::path::PathBuf,
     /// PEM private key file, never the key material itself.
     pub private_key: std::path::PathBuf,
+    /// Upper bound on camera visibility, even for the administrator. Empty denies all.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "camera_grants"
+    )]
+    #[schemars(with = "Vec<CameraId>")]
+    pub allowed_cameras: Option<Vec<CameraId>>,
+}
+
+// Only an omitted key inherits the admin default. Explicit null must not grant access.
+fn camera_grants<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<CameraId>>, D::Error> {
+    Vec::deserialize(de).map(Some)
 }
 
 /// Top-level Corvette NVR configuration.
@@ -384,6 +402,13 @@ impl CorvetteConfig {
             || !(1..=60).contains(&self.storage.segment_seconds)
         {
             return Err(ConfigError::StorageLimits);
+        }
+        if let Some(ids) = self.https.as_ref().and_then(|h| h.allowed_cameras.as_ref()) {
+            for id in ids {
+                if !self.cameras.contains_key(id.as_str()) {
+                    return Err(ConfigError::UnknownCameraGrant);
+                }
+            }
         }
         validate_fps("global", self.defaults.detect.fps)?;
         validate_snapshot_quality("global", self.defaults.snapshots.quality)?;

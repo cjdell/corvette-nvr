@@ -108,18 +108,7 @@ async fn local_bootstrap_protects_routes_revokes_sessions_and_audits_throttling(
     let root = tempfile::tempdir().expect("root");
     let dir = root.path();
     let config = dir.join("config.yml");
-    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("port")
-        .local_addr()
-        .expect("addr");
-    let pair = identity();
-    fs::write(dir.join("chain.pem"), pair.cert.pem()).expect("cert");
-    fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).expect("key");
-    fs::write(&config, https(addr.port())).expect("config");
-    let mut roots = RootCertStore::empty();
-    roots.add(pair.cert.der().clone()).expect("trust fixture");
-    let client = Client { addr, roots };
+    let client = fixture(dir, https).await;
     timeout(Duration::from_secs(25), async {
         let fresh = client.start(&config).await;
         client.request("profile", "", "", 401).await;
@@ -184,3 +173,21 @@ async fn local_bootstrap_protects_routes_revokes_sessions_and_audits_throttling(
     .await
     .expect("auth deadline");
 }
+
+async fn fixture(dir: &Path, yaml: impl FnOnce(u16) -> String) -> Client {
+    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("port")
+        .local_addr()
+        .expect("addr");
+    let pair = identity();
+    fs::write(dir.join("chain.pem"), pair.cert.pem()).expect("cert");
+    fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).expect("key");
+    fs::write(dir.join("config.yml"), yaml(addr.port())).expect("config");
+    let mut roots = RootCertStore::empty();
+    roots.add(pair.cert.der().clone()).expect("trust fixture");
+    Client { addr, roots }
+}
+
+#[path = "api.rs"]
+mod api;
