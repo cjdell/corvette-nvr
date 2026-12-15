@@ -1,0 +1,302 @@
+use super::*;
+const MSE: &str = "/api/live/door/mse";
+const INDEX: &str = "live/door/index.m3u8";
+
+async fn binary_frame(ws: &mut Ws, expected: &[[u8; 4]]) -> Bytes {
+    let Message::Binary(bytes) = timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("missing live frame")
+        .expect("open socket")
+        .expect("message")
+    else {
+        panic!("expected binary frame")
+    };
+    let boxes = corvette_media::parse_top_level_boxes(&bytes).expect("BMFF");
+    assert_eq!(boxes.iter().map(|b| b.0).collect::<Vec<_>>(), expected);
+    bytes
+}
+async fn playlist(rest: &mut Rest, cookie: &str) -> String {
+    let data = rest
+        .fetch("GET", INDEX, cookie, 200, "application/vnd.apple.mpegurl")
+        .await;
+    String::from_utf8(data.to_vec()).expect("playlist")
+}
+async fn mp4(rest: &mut Rest, cookie: &str, name: &str) -> Bytes {
+    rest.fetch(
+        "GET",
+        &format!("live/door/{name}"),
+        cookie,
+        200,
+        "video/mp4",
+    )
+    .await
+}
+async fn shared_live() {
+    let root = tempfile::tempdir().expect("root");
+    let (client, camera, path) = camera_fixture(root.path(), "viewers: {guest: [door]}").await;
+    bootstrap(&path, PASSWORD, true);
+    provision(&path, Some("guest"), VIEWER, true);
+    let server = client.start(&path).await;
+    let mut active = rtsp::open(&camera, &rtsp::h264()).await.into_inner();
+    let cookie = client.sign_in("guest", VIEWER).await;
+    let mut rest = client.rest().await;
+    for file in ["index.m3u8", "init-1.mp4", "1.m4s"] {
+        rest.get(&format!("live/door/{file}"), "", 401).await;
+        rest.get(&format!("live/yard/{file}"), &cookie, 403).await;
+    }
+    assert!(matches!(client.upgrade("", ORIGIN, MSE).await, Err(401)));
+    assert!(matches!(
+        client.upgrade(&cookie, ORIGIN, "/api/live/yard/mse").await,
+        Err(403)
+    ));
+    assert!(matches!(
+        client.upgrade(&cookie, "https://other", MSE).await,
+        Err(403)
+    ));
+    rest.get(INDEX, &cookie, 503).await;
+    let mut viewers = Vec::new();
+    for _ in 0..10 {
+        viewers.push(
+            client
+                .upgrade(&cookie, ORIGIN, MSE)
+                .await
+                .expect("authorized MSE"),
+        );
+    }
+    rtsp::send_units(&mut active, &rtsp::AVC[..3], 1).await;
+    let init = binary_frame(&mut viewers[0], &[*b"ftyp", *b"moov"]).await;
+    let first = binary_frame(&mut viewers[0], &[*b"moof", *b"mdat"]).await;
+    for ws in &mut viewers[1..] {
+        assert_eq!(binary_frame(ws, &[*b"ftyp", *b"moov"]).await, init);
+        assert_eq!(binary_frame(ws, &[*b"moof", *b"mdat"]).await, first);
+    }
+    let list = playlist(&mut rest, &cookie).await;
+    assert!(list.starts_with("#EXTM3U\n#EXT-X-VERSION:7\n"));
+    assert!(list.contains("#EXT-X-MEDIA-SEQUENCE:1\n"));
+    assert!(
+        list.contains("#EXT-X-MAP:URI=\"init-1.mp4\"\n#EXTINF:1.000000,\n1.m4s\n"),
+        "{list}"
+    );
+    assert_eq!(mp4(&mut rest, &cookie, "init-1.mp4").await, init);
+    assert_eq!(mp4(&mut rest, &cookie, "1.m4s").await, first);
+    rest.get("live/door/2.m4s", &cookie, 404).await;
+    let mut late = client
+        .upgrade(&cookie, ORIGIN, MSE)
+        .await
+        .expect("late join");
+    assert_eq!(binary_frame(&mut late, &[*b"ftyp", *b"moov"]).await, init);
+    assert_eq!(binary_frame(&mut late, &[*b"moof", *b"mdat"]).await, first);
+    rtsp::send_units(&mut active, &rtsp::AVC[3..6], 4).await;
+    let second = binary_frame(&mut late, &[*b"moof", *b"mdat"]).await;
+    assert_ne!(first, second);
+    assert_eq!(mp4(&mut rest, &cookie, "2.m4s").await, second);
+    let store = root.path().join("recordings");
+    recorded(&store, "door", 1).await;
+    let db = StorageDb::open(&store.join("index.sqlite")).expect("db");
+    let id = CameraId::new("door").expect("cam");
+    let rows = db.list_segments_for_camera(&id).expect("rows");
+    let payload = |f: &Bytes| {
+        let i = corvette_media::parse_top_level_boxes(f).expect("boxes")[0].1;
+        f.slice(i + 8..)
+    };
+    assert_eq!(
+        [payload(&first), payload(&second)].concat(),
+        recorded_payload(&store, &id, &rows[0])
+    );
+    drop(db);
+    assert!(
+        timeout(Duration::from_millis(50), camera.accept())
+            .await
+            .is_err()
+    );
+    client.request("logout", &cookie, "", 204).await;
+    closed(&mut late).await;
+    rest.get("live/door/1.m4s", &cookie, 401).await;
+    server.stop(Signal::TERM, true).await;
+}
+// @REQ-STR-002 @REQ-STR-001 @REQ-SEC-006
+#[tokio::test]
+async fn authorized_mse_and_hls_share_one_upstream_while_recording() {
+    timeout(Duration::from_secs(15), shared_live())
+        .await
+        .expect("live deadline");
+}
+
+async fn start_live(dir: &Path, roles: &str, days: u32) -> (Client, TcpListener, Server) {
+    let (client, camera, path) = camera_fixture(dir, "").await;
+    let config = fs::read_to_string(&path)
+        .expect("config")
+        .replace("[record]", roles)
+        .replace("continuous_days: 1", &format!("continuous_days: {days}"));
+    fs::write(&path, config).expect("live config");
+    bootstrap(&path, PASSWORD, true);
+    let server = client.start(&path).await;
+    (client, camera, server)
+}
+
+async fn change_source() {
+    let root = tempfile::tempdir().expect("root");
+    let (client, camera, server) = start_live(root.path(), "[live]", 0).await;
+    let mut active = timeout(Duration::from_secs(3), rtsp::open(&camera, &rtsp::h264()))
+        .await
+        .expect("live-only source")
+        .into_inner();
+    let cookie = client.session().await;
+    let mut rest = client.rest().await;
+    rest.get(INDEX, &cookie, 503).await;
+    rtsp::send_units(&mut active, &rtsp::AVC[..3], 1).await;
+    // HLS alone can start the shared mux; MSE should then join the latest GOP.
+    timeout(Duration::from_secs(2), async {
+        loop {
+            let response = rest
+                .send("GET", INDEX, &cookie, "application/vnd.apple.mpegurl")
+                .await;
+            if response.status() == 200 {
+                break;
+            }
+            assert_eq!(response.status(), 503);
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("HLS starts without a WebSocket");
+    let mut socket = client.upgrade(&cookie, ORIGIN, MSE).await.expect("socket");
+    let first = binary_frame(&mut socket, &[*b"ftyp", *b"moov"]).await;
+    let _ = binary_frame(&mut socket, &[*b"moof", *b"mdat"]).await;
+    drop(active);
+    closed(&mut socket).await;
+    let mut next = rtsp::open(&camera, rtsp::H265).await.into_inner();
+    let mut socket = client
+        .upgrade(&cookie, ORIGIN, MSE)
+        .await
+        .expect("reconnected");
+    for g in 0..=13u16 {
+        let units = rtsp::HEVC
+            .iter()
+            .map(|(n, nal, m)| (u32::from(g) * 2 + n, *nal, *m))
+            .collect::<Vec<_>>();
+        rtsp::send_units(&mut next, &units, g * 2 + 1).await;
+        if g == 0 {
+            let init = binary_frame(&mut socket, &[*b"ftyp", *b"moov"]).await;
+            assert!(init.windows(4).any(|k| k == b"hvcC"));
+            assert_ne!(first, init);
+            assert_eq!(mp4(&mut rest, &cookie, "init-2.mp4").await, init);
+        } else {
+            let bytes = binary_frame(&mut socket, &[*b"moof", *b"mdat"]).await;
+            assert_eq!(
+                bytes,
+                mp4(&mut rest, &cookie, &format!("{}.m4s", g + 1)).await
+            );
+        }
+        if g == 1 {
+            let list = playlist(&mut rest, &cookie).await;
+            assert!(list.contains("1.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"init-2.mp4\"\n#EXTINF:1.000000,\n2.m4s\n"),"{list}");
+        }
+    }
+    let list = playlist(&mut rest, &cookie).await;
+    assert!(
+        list.contains("#EXT-X-MEDIA-SEQUENCE:3\n#EXT-X-DISCONTINUITY-SEQUENCE:1\n"),
+        "{list}"
+    );
+    assert_eq!(list.matches("#EXTINF:").count(), 12);
+    assert_eq!(mp4(&mut rest, &cookie, "init-1.mp4").await, first);
+    assert!(!root.path().join("recordings").exists());
+    server.stop(Signal::TERM, true).await;
+}
+// @REQ-STR-002 @REQ-ING-001
+#[tokio::test]
+async fn live_only_slides_through_avc_to_hevc_reconnect() {
+    timeout(Duration::from_secs(12), change_source())
+        .await
+        .expect("reconnect deadline");
+}
+
+async fn audio_video() {
+    let root = tempfile::tempdir().expect("root");
+    let (client, camera, server) = start_live(root.path(), "[record, live, audio]", 1).await;
+    let mut active = rtsp::open_tracks(&camera, &rtsp::h264(), true)
+        .await
+        .into_inner();
+    let cookie = client.session().await;
+    let mut ws = client.upgrade(&cookie, ORIGIN, MSE).await.expect("MSE");
+    let mut rest = client.rest().await;
+    for n in 0..=4 {
+        rtsp::send_units(&mut active, &rtsp::AVC[n..=n], (n + 1) as u16).await;
+        if n == 4 {
+            break;
+        }
+        // 48 kHz AAC-LC mono silence, 1024 samples per AU, RFC 3640 headers.
+        for i in (n * 24000).div_ceil(1024)..((n + 1) * 24000).div_ceil(1024) {
+            let mut bytes = Vec::new();
+            rtsp::append_rtp(
+                &mut bytes,
+                (i + 1) as u16,
+                i as u32 * 1024,
+                true,
+                &[0, 16, 0, 32, 1, 24, 32, 7],
+            );
+            bytes[1] = 2;
+            bytes[5] = 0xe1;
+            active.write_all(&bytes).await.expect("audio");
+        }
+    }
+    let init = binary_frame(&mut ws, &[*b"ftyp", *b"moov"]).await;
+    let mvhd = init.windows(4).position(|w| w == b"mvhd").expect("mvhd");
+    assert_eq!(&init[mvhd + 100..mvhd + 104], &3u32.to_be_bytes());
+    let tkhd = init
+        .windows(4)
+        .enumerate()
+        .filter(|(_, s)| *s == b"tkhd")
+        .nth(1)
+        .expect("audio")
+        .0;
+    assert_eq!(&init[tkhd + 40..tkhd + 42], &256u16.to_be_bytes());
+    for tag in [b"avc1", b"mp4a", b"esds", b"soun", b"smhd"] {
+        assert!(init.windows(4).any(|x| x == tag));
+    }
+    for seq in 1..=2 {
+        let data = binary_frame(&mut ws, &[*b"moof", *b"mdat"]).await;
+        let runs: Vec<_> = data
+            .windows(4)
+            .enumerate()
+            .filter(|(_, x)| *x == b"trun")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(runs.len(), 2);
+        let at = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().expect("u32"));
+        let audio_time = data
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"tfdt")
+            .nth(1)
+            .expect("audio tfdt")
+            .0;
+        assert_eq!(at(audio_time + 12), (seq - 1) * 47 * 1024);
+        assert_eq!(at(20), seq);
+        assert_eq!(at(runs[0] + 16), 45_000);
+        assert_eq!(at(runs[0] + 24), 0x0200_0000);
+        assert_eq!(at(runs[0] + 36), 0x0101_0000);
+        assert_eq!(at(runs[0] + 8), 2);
+        assert_eq!(at(runs[1] + 8), 47);
+        assert_eq!(at(runs[1] + 16), 1024);
+        assert_eq!(
+            &data[at(runs[1] + 12) as usize..],
+            &[1, 24, 32, 7].repeat(47)
+        );
+        assert_eq!(mp4(&mut rest, &cookie, &format!("{seq}.m4s")).await, data);
+    }
+    let store = root.path().join("recordings");
+    recorded(&store, "door", 1).await;
+    assert_eq!(
+        rest.get("stats", &cookie, 200).await["cameras"]["door"]["packets_received"],
+        5
+    );
+    server.stop(Signal::TERM, true).await;
+}
+// @REQ-ING-001 @REQ-STR-002 @REQ-REC-001
+#[tokio::test]
+async fn optional_aac_uses_one_rtsp_session_without_entering_the_video_recorder() {
+    timeout(Duration::from_secs(15), audio_video())
+        .await
+        .expect("AAC deadline");
+}

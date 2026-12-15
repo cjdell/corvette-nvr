@@ -48,12 +48,26 @@ pub const AVC: &[(u32, &str, bool)] = &[
 ];
 
 pub async fn open(listener: &TcpListener, format: &str) -> BufReader<TcpStream> {
-    let (socket, peer) = listener.accept().await.expect("accept camera connection");
+    open_tracks(listener, format, false).await
+}
+
+pub async fn open_tracks(
+    listener: &TcpListener,
+    format: &str,
+    audio: bool,
+) -> BufReader<TcpStream> {
+    let (socket, peer) = tokio::time::timeout(std::time::Duration::from_secs(4), listener.accept())
+        .await
+        .expect("camera connection deadline")
+        .expect("accept camera connection");
     assert_eq!(peer.ip(), listener.local_addr().expect("address").ip());
     let mut io = BufReader::new(socket);
-    let sdp = format!(
+    let mut sdp = format!(
         "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {format}\r\na=control:track1\r\n"
     );
+    if audio {
+        sdp.push_str("m=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/48000/1\r\na=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1188\r\na=control:track2\r\n");
+    }
     reply(
         &mut io,
         "DESCRIBE",
@@ -68,7 +82,22 @@ pub async fn open(listener: &TcpListener, format: &str) -> BufReader<TcpStream> 
         "",
     )
     .await;
-    reply(&mut io, "PLAY", "Session: test\r\n", "").await;
+    if audio {
+        reply(
+            &mut io,
+            "SETUP",
+            "Session: test\r\nTransport: RTP/AVP/TCP;unicast;interleaved=2-3\r\n",
+            "",
+        )
+        .await;
+    }
+    let mut headers = "Session: test\r\n".to_owned();
+    if audio {
+        headers.push_str(&format!(
+            "RTP-Info: url=track1;seq=1;rtptime={START},url=track2;seq=1;rtptime={START}\r\n"
+        ));
+    }
+    reply(&mut io, "PLAY", &headers, "").await;
 
     io
 }
@@ -105,3 +134,11 @@ pub async fn send_units(socket: &mut TcpStream, units: &[(u32, &str, bool)], fir
         socket.write_all(&bytes).await.expect("interleaved RTP");
     }
 }
+
+// Synthetic black frames, libx265 at 2 fps, no B-frames.
+pub const HEVC: &[(u32, &str, bool)] = &[
+    (0, "KAGvePhedf/+UYD7NWZ2vA==", true),
+    (1, "AgHQCX4QxvD0UnE=", true),
+];
+
+pub const H265: &str = "H265/90000\r\na=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwAekoCQ;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwAeoCCDFlkq5MrwFoCAAAADAIAAAAMBBA==;sprop-pps=RAHBc9CJ";

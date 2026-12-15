@@ -153,17 +153,39 @@ pub async fn run_video_session(
     cancel: &CancellationToken,
 ) -> Result<IngestStats, MediaError> {
     setup_video_stream(&mut session).await?;
+    if bus.wants_audio() {
+        setup_audio(&mut session, bus).await?;
+    }
     let mut demuxed = play_and_demux(session).await?;
     let mut stats = IngestStats::default();
     let mut video = VideoMapper::default();
     let max_bytes = effective_max_bytes(max_payload_bytes);
     while let Some(item) = next_or_cancel(&mut demuxed, cancel).await {
-        let CodecItem::VideoFrame(frame) = item.map_err(|e| MediaError::IngestIo(e.to_string()))?
-        else {
-            continue;
+        let packet = match item.map_err(|e| MediaError::IngestIo(e.to_string()))? {
+            CodecItem::VideoFrame(frame) => video.packet(
+                &demuxed.streams()[frame.stream_id()],
+                frame,
+                bus.camera_id(),
+                role,
+                max_bytes,
+            )?,
+            CodecItem::AudioFrame(frame) => {
+                validate_incoming_packet(MediaCodec::Aac, frame.data(), max_bytes)?;
+                let ts = frame.timestamp();
+                let pts_us = relative_us(ts, i64::from(ts.start()))?;
+                EncodedPacket {
+                    camera_id: bus.camera_id().clone(),
+                    role: StreamRole::Audio,
+                    codec: MediaCodec::Aac,
+                    video: None,
+                    pts_us,
+                    dts_us: pts_us,
+                    is_keyframe: true,
+                    payload: Bytes::copy_from_slice(frame.data()),
+                }
+            }
+            _ => continue,
         };
-        let stream = &demuxed.streams()[frame.stream_id()];
-        let packet = video.packet(stream, frame, bus.camera_id(), role, max_bytes)?;
         stats.publish(bus, packet);
     }
     Ok(stats)
@@ -225,9 +247,41 @@ async fn setup_video_stream(
     let Some(video_idx) = session.streams().iter().position(|s| s.media() == "video") else {
         return Err(MediaError::MalformedStream("no video track in SDP".into()));
     };
+    setup_track(session, video_idx).await
+}
+
+async fn setup_audio(
+    session: &mut Session<retina::client::Described>,
+    bus: &PacketBus,
+) -> Result<(), MediaError> {
+    let selected = session.streams().iter().enumerate().find_map(|(idx, s)| {
+        let ParametersRef::Audio(params) = s.parameters()? else {
+            return None;
+        };
+        let entry = params.mp4_sample_entry().build().ok()?;
+        Some((
+            idx,
+            crate::fmp4::Aac {
+                entry,
+                timescale: params.clock_rate(),
+                frame_ticks: params.frame_length()?.get(),
+            },
+        ))
+    });
+    if let Some((idx, track)) = selected {
+        setup_track(session, idx).await?;
+        let _ = bus.audio.set(track);
+    }
+    Ok(())
+}
+
+async fn setup_track(
+    session: &mut Session<retina::client::Described>,
+    index: usize,
+) -> Result<(), MediaError> {
     session
         .setup(
-            video_idx,
+            index,
             SetupOptions::default().frame_format(FrameFormat::MP4),
         )
         .await

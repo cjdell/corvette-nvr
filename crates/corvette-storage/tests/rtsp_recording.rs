@@ -18,12 +18,6 @@ use tokio_util::sync::CancellationToken;
 #[path = "support/rtsp.rs"]
 mod rtsp;
 
-// Synthetic black frames, libx265 at 2 fps, no B-frames.
-const HEVC: &[(u32, &str, bool)] = &[
-    (0, "KAGvePhedf/+UYD7NWZ2vA==", true),
-    (1, "AgHQCX4QxvD0UnE=", true),
-];
-
 async fn receive(bus: &PacketBus) -> Vec<Arc<EncodedPacket>> {
     receive_format(bus, rtsp::h264(), rtsp::AVC).await
 }
@@ -198,10 +192,10 @@ async fn real_rtsp_rotates_and_reconfigures_despite_stalled_subscribers() {
 #[tokio::test]
 async fn hevc_session_provides_decoder_config_and_rejects_missing_parameters() {
     let bus = PacketBus::new(CameraId::new("hevc").expect("id"));
-    let format = "H265/90000\r\na=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwAekoCQ;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwAeoCCDFlkq5MrwFoCAAAADAIAAAAMBBA==;sprop-pps=RAHBc9CJ";
+
     let packets = tokio::time::timeout(
         Duration::from_secs(5),
-        receive_format(&bus, format.into(), HEVC),
+        receive_format(&bus, rtsp::H265.into(), rtsp::HEVC),
     )
     .await
     .expect("camera timeout");

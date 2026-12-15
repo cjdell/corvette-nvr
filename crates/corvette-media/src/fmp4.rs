@@ -15,6 +15,18 @@ pub struct FragmentSample {
     pub payload: Bytes,
 }
 
+pub fn ticks(us: i64, timescale: u32) -> u64 {
+    // Round absolute timestamps before subtracting; 33,366 us at 90 kHz is 3003 ticks.
+    let scaled = u128::from(us as u64) * u128::from(timescale);
+    u64::try_from((scaled + 500_000) / 1_000_000).unwrap_or(u64::MAX)
+}
+
+pub fn sample_duration(from: i64, to: i64, timescale: u32) -> u32 {
+    u32::try_from(ticks(to, timescale).saturating_sub(ticks(from, timescale)))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
 /// Builds a valid ISO-BMFF fMP4 initialisation segment (`ftyp` + `moov`).
 pub fn build_init_segment(
     track_id: u32,
@@ -23,6 +35,24 @@ pub fn build_init_segment(
     timescale: u32,
     extradata: &[u8],
 ) -> Result<Bytes, MediaError> {
+    init_segment(track_id, codec, dims, timescale, extradata, None)
+}
+
+#[derive(Debug)]
+pub(crate) struct Aac {
+    pub timescale: u32,
+    pub frame_ticks: u32,
+    pub entry: Vec<u8>,
+}
+
+pub(crate) fn init_segment(
+    track_id: u32,
+    codec: MediaCodec,
+    dims: VideoDimensions,
+    timescale: u32,
+    extradata: &[u8],
+    audio: Option<&Aac>,
+) -> Result<Bytes, MediaError> {
     if track_id == 0 || timescale == 0 {
         return Err(MediaError::MalformedStream(
             "track_id and timescale must be > 0".to_owned(),
@@ -30,7 +60,33 @@ pub fn build_init_segment(
     }
     let mut out = BytesMut::new();
     write_ftyp(&mut out);
-    write_moov(&mut out, track_id, codec, dims, timescale, extradata);
+    let last_id = if audio.is_some() { 2 } else { track_id };
+    let next_id = last_id
+        .checked_add(1)
+        .ok_or_else(|| MediaError::MalformedStream("invalid track ID".to_owned()))?;
+    write_box(&mut out, b"moov", |buf| {
+        write_mvhd(buf, timescale, next_id);
+        write_trak(buf, track_id, codec, dims, timescale, extradata);
+        if let Some(a) = audio {
+            write_trak(
+                buf,
+                2,
+                MediaCodec::Aac,
+                VideoDimensions {
+                    width: 0,
+                    height: 0,
+                },
+                a.timescale,
+                &a.entry,
+            );
+        }
+        write_box(buf, b"mvex", |b| {
+            write_trex(b, track_id);
+            if audio.is_some() {
+                write_trex(b, 2);
+            }
+        });
+    });
     Ok(out.freeze())
 }
 
@@ -52,30 +108,50 @@ pub fn build_media_fragment(
         ));
     }
 
-    let mut moof_buf = BytesMut::new();
-    write_moof(
-        &mut moof_buf,
+    fragment(
         sequence_number,
-        track_id,
-        base_decode_time,
-        samples,
-    );
+        &[Run {
+            track_id,
+            base_decode_time,
+            samples,
+        }],
+    )
+}
 
-    let moof_len = moof_buf.len();
-    let data_offset = i32::try_from(moof_len + 8)
-        .map_err(|_| MediaError::MalformedStream("moof box exceeds i32 offset".to_owned()))?;
-    patch_trun_data_offset(&mut moof_buf, data_offset)?;
+pub(crate) struct Run<'a> {
+    pub track_id: u32,
+    pub base_decode_time: u64,
+    pub samples: &'a [FragmentSample],
+}
 
-    let mdat_payload_len: usize = samples.iter().map(|s| s.payload.len()).sum();
-    let mdat_total = u32::try_from(mdat_payload_len + 8)
-        .map_err(|_| MediaError::MalformedStream("mdat box exceeds u32 length".to_owned()))?;
-
-    let mut out = BytesMut::with_capacity(moof_len + 8 + mdat_payload_len);
-    out.extend_from_slice(&moof_buf);
-    out.put_u32(mdat_total);
+/// All offsets refer to the beginning of this moof. Save each patch site at
+/// write time rather than searching arbitrary sample fields for a FourCC.
+pub(crate) fn fragment(number: u32, runs: &[Run<'_>]) -> Result<Bytes, MediaError> {
+    let mut out = BytesMut::new();
+    let mut patches = Vec::with_capacity(runs.len());
+    write_box(&mut out, b"moof", |buf| {
+        write_full_box(buf, b"mfhd", 0, 0, |b| b.put_u32(number));
+        for run in runs {
+            patches.push(write_traf(buf, run));
+        }
+    });
+    let length: usize = runs
+        .iter()
+        .flat_map(|r| r.samples)
+        .map(|s| s.payload.len())
+        .sum();
+    let total = u32::try_from(length + 8)
+        .map_err(|_| MediaError::MalformedStream("mdat too large".into()))?;
+    out.reserve(total as usize);
+    out.put_u32(total);
     out.extend_from_slice(b"mdat");
-    for sample in samples {
-        out.extend_from_slice(&sample.payload);
+    for (run, patch) in runs.iter().zip(patches) {
+        let offset = i32::try_from(out.len())
+            .map_err(|_| MediaError::MalformedStream("offset too large".into()))?;
+        (&mut out[patch..]).put_i32(offset);
+        for sample in run.samples {
+            out.extend_from_slice(&sample.payload);
+        }
     }
     Ok(out.freeze())
 }
@@ -137,21 +213,6 @@ fn write_ftyp(out: &mut BytesMut) {
     });
 }
 
-fn write_moov(
-    out: &mut BytesMut,
-    track_id: u32,
-    codec: MediaCodec,
-    dims: VideoDimensions,
-    timescale: u32,
-    extradata: &[u8],
-) {
-    write_box(out, b"moov", |buf| {
-        write_mvhd(buf, timescale, track_id + 1);
-        write_trak(buf, track_id, codec, dims, timescale, extradata);
-        write_mvex(buf, track_id);
-    });
-}
-
 fn write_mvhd(out: &mut BytesMut, timescale: u32, next_track_id: u32) {
     write_full_box(out, b"mvhd", 0, 0, |buf| {
         buf.put_u32(0);
@@ -185,7 +246,7 @@ fn write_trak(
             b.put_bytes(0, 8);
             b.put_u16(0);
             b.put_u16(0);
-            b.put_u16(0);
+            b.put_u16(if codec == MediaCodec::Aac { 0x100 } else { 0 });
             b.put_u16(0);
             write_identity_matrix(b);
             b.put_u32(dims.width << 16);
@@ -213,9 +274,17 @@ fn write_mdia(
         });
         write_full_box(buf, b"hdlr", 0, 0, |b| {
             b.put_u32(0);
-            b.extend_from_slice(b"vide");
+            b.extend_from_slice(if codec == MediaCodec::Aac {
+                b"soun"
+            } else {
+                b"vide"
+            });
             b.put_bytes(0, 12);
-            b.extend_from_slice(b"VideoHandler\0");
+            b.extend_from_slice(if codec == MediaCodec::Aac {
+                b"SoundHandler\0"
+            } else {
+                b"VideoHandler\0"
+            });
         });
         write_minf(buf, codec, dims, extradata);
     });
@@ -223,10 +292,11 @@ fn write_mdia(
 
 fn write_minf(out: &mut BytesMut, codec: MediaCodec, dims: VideoDimensions, extradata: &[u8]) {
     write_box(out, b"minf", |buf| {
-        write_full_box(buf, b"vmhd", 0, 1, |b| {
-            b.put_u16(0);
-            b.put_bytes(0, 6);
-        });
+        if codec == MediaCodec::Aac {
+            write_full_box(buf, b"smhd", 0, 0, |b| b.put_u32(0));
+        } else {
+            write_full_box(buf, b"vmhd", 0, 1, |b| b.put_u64(0));
+        }
         write_box(buf, b"dinf", |b| {
             write_full_box(b, b"dref", 0, 0, |d| {
                 d.put_u32(1);
@@ -245,6 +315,10 @@ fn write_stbl(out: &mut BytesMut, codec: MediaCodec, dims: VideoDimensions, extr
     write_box(out, b"stbl", |buf| {
         write_full_box(buf, b"stsd", 0, 0, |b| {
             b.put_u32(1);
+            if codec == MediaCodec::Aac {
+                b.extend_from_slice(extradata);
+                return;
+            }
             write_box(b, sample_entry_cc, |s| {
                 s.put_bytes(0, 6);
                 s.put_u16(1);
@@ -278,58 +352,44 @@ fn write_stbl(out: &mut BytesMut, codec: MediaCodec, dims: VideoDimensions, extr
     });
 }
 
-fn write_mvex(out: &mut BytesMut, track_id: u32) {
-    write_box(out, b"mvex", |buf| {
-        write_full_box(buf, b"trex", 0, 0, |b| {
-            b.put_u32(track_id);
-            b.put_u32(1);
-            b.put_u32(0);
-            b.put_u32(0);
-            b.put_u32(0);
-        });
+fn write_trex(buf: &mut BytesMut, track_id: u32) {
+    write_full_box(buf, b"trex", 0, 0, |b| {
+        b.put_u32(track_id);
+        b.put_u32(1);
+        b.put_u32(0);
+        b.put_u32(0);
+        b.put_u32(0);
     });
 }
 
-fn write_moof(
-    out: &mut BytesMut,
-    sequence_number: u32,
-    track_id: u32,
-    base_decode_time: u64,
-    samples: &[FragmentSample],
-) {
-    write_box(out, b"moof", |buf| {
-        write_full_box(buf, b"mfhd", 0, 0, |b| b.put_u32(sequence_number));
-        write_box(buf, b"traf", |traf| {
-            write_full_box(traf, b"tfhd", 0, 0x02_0000, |b| b.put_u32(track_id));
-            write_full_box(traf, b"tfdt", 1, 0, |b| b.put_u64(base_decode_time));
-            // flags: data-offset-present (0x01) + sample-duration (0x100) + sample-size (0x200) + sample-flags (0x400)
-            write_full_box(traf, b"trun", 0, 0x00_0701, |b| {
-                b.put_u32(samples.len() as u32);
-                b.put_i32(0); // patched with exact data_offset
-                for sample in samples {
-                    b.put_u32(sample.duration);
-                    b.put_u32(sample.payload.len() as u32);
-                    let flags = if sample.is_keyframe {
-                        0x0200_0000u32
-                    } else {
-                        0x0101_0000u32
-                    };
-                    b.put_u32(flags);
-                }
-            });
+fn write_traf(buf: &mut BytesMut, run: &Run<'_>) -> usize {
+    let Run {
+        track_id,
+        base_decode_time,
+        samples,
+    } = *run;
+    let mut patch = 0;
+    write_box(buf, b"traf", |traf| {
+        write_full_box(traf, b"tfhd", 0, 0x02_0000, |b| b.put_u32(track_id));
+        write_full_box(traf, b"tfdt", 1, 0, |b| b.put_u64(base_decode_time));
+        // flags: data-offset-present (0x01) + sample-duration (0x100) + sample-size (0x200) + sample-flags (0x400)
+        write_full_box(traf, b"trun", 0, 0x00_0701, |b| {
+            b.put_u32(samples.len() as u32);
+            patch = b.len();
+            b.put_i32(0); // patched with exact data_offset
+            for sample in samples {
+                b.put_u32(sample.duration);
+                b.put_u32(sample.payload.len() as u32);
+                let flags = if sample.is_keyframe {
+                    0x0200_0000u32
+                } else {
+                    0x0101_0000u32
+                };
+                b.put_u32(flags);
+            }
         });
     });
-}
-
-fn patch_trun_data_offset(moof: &mut BytesMut, data_offset: i32) -> Result<(), MediaError> {
-    let idx = moof
-        .windows(4)
-        .position(|w| w == b"trun")
-        .ok_or_else(|| MediaError::MalformedStream("missing trun box".to_owned()))?;
-    // trun header: 4-byte FourCC + 4-byte version/flags + 4-byte sample_count + 4-byte data_offset
-    let offset_pos = idx + 12;
-    moof[offset_pos..offset_pos + 4].copy_from_slice(&data_offset.to_be_bytes());
-    Ok(())
+    patch
 }
 
 fn write_identity_matrix(out: &mut BytesMut) {
@@ -348,6 +408,23 @@ mod tests {
     fn builds_valid_init_segment_and_media_fragment_with_exact_data_offset() {
         let dims = VideoDimensions::new(1920, 1080).expect("valid");
         let init = build_init_segment(1, MediaCodec::H264, dims, 90_000, &[]).expect("init");
+        for expected in [b"vide".as_slice(), b"VideoHandler", b"vmhd", b"trex"] {
+            assert!(init.windows(expected.len()).any(|s| s == expected));
+        }
+        let tkhd = init.windows(4).position(|s| s == b"tkhd").expect("track");
+        assert_eq!(&init[tkhd + 40..tkhd + 42], &0u16.to_be_bytes()); // muted video
+        let mvhd = init.windows(4).position(|s| s == b"mvhd").expect("mvhd");
+        assert_eq!(&init[mvhd + 100..mvhd + 104], &2u32.to_be_bytes());
+        assert!(
+            build_init_segment(
+                u32::MAX,
+                MediaCodec::H264,
+                VideoDimensions::new(32, 32).expect("size"),
+                90_000,
+                &[]
+            )
+            .is_err()
+        );
         let init_boxes = parse_top_level_boxes(&init).expect("valid boxes");
         assert_eq!(init_boxes.len(), 2);
         assert_eq!(&init_boxes[0].0, b"ftyp");

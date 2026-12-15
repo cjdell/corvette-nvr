@@ -34,6 +34,28 @@ pub(crate) struct Scope {
     camera: Option<corvette_domain::CameraId>,
 }
 
+pub(crate) fn checked_socket(
+    ws: WebSocketUpgrade,
+    headers: &HeaderMap,
+    slots: Arc<Semaphore>,
+    max_write: usize,
+) -> Result<(WebSocketUpgrade, tokio::sync::OwnedSemaphorePermit), StatusCode> {
+    if !same_origin(headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let slot = slots
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok((
+        ws.read_buffer_size(4096)
+            .write_buffer_size(4096)
+            .max_frame_size(4096)
+            .max_message_size(4096)
+            .max_write_buffer_size(max_write),
+        slot,
+    ))
+}
+
 pub(crate) async fn upgrade(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -42,29 +64,18 @@ pub(crate) async fn upgrade(
     Extension(session): Extension<Session>,
     Extension(slots): Extension<Arc<Semaphore>>,
 ) -> Result<Response, StatusCode> {
-    if !same_origin(&headers) {
-        return Err(StatusCode::FORBIDDEN);
-    }
     let view = if let Some(camera) = scope.camera {
         view.authorize(&camera)?;
         Arc::new(view.restrict(&[camera]))
     } else {
         view
     };
-    let slot = slots
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(ws
-        .read_buffer_size(4096)
-        .write_buffer_size(4096)
-        .max_write_buffer_size(524288)
-        .max_frame_size(4096)
-        .max_message_size(4096)
-        .on_upgrade(move |mut socket| async move {
-            let _slot = slot;
-            let close = serve(&mut socket, &view, &session).await;
-            let _ = write(&mut socket, Message::Close(close)).await;
-        }))
+    let (ws, slot) = checked_socket(ws, &headers, slots, 524288)?;
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _slot = slot;
+        let close = serve(&mut socket, &view, &session).await;
+        let _ = write(&mut socket, Message::Close(close)).await;
+    }))
 }
 
 #[derive(Deserialize)]
@@ -149,7 +160,7 @@ impl Topic {
     }
 }
 
-async fn write(socket: &mut WebSocket, message: Message) -> Option<()> {
+pub(crate) async fn write(socket: &mut WebSocket, message: Message) -> Option<()> {
     timeout(Duration::from_secs(2), socket.send(message))
         .await
         .ok()?

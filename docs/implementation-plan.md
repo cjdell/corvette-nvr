@@ -189,6 +189,24 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [CI checks](https://github.com/luizbon/corvette-nvr/pull/111/checks) for
   final-head CRAP, mutation counts, recording performance and merge status.
 
+**PR 9 — [#112: Authenticated MSE and HLS](https://github.com/luizbon/corvette-nvr/pull/112)**
+
+- #41 (REQ-STR-002): [binary HTTPS tests](../bins/corvette-nvr/tests/serve/live.rs)
+  verify MSE initialization, shared keyframe fragments, sliding HLS, H.264 to
+  H.265 reconnects, optional AAC, and live-only operation without an archive.
+- Follow-ups: #26 (REQ-SEC-006) covers authorization on upgrades, playlists,
+  init and media, including logout. #35 (REQ-ING-001) negotiates the optional
+  same-session AAC track. #40 (REQ-STR-001) and #62 (REQ-REC-001) compare ten
+  viewers and HLS with recorded payloads on a single upstream. The [cursor
+  test](../crates/corvette-api/src/live.rs) exercises lag and format changes.
+- #19 (REQ-FND-004) remains open: [demand and window bounds](../crates/corvette-media/src/live.rs)
+  cover inactive readers, not enabled-model memory or all active viewer loads.
+  See [operator limits](../README.md#authenticated-live-video). The shared mux,
+  WebSocket guards and camera fixture avoid duplicating policy and setup.
+  [PR record](https://github.com/luizbon/corvette-nvr/pull/112) and
+  [checks](https://github.com/luizbon/corvette-nvr/pull/112/checks) track final
+  CRAP, mutation, duplication, playback evidence and merge status.
+
 ### 1. Prove a recording from the binary
 
 Track these as follow-ups to closed issues, not new feature requirements. Start with H.264 video and continuous recording; do not wait for a UI, inference model or physical camera.

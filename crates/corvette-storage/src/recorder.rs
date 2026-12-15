@@ -10,6 +10,7 @@ use corvette_domain::CameraId;
 use corvette_media::{
     EncodedPacket, FragmentSample, MediaCodec, VideoDimensions, VideoStream, build_init_segment,
     build_media_fragment,
+    fmp4::{sample_duration, ticks},
 };
 
 use crate::{NewRecordingSegment, StorageError, segment_file};
@@ -122,12 +123,6 @@ impl SegmentRecorder {
         Ok(rotated)
     }
 
-    fn ticks(&self, us: i64) -> u64 {
-        // Round absolute timestamps before subtracting; 33,366 us at 90 kHz is 3003 ticks.
-        let scaled = u128::from(us as u64) * u128::from(self.cfg.timescale);
-        u64::try_from((scaled + 500_000) / 1_000_000).unwrap_or(u64::MAX)
-    }
-
     fn validate(&self, packet: &EncodedPacket) -> Result<(), StorageError> {
         let codec = packet
             .video
@@ -174,10 +169,10 @@ impl SegmentRecorder {
             }
             self.start_us = packet.pts_us;
         }
-        let duration = self
-            .samples
-            .last()
-            .map_or_else(|| self.duration(0, 33_333), |s| s.duration);
+        let duration = self.samples.last().map_or_else(
+            || sample_duration(0, 33_333, self.cfg.timescale),
+            |s| s.duration,
+        );
         self.samples.push(FragmentSample {
             duration,
             is_keyframe: packet.is_keyframe,
@@ -186,12 +181,6 @@ impl SegmentRecorder {
         self.last_us = packet.pts_us;
         self.buffered_bytes += packet.payload.len();
         Ok(rotated)
-    }
-
-    fn duration(&self, from: i64, to: i64) -> u32 {
-        u32::try_from(self.ticks(to).saturating_sub(self.ticks(from)))
-            .unwrap_or(u32::MAX)
-            .max(1)
     }
 
     fn advance(
@@ -208,7 +197,7 @@ impl SegmentRecorder {
             return self.flush();
         }
         // The next frame also determines the last duration at a normal rotation.
-        let duration = self.duration(self.last_us, packet.pts_us);
+        let duration = sample_duration(self.last_us, packet.pts_us, self.cfg.timescale);
         if let Some(previous) = self.samples.last_mut() {
             previous.duration = duration;
         }
@@ -231,7 +220,7 @@ impl SegmentRecorder {
             let frag = build_media_fragment(
                 self.sequence_number,
                 1,
-                self.ticks(self.start_us),
+                ticks(self.start_us, self.cfg.timescale),
                 &self.samples,
             )?;
             let origin = self.video.as_ref().map_or(0, |v| v.start_unix_us);
