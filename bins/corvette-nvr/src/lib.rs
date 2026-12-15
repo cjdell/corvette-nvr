@@ -301,7 +301,11 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
     };
 
     let https = match resolved.config.https {
-        Some(config) => match rt.block_on(corvette_api::Https::bind(base, config)) {
+        Some(config) => match rt.block_on(corvette_api::Https::bind(
+            base,
+            config,
+            worker.catalog.clone(),
+        )) {
             Ok(transport) => Some(transport),
             Err(reason) => {
                 let _ = writeln!(err, "Cannot start HTTPS: {reason}");

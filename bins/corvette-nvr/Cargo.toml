@@ -27,6 +27,11 @@ tokio-util = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tokio-tungstenite.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
 sysinfo.workspace = true

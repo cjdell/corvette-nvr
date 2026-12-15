@@ -1,8 +1,12 @@
 //! Opt-in, loopback-only HTTPS transport for the NVR.
 mod auth;
+mod catalog;
+mod rest;
+pub use catalog::{Catalog, HealthFeed};
 mod identity;
 mod limits;
 mod sessions;
+mod ws;
 
 use axum::{Extension, Router};
 use corvette_config::HttpsConfig;
@@ -30,7 +34,11 @@ pub struct Https {
 }
 
 impl Https {
-    pub async fn bind(base: &Path, config: HttpsConfig) -> Result<Self, &'static str> {
+    pub async fn bind(
+        base: &Path,
+        config: HttpsConfig,
+        catalog: Arc<Catalog>,
+    ) -> Result<Self, &'static str> {
         let address = (Ipv4Addr::LOCALHOST, config.port.get());
         let files = Arc::new(Files {
             base: base
@@ -54,7 +62,7 @@ impl Https {
             .and_then(Result::ok)
             .ok_or("invalid administrator file")?;
         Ok(Self {
-            app: auth::routes(admin),
+            app: auth::routes(admin).layer(Extension(catalog)),
             socket,
             files,
             identity,
@@ -100,6 +108,7 @@ async fn connection(tcp: TcpStream, acceptor: TlsAcceptor, app: Router) {
     };
     let mut http = auto::Builder::new(TokioExecutor::new());
     http.http2().max_concurrent_streams(16);
-    let request = http.serve_connection(TokioIo::new(tls), TowerToHyperService::new(app));
+    let request =
+        http.serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app));
     let _ = timeout(Duration::from_secs(30), request).await;
 }

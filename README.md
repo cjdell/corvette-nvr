@@ -131,6 +131,41 @@ login for that IP/account, after 15 minutes of inactivity or on restart.
 Forwarded identity and IP headers are ignored. MFA and trusted proxy login
 are not implemented.
 
+## Authenticated REST and WebSockets
+
+Use the login cookie above on the same HTTPS listener. Optionally add
+`allowed_cameras: [driveway]` inside `https` to limit what the local admin can
+see. Omit the key for all configured cameras or use `[]` for none. Unknown IDs
+and `null` are rejected. Restart to change access. This limits API visibility,
+not recording. There are no separate viewer accounts yet.
+
+| GET request | Response over HTTP/2 or HTTP/1.1 |
+| --- | --- |
+| `/api/version` | Corvette package version as a JSON string, or plain text with `Accept: text/plain`. |
+| `/api/config` | Public camera settings only; no source URLs, credential fields or file paths. |
+| `/api/stats` | Service uptime and per-camera watchdog status, counters and quality. `camera_fps` averages frame intervals using stream timestamps since connection; idle, stalled and disconnected cameras report zero. |
+| `/api/events?cameras=driveway&limit=10` | Empty JSON array until detection events exist. Optional `cameras` (alias `camera`) takes `all` or comma-separated visible IDs; `limit` is 1–65535. |
+
+Unknown query parameters return 400. An inaccessible or unknown camera in the
+events filter returns 403. These endpoints implement the M1 subset, not all
+Frigate filters or analytics fields.
+
+Connect to `wss://localhost:8971/ws` using the same authenticated session and
+an HTTP/1.1 upgrade. Browser origins must match the HTTPS host and port. Send a
+text frame to **replace** this socket's subscriptions, for example:
+
+```json
+{"topic":"subscribe","payload":["stats","camera_activity","driveway/record/status","reviews"]}
+```
+
+Use an empty array to unsubscribe. `{"topic":"onConnect","payload":""}`
+selects camera activity. Each message has a `topic` and JSON-encoded text
+`payload`. Stats refresh each second. Activity and camera status send an initial
+snapshot and then changes. Reviews are future events only; there is no review
+producer in M1. The server closes malformed, duplicate, unknown or unauthorized
+subscriptions, lagging review consumers and revoked sessions. Limits: 32 sockets,
+4 KiB inbound messages, two seconds per write. No camera commands are accepted.
+
 ## Quickstart Developer Commands
 
 ```bash

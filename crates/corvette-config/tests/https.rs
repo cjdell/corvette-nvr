@@ -26,3 +26,19 @@ fn https_requires_an_explicit_port_and_both_paths_and_forbids_address_overrides(
             .is_some()
     );
 }
+
+// @REQ-SEC-006
+#[test]
+fn camera_scope_cannot_silently_expand_on_invalid_input() {
+    let parse = |scope: &str| {
+        CorvetteConfig::from_yaml_str(&format!(
+            "https: {{port: 8971, certificate: chain.pem, private_key: key.pem, allowed_cameras: {scope}}}\ncameras: {{door: {{enabled: false}}}}"
+        ))
+    };
+    for bad in ["null", "[missing]", "['*']", "door"] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    for valid in ["[]", "[door]"] {
+        assert!(parse(valid).is_ok(), "{valid}");
+    }
+}

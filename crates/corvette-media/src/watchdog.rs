@@ -101,10 +101,20 @@ impl StreamWatchdog {
 
     /// Records a received packet and any observed sequence drop gap, returning a status change if any.
     pub fn record_packet(&mut self, now: Instant, dropped_gap: u64) -> Option<StreamStatusChange> {
+        self.record_batch(now, 1, dropped_gap).1
+    }
+
+    /// Account for every packet drained in a recorder batch, not just the wakeup.
+    pub fn record_batch(
+        &mut self,
+        now: Instant,
+        count: u64,
+        dropped_gap: u64,
+    ) -> (StreamHealthSnapshot, Option<StreamStatusChange>) {
         self.last_packet_at = now;
-        self.packets_received = self.packets_received.saturating_add(1);
+        self.packets_received = self.packets_received.saturating_add(count);
         self.packets_dropped = self.packets_dropped.saturating_add(dropped_gap);
-        self.evaluate(now).1
+        self.evaluate(now)
     }
 
     /// Records a stream reconnection attempt.
