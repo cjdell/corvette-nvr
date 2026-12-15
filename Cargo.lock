@@ -301,6 +301,7 @@ dependencies = [
  "corvette-domain",
  "corvette-media",
  "corvette-security",
+ "corvette-storage",
  "getrandom 0.4.4",
  "hyper-util",
  "serde",

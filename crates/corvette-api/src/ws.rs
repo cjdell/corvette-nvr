@@ -4,7 +4,7 @@ use axum::{
     Extension,
     extract::{
         Query,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, header},
     response::Response,
@@ -28,10 +28,16 @@ fn same_origin(headers: &HeaderMap) -> bool {
     values.next().is_none() && *origin == format!("https://{host}")
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Scope {
+    camera: Option<corvette_domain::CameraId>,
+}
+
 pub(crate) async fn upgrade(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
-    _: Query<crate::rest::NoParams>,
+    Query(scope): Query<Scope>,
     Extension(view): Extension<Arc<Catalog>>,
     Extension(session): Extension<Session>,
     Extension(slots): Extension<Arc<Semaphore>>,
@@ -39,6 +45,12 @@ pub(crate) async fn upgrade(
     if !same_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let view = if let Some(camera) = scope.camera {
+        view.authorize(&camera)?;
+        Arc::new(view.restrict(&[camera]))
+    } else {
+        view
+    };
     let slot = slots
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -50,8 +62,8 @@ pub(crate) async fn upgrade(
         .max_message_size(4096)
         .on_upgrade(move |mut socket| async move {
             let _slot = slot;
-            let _ = serve(&mut socket, &view, &session).await;
-            let _ = write(&mut socket, Message::Close(None)).await;
+            let close = serve(&mut socket, &view, &session).await;
+            let _ = write(&mut socket, Message::Close(close)).await;
         }))
 }
 
@@ -68,7 +80,7 @@ enum Source {
     Stats,
     Activity,
     Record(String),
-    Reviews(broadcast::Receiver<String>),
+    Reviews(broadcast::Receiver<(corvette_domain::CameraId, String)>),
 }
 
 struct Topic {
@@ -110,10 +122,16 @@ fn subscribe(view: &Catalog, raw: &str) -> Option<Vec<Topic>> {
 impl Topic {
     fn update(&mut self, view: &Catalog) -> Option<Message> {
         let payload = match &mut self.source {
-            Source::Reviews(events) => match events.try_recv() {
-                Ok(event) => event,
-                Err(broadcast::error::TryRecvError::Empty) => return None,
-                Err(_) => return Some(Message::Close(None)), // Never silently skip reviews.
+            Source::Reviews(events) => loop {
+                match events.try_recv() {
+                    Ok((camera, event)) => {
+                        if view.status(camera.as_str()).is_some() {
+                            break event;
+                        }
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => return None,
+                    Err(_) => return Some(Message::Close(None)), // Never silently skip reviews.
+                }
             },
             Source::Stats => view.stats().to_string(),
             Source::Activity => view.activity().to_string(),
@@ -138,7 +156,7 @@ async fn write(socket: &mut WebSocket, message: Message) -> Option<()> {
         .ok()
 }
 
-async fn serve(socket: &mut WebSocket, view: &Catalog, session: &Session) -> Option<()> {
+async fn serve(socket: &mut WebSocket, view: &Catalog, session: &Session) -> Option<CloseFrame> {
     let mut topics = Vec::new();
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -147,7 +165,10 @@ async fn serve(socket: &mut WebSocket, view: &Catalog, session: &Session) -> Opt
             _ = tick.tick() => {},
             inbound = socket.recv() => match inbound?.ok()? {
                 Message::Text(text) => {
-                    topics = subscribe(view, &text)?;
+                    let Some(replacement) = subscribe(view, &text) else {
+                        return Some(CloseFrame { code: 1008, reason: "403 Forbidden".into() });
+                    };
+                    topics = replacement;
                     tick.reset();
                 }
                 Message::Ping(_) | Message::Pong(_) => continue,
@@ -290,7 +311,9 @@ mod tests {
             }
             view
         };
-        let view = build(&https);
+        https.allowed_cameras = None;
+        let source = build(&https);
+        let view = source.restrict(std::slice::from_ref(&door));
         let mut sub =
             subscribe(&view, r#"{"topic":"subscribe","payload":["reviews"]}"#).expect("subscribe");
         let mut other = subscribe(
@@ -299,9 +322,10 @@ mod tests {
         )
         .expect("activity");
         assert!(other[0].update(&view).is_some());
-        view.review_started(&yard, "not-visible", 1);
+        source.review_started(&yard, "not-visible", 1);
         assert!(sub[0].update(&view).is_none());
-        view.review_started(&door, "review-1", 2);
+        source.review_started(&yard, "private", 1);
+        source.review_started(&door, "review-1", 2);
         assert!(other[0].update(&view).is_none());
         let frame = sub[0]
             .update(&view)

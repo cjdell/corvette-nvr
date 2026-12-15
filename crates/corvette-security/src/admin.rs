@@ -1,4 +1,4 @@
-//! The single local administrator. Only a salted PHC verifier lives on disk.
+//! Local account credentials. Only a salted PHC verifier lives on disk.
 use crate::SecretValue;
 use argon2::{
     Algorithm, Argon2, Params, PasswordHasher, PasswordVerifier, Version,
@@ -12,6 +12,46 @@ use std::{
 };
 
 const FILE: &str = "admin.phc";
+pub const ADMIN: &str = "admin";
+
+/// Viewer filenames use the same path-safe slug alphabet as camera IDs.
+#[derive(
+    Clone,
+    Debug,
+    PartialOrd,
+    Ord,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(try_from = "String")]
+pub struct ViewerName(String);
+
+impl TryFrom<String> for ViewerName {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        corvette_domain::CameraId::new(&value).map_err(|_| "invalid viewer name")?;
+        if value == ADMIN {
+            return Err("reserved viewer name");
+        }
+        Ok(Self(value))
+    }
+}
+
+impl ViewerName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn verifier_path(base: &Path, viewer: Option<&ViewerName>) -> std::path::PathBuf {
+    match viewer {
+        None => base.join(FILE),
+        Some(viewer) => base.join(format!("viewer-{}.phc", viewer.as_str())),
+    }
+}
 const ECO: (u32, u32) = (19_456, 2);
 const STANDARD: (u32, u32) = (32_768, 3);
 
@@ -23,16 +63,21 @@ fn profile(tier: HardwareTier) -> (u32, u32) {
 }
 
 /// No Debug, Display or serialization for password verifiers.
-pub struct Admin(PasswordHashString);
+pub struct Verifier(PasswordHashString);
 
-impl Admin {
+impl Verifier {
     /// Create once, allowing concurrent setup processes to race without overwriting.
-    pub fn create(base: &Path, password: &SecretValue, tier: HardwareTier) -> io::Result<()> {
+    pub fn create(
+        base: &Path,
+        viewer: Option<&ViewerName>,
+        password: &SecretValue,
+        tier: HardwareTier,
+    ) -> io::Result<()> {
         let text = password.expose_secret();
         if !(15..=256).contains(&text.chars().count()) || text.chars().any(char::is_control) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let path = base.join(FILE);
+        let path = verifier_path(base, viewer);
         if path.try_exists()? {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -55,8 +100,8 @@ impl Admin {
     }
 
     /// Absence is unconfigured; malformed or linked files fail closed.
-    pub fn load(base: &Path) -> io::Result<Option<Self>> {
-        let path = base.join(FILE);
+    pub fn load(base: &Path, viewer: Option<&ViewerName>) -> io::Result<Option<Self>> {
+        let path = verifier_path(base, viewer);
         let meta = match path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
@@ -114,8 +159,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("directory");
         let base = dir.path();
         let create = |s: &str| {
-            Admin::create(
+            Verifier::create(
                 base,
+                None,
                 &SecretValue::new(s).expect("password"),
                 HardwareTier::EcoLegacy,
             )
@@ -132,7 +178,7 @@ mod tests {
         }
         let password = "a".repeat(15);
         let path = base.join(FILE);
-        assert!(matches!(Admin::load(base), Ok(None)));
+        assert!(matches!(Verifier::load(base, None), Ok(None)));
         create(&password).expect("minimum");
         let encoded = fs::read_to_string(&path).expect("phc");
         assert!(encoded.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
@@ -143,10 +189,10 @@ mod tests {
             ("p=1", "p=2"),
             ("v=19", "v=16"),
         ] {
-            assert!(Admin::parse(&encoded.replace(old, new)).is_none());
+            assert!(Verifier::parse(&encoded.replace(old, new)).is_none());
         }
         assert!(
-            Admin::load(base)
+            Verifier::load(base, None)
                 .expect("load")
                 .expect("admin")
                 .accepts(&SecretValue::new(&password).expect("secret"))
@@ -155,7 +201,7 @@ mod tests {
         create(&password).expect("recreate");
         assert_ne!(fs::read_to_string(&path).expect("new salt"), encoded);
         assert!(
-            Admin::load(&path).is_err(),
+            Verifier::load(&path, None).is_err(),
             "non-directory errors are not fresh setups"
         );
         fs::remove_file(&path).expect("clear");
@@ -166,10 +212,10 @@ mod tests {
             let outside = tempfile::NamedTempFile::new().expect("outside");
             fs::write(outside.path(), encoded).expect("valid verifier");
             std::os::unix::fs::symlink(outside.path(), &path).expect("hash symlink");
-            assert!(Admin::load(base).is_err());
+            assert!(Verifier::load(base, None).is_err());
             fs::remove_file(&path).expect("unlink");
         }
         fs::create_dir(path).expect("not a regular file");
-        assert!(Admin::load(base).is_err());
+        assert!(Verifier::load(base, None).is_err());
     }
 }

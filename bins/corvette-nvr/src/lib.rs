@@ -37,7 +37,7 @@ where
         Some("verify-requirements") => cmd_verify_requirements(&argv[1..], out, err),
         Some("validate-config") => cmd_validate_config(&argv[1..], out, err),
         Some("import-frigate-config") => cmd_import_frigate_config(&argv[1..], out, err),
-        Some("init-admin") => cmd_init_admin(&argv[1..], err),
+        Some("init-admin" | "init-viewer") => cmd_provision(&argv, err),
         Some("serve") => cmd_serve(&argv[1..], out, err),
         _ => print_usage(err),
     }
@@ -201,9 +201,17 @@ fn config_dir(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-fn cmd_init_admin<W: Write>(args: &[String], err: &mut W) -> ExitCode {
-    let [config] = args else {
-        return print_usage(err);
+fn cmd_provision<W: Write>(args: &[String], err: &mut W) -> ExitCode {
+    use corvette_security::admin::{Verifier, ViewerName};
+    let (config, viewer) = match args {
+        [cmd, path] if cmd == "init-admin" => (path, None),
+        [cmd, path, name] if cmd == "init-viewer" => {
+            let Ok(viewer) = ViewerName::try_from(name.clone()) else {
+                return print_usage(err);
+            };
+            (path, Some(viewer))
+        }
+        _ => return print_usage(err),
     };
     let path = Path::new(config);
     let stdin = std::io::stdin();
@@ -227,14 +235,14 @@ fn cmd_init_admin<W: Write>(args: &[String], err: &mut W) -> ExitCode {
                 .unwrap_or(&line);
             let password = corvette_security::SecretValue::new(raw).ok()?;
             let tier = HardwareTier::classify(&probe_host_capabilities());
-            corvette_security::admin::Admin::create(config_dir(path), &password, tier).ok()
+            Verifier::create(config_dir(path), viewer.as_ref(), &password, tier).ok()
         });
     if result.is_some() {
         return ExitCode::SUCCESS;
     }
     let _ = writeln!(
         err,
-        "Cannot initialize admin; require 15–256 characters on one line and no existing admin.phc"
+        "Cannot initialize account; require 15–256 characters on one line and no existing verifier"
     );
     ExitCode::FAILURE
 }
@@ -364,7 +372,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
 fn print_usage<W: Write>(err: &mut W) -> ExitCode {
     let _ = writeln!(
         err,
-        "Usage: corvette-nvr <version|hardware-info|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|serve <path>>"
+        "Usage: corvette-nvr <version|hardware-info|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|init-viewer <path> <username>|serve <path>>"
     );
     ExitCode::FAILURE
 }

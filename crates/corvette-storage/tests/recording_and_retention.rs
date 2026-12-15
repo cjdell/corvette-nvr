@@ -603,3 +603,31 @@ fn recovery_and_publication_reject_links_even_within_the_media_root() {
     );
     assert!(part.is_symlink() && published.is_symlink() && target.is_file());
 }
+
+// @REQ-SEC-006 @REQ-REC-001
+#[test]
+fn timeline_is_bounded_and_selects_only_the_requested_camera_before_limiting() {
+    let db = StorageDb::open_in_memory().expect("db");
+    let door = CameraId::new("door").expect("camera");
+    let yard = CameraId::new("yard").expect("camera");
+    let rows: Vec<_> = (1..=102)
+        .map(|t| NewRecordingSegment {
+            camera_id: if t == 102 { yard.clone() } else { door.clone() },
+            relative_path: format!("test/{t}.mp4"),
+            start_time_s: t,
+            end_time_s: t + 1,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 55,
+            protected: false,
+        })
+        .collect();
+    db.insert_segments_batch(&rows).expect("insert");
+    assert_eq!(
+        db.recent_recordings(&door).expect("door"),
+        (2..=101).rev().map(|n| (n, n + 1)).collect::<Vec<_>>()
+    );
+    assert_eq!(db.recent_recordings(&yard).expect("yard"), vec![(102, 103)]);
+}

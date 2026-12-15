@@ -33,11 +33,11 @@ impl Failure {
     }
 }
 
-/// One administrator, plus independent peer penalties (including unknown users).
+/// Per-configured-account penalties, plus independent peer penalties (including unknown users).
 #[derive(Default)]
 pub(crate) struct Limits {
     peers: HashMap<IpAddr, Failure>,
-    admin: Option<Failure>,
+    accounts: HashMap<String, Failure>,
 }
 
 fn strike(previous: Option<&Failure>, now: Instant) -> Failure {
@@ -53,36 +53,35 @@ impl Limits {
         self.peers.len() < MAX_PEERS || self.peers.contains_key(&peer)
     }
 
-    pub(crate) fn retry(&mut self, peer: IpAddr, admin: bool, now: Instant) -> u64 {
+    pub(crate) fn retry(&mut self, peer: IpAddr, user: Option<&str>, now: Instant) -> u64 {
         if !self.has_slot(peer, now) {
             return 64;
         }
-        self.delay(peer, admin, now)
+        self.delay(peer, user, now)
     }
 
-    fn delay(&self, peer: IpAddr, admin: bool, now: Instant) -> u64 {
+    fn delay(&self, peer: IpAddr, user: Option<&str>, now: Instant) -> u64 {
         let ip = self.peers.get(&peer).map_or(0, |p| p.retry(now));
-        let account = self
-            .admin
-            .as_ref()
-            .filter(|_| admin)
+        let account = user
+            .and_then(|u| self.accounts.get(u))
             .map_or(0, |p| p.retry(now));
         ip.max(account)
     }
 
-    pub(crate) fn failure(&mut self, peer: IpAddr, admin: bool, now: Instant) -> u64 {
+    pub(crate) fn failure(&mut self, peer: IpAddr, user: Option<&str>, now: Instant) -> u64 {
         if !self.has_slot(peer, now) {
             return 64;
         }
-        if admin {
-            self.admin = Some(strike(self.admin.as_ref(), now));
+        if let Some(name) = user {
+            self.accounts
+                .insert(name.to_owned(), strike(self.accounts.get(name), now));
         }
         self.peers.insert(peer, strike(self.peers.get(&peer), now));
-        self.delay(peer, admin, now)
+        self.delay(peer, user, now)
     }
 
-    pub(crate) fn success(&mut self, peer: IpAddr) {
-        self.admin = None;
+    pub(crate) fn success(&mut self, peer: IpAddr, name: &str) {
+        self.accounts.remove(name);
         self.peers.remove(&peer);
     }
 }
@@ -100,31 +99,47 @@ mod tests {
         let mut now = Instant::now();
         let mut limits = Limits::default();
         for delay in [0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 64] {
-            assert_eq!(limits.retry(ip(1), true, now), 0);
-            assert_eq!(limits.failure(ip(1), true, now), delay);
-            assert_eq!(limits.retry(ip(2), true, now), delay);
-            assert_eq!(limits.retry(ip(1), false, now), delay);
-            assert_eq!(limits.retry(ip(2), false, now), 0);
+            assert_eq!(limits.retry(ip(1), Some("admin"), now), 0);
+            assert_eq!(limits.failure(ip(1), Some("admin"), now), delay);
+            assert_eq!(limits.retry(ip(2), Some("admin"), now), delay);
+            assert_eq!(limits.retry(ip(1), None, now), delay);
+            assert_eq!(limits.retry(ip(2), None, now), 0);
             now += Duration::from_secs(delay);
         }
         // Reset only after 15 minutes of inactivity.
         now += Duration::from_secs(835);
-        assert_eq!(limits.failure(ip(1), true, now), 64);
+        assert_eq!(limits.failure(ip(1), Some("admin"), now), 64);
         now += Duration::from_secs(900);
-        assert_eq!(limits.failure(ip(1), true, now), 0);
+        assert_eq!(limits.failure(ip(1), Some("admin"), now), 0);
         for _ in 0..4 {
-            limits.failure(ip(1), true, now);
+            limits.failure(ip(1), Some("admin"), now);
         }
-        assert_eq!(limits.retry(ip(1), true, now), 1);
-        limits.success(ip(1));
-        assert_eq!(limits.retry(ip(1), true, now), 0);
+        assert_eq!(limits.retry(ip(1), Some("admin"), now), 1);
+        limits.success(ip(1), "admin");
+        assert_eq!(limits.retry(ip(1), Some("admin"), now), 0);
         for _ in 0..5 {
-            limits.failure(ip(1), false, now);
+            limits.failure(ip(1), None, now);
         }
-        assert_eq!(limits.retry(ip(2), true, now), 0);
-        assert_eq!(limits.retry(ip(1), true, now), 1);
-        limits.success(ip(2));
-        assert_eq!(limits.retry(ip(1), true, now), 1);
+        assert_eq!(limits.retry(ip(2), Some("admin"), now), 0);
+        assert_eq!(limits.retry(ip(1), Some("admin"), now), 1);
+        limits.success(ip(2), "admin");
+        assert_eq!(limits.retry(ip(1), Some("admin"), now), 1);
+    }
+
+    // @REQ-SEC-003 @REQ-SEC-006
+    #[test]
+    fn a_success_clears_only_its_own_account_penalty() {
+        let mut limits = Limits::default();
+        let now = Instant::now();
+        for _ in 0..5 {
+            limits.failure(ip(1), Some("guest"), now);
+        }
+        assert_eq!(limits.retry(ip(2), Some("admin"), now), 0);
+        assert_eq!(limits.retry(ip(1), Some("admin"), now), 1);
+        limits.success(ip(2), "admin");
+        assert_eq!(limits.retry(ip(2), Some("guest"), now), 1);
+        limits.success(ip(2), "guest");
+        assert_eq!(limits.retry(ip(2), Some("guest"), now), 0);
     }
 
     #[test]
@@ -132,14 +147,14 @@ mod tests {
         let now = Instant::now();
         let mut limits = Limits::default();
         for n in 0..=255 {
-            assert_eq!(limits.failure(ip(n), false, now), 0);
+            assert_eq!(limits.failure(ip(n), None, now), 0);
         }
         let extra = [127, 0, 1, 1].into();
-        assert_eq!(limits.retry(extra, false, now), 64);
-        assert_eq!(limits.retry(ip(5), false, now), 0);
-        assert_eq!(limits.failure(extra, false, now), 64);
-        assert_eq!(limits.failure(ip(5), false, now), 0);
-        assert_eq!(limits.retry(extra, true, now + IDLE), 0);
-        assert_eq!(limits.failure(extra, false, now + IDLE), 0);
+        assert_eq!(limits.retry(extra, None, now), 64);
+        assert_eq!(limits.retry(ip(5), None, now), 0);
+        assert_eq!(limits.failure(extra, None, now), 64);
+        assert_eq!(limits.failure(ip(5), None, now), 0);
+        assert_eq!(limits.retry(extra, Some("admin"), now + IDLE), 0);
+        assert_eq!(limits.failure(extra, None, now + IDLE), 0);
     }
 }

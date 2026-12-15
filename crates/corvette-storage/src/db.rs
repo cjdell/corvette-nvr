@@ -168,6 +168,20 @@ impl StorageDb {
         Ok(inserted)
     }
 
+    /// Recent timeline for the API. Keep paths and internal row IDs out of the result.
+    pub fn recent_recordings(&self, camera: &CameraId) -> Result<Vec<(i64, i64)>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut query = conn.prepare_cached(
+            "SELECT start_time_s, end_time_s FROM recording_segments
+             WHERE camera_id = ?1 ORDER BY start_time_s DESC, id DESC LIMIT 100",
+        )?;
+        let rows = query.query_map([camera.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Lists all segments for `camera_id` ordered by `start_time_s ASC`.
     pub fn list_segments_for_camera(
         &self,

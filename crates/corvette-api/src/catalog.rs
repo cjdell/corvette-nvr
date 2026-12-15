@@ -1,9 +1,10 @@
-//! Projection for the single local administrator. Never store raw configuration or URLs.
+//! One pre-filtered projection per identity. Never store raw configuration or URLs.
 use corvette_config::{EffectiveCameraConfig, HttpsConfig};
 use corvette_domain::CameraId;
 use corvette_media::{StreamHealthSnapshot, StreamStatus};
+use corvette_storage::StorageDb;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use tokio::sync::{broadcast, watch};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -75,16 +76,18 @@ impl HealthFeed {
 
 /// Only granted camera IDs enter this map. Both HTTP and WS use the same projection.
 pub struct Catalog {
-    cameras: BTreeMap<String, Camera>,
+    cameras: HashMap<String, Arc<Camera>>,
     started: Instant,
-    reviews: broadcast::Sender<String>,
+    recordings: Option<Arc<StorageDb>>,
+    reviews: broadcast::Sender<(CameraId, String)>,
 }
 
 impl Default for Catalog {
     fn default() -> Self {
         Self {
-            cameras: BTreeMap::new(),
+            cameras: HashMap::new(),
             started: Instant::now(),
+            recordings: None,
             reviews: broadcast::channel(32).0,
         }
     }
@@ -104,15 +107,64 @@ impl Catalog {
         let (tx, health) = watch::channel(None);
         self.cameras.insert(
             cam.id.to_string(),
-            Camera {
+            Arc::new(Camera {
                 enabled: cam.enabled,
                 record: cam.record.enabled,
                 snapshots: cam.snapshots.enabled,
                 fps: cam.detect_fps,
                 health,
-            },
+            }),
         );
         Some(HealthFeed(tx))
+    }
+
+    pub fn attach_recordings(&mut self, index: Arc<StorageDb>) {
+        self.recordings = Some(index);
+    }
+
+    pub(crate) fn authorize(&self, id: &CameraId) -> Result<(), axum::http::StatusCode> {
+        self.cameras
+            .get(id.as_str())
+            .map(|_| ())
+            .ok_or(axum::http::StatusCode::FORBIDDEN)
+    }
+
+    pub(crate) async fn recordings(
+        &self,
+        camera: CameraId,
+    ) -> Result<Value, axum::http::StatusCode> {
+        use axum::http::StatusCode;
+        self.authorize(&camera)?;
+        let Some(db) = self.recordings.clone() else {
+            return Ok(json!([]));
+        };
+        tokio::task::spawn_blocking(move || {
+            let rows = db
+                .recent_recordings(&camera)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            Ok(Value::Array(
+                rows.into_iter()
+                    .map(|(start, end)| json!({"camera":camera,"start_time":start,"end_time":end}))
+                    .collect(),
+            ))
+        })
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    }
+
+    /// Compile the intersection once, sharing the live watch receivers, not video data.
+    pub(crate) fn restrict(&self, ids: &[CameraId]) -> Self {
+        let cameras = ids
+            .iter()
+            .filter_map(|id| self.cameras.get_key_value(id.as_str()))
+            .map(|(name, camera)| (name.clone(), camera.clone()))
+            .collect();
+        Self {
+            cameras,
+            started: self.started,
+            recordings: self.recordings.clone(),
+            reviews: self.reviews.clone(),
+        }
     }
 
     /// Typed server-side event, never a client-supplied topic or arbitrary payload.
@@ -122,16 +174,16 @@ impl Catalog {
             let data = json!({"type":"new","before":null,"after":{
                 "camera":camera,"id":id,"start_time":start_time
             }});
-            let _ = self.reviews.send(data.to_string());
+            let _ = self.reviews.send((camera.clone(), data.to_string()));
         }
     }
 
-    pub(crate) fn reviews(&self) -> broadcast::Receiver<String> {
+    pub(crate) fn reviews(&self) -> broadcast::Receiver<(CameraId, String)> {
         self.reviews.subscribe()
     }
 
     pub(crate) fn status(&self, id: &str) -> Option<StreamStatus> {
-        self.cameras.get(id).map(Camera::status)
+        self.cameras.get(id).map(|c| c.status())
     }
 
     fn project(&self, render: impl Fn(&str, &Camera) -> Value) -> Value {

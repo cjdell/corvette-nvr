@@ -21,8 +21,11 @@ impl Client {
         Rest(sender)
     }
     async fn socket(&self, cookie: &str, origin: &str) -> Result<Ws, u16> {
+        self.upgrade(cookie, origin, "/ws").await
+    }
+    async fn upgrade(&self, cookie: &str, origin: &str, path: &str) -> Result<Ws, u16> {
         let tls = connect(self.addr, &self.roots, &version::TLS13).await;
-        let mut req = "wss://localhost/ws"
+        let mut req = format!("wss://localhost{path}")
             .into_client_request()
             .expect("ws request");
         for (k, v) in [("cookie", cookie), ("origin", origin)] {
@@ -39,7 +42,12 @@ impl Client {
 }
 impl Rest {
     async fn get(&mut self, path: &str, cookie: &str, status: u16) -> Value {
-        let req = Request::get(format!("https://localhost/api/{path}"))
+        self.call("GET", path, cookie, status).await
+    }
+    async fn call(&mut self, method: &str, path: &str, cookie: &str, status: u16) -> Value {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("https://localhost/api/{path}"))
             .header("cookie", cookie)
             .header("accept", "application/json")
             .body(Empty::new())
@@ -53,13 +61,12 @@ impl Rest {
         assert_eq!(res.headers()["cache-control"], "no-store");
         assert_eq!(res.headers()["content-type"], "application/json");
         let bytes = res.into_body().collect().await.expect("body").to_bytes();
-        safe_json(&bytes)
+        redacted_json(&bytes)
     }
 }
-fn safe_json(bytes: &[u8]) -> Value {
+fn redacted_json(bytes: &[u8]) -> Value {
     let raw = std::str::from_utf8(bytes).expect("utf8");
     for banned in [
-        "yard",
         "rtsp://",
         "camera-secret",
         "chain.pem",
@@ -69,6 +76,11 @@ fn safe_json(bytes: &[u8]) -> Value {
         assert!(!raw.contains(banned), "unexpected data: {banned}");
     }
     serde_json::from_slice(bytes).expect("json")
+}
+fn safe_json(bytes: &[u8]) -> Value {
+    let data = redacted_json(bytes);
+    assert!(!data.to_string().contains("yard"), "unexpected camera");
+    data
 }
 async fn send(ws: &mut Ws, command: Value) {
     ws.send(Message::text(command.to_string()))
@@ -106,6 +118,7 @@ async fn verify_rest(rest: &mut Rest, cookie: &str) -> Value {
         env!("CARGO_PKG_VERSION")
     );
     let cfg = rest.get("config", cookie, 200).await;
+    safe_json(cfg.to_string().as_bytes());
     assert_eq!(cfg["cameras"]["door"]["detect"]["fps"], 7);
     assert_eq!(cfg["cameras"]["door"]["record"]["enabled"], true);
     for route in [
@@ -134,6 +147,7 @@ async fn verify_rest(rest: &mut Rest, cookie: &str) -> Value {
         rest.get(bad, cookie, 403).await;
     }
     let stats = rest.get("stats", cookie, 200).await;
+    safe_json(stats.to_string().as_bytes());
     assert_eq!(stats["cameras"]["door"]["status"], "online");
     assert_eq!(stats["cameras"]["door"]["packets_received"], 6);
     assert_eq!(stats["cameras"]["door"]["camera_fps"], 2.0);
@@ -141,13 +155,13 @@ async fn verify_rest(rest: &mut Rest, cookie: &str) -> Value {
     stats
 }
 
-fn config(port: u16, addr: SocketAddr) -> String {
+fn config(port: u16, addr: SocketAddr, grants: &str) -> String {
     format!(
         r#"https:
   port: {port}
   certificate: chain.pem
   private_key: key.pem
-  allowed_cameras: [door]
+  {grants}
 storage: {{segment_seconds: 2}}
 cameras:
   door:
@@ -155,17 +169,22 @@ cameras:
     record: {{enabled: true, continuous_days: 1}}
     streams: [{{url: 'rtsp://test:camera-secret@{addr}/private-path/', roles: [record]}}]
   yard: {{enabled: false}}
+  lobby: {{enabled: false}}
 "#
     )
+}
+
+async fn camera_fixture(dir: &Path, grants: &str) -> (Client, TcpListener, std::path::PathBuf) {
+    let camera = listener().await;
+    let addr = camera.local_addr().expect("rtsp");
+    let client = fixture(dir, |port| config(port, addr, grants)).await;
+    (client, camera, dir.join("config.yml"))
 }
 
 async fn exercise_api() {
     let root = tempfile::tempdir().expect("root");
     let dir = root.path();
-    let path = dir.join("config.yml");
-    let camera = listener().await;
-    let addr = camera.local_addr().expect("rtsp");
-    let client = fixture(dir, |port| config(port, addr)).await;
+    let (client, camera, path) = camera_fixture(dir, "allowed_cameras: [door]").await;
     bootstrap(&path, PASSWORD, true);
     let server = client.start(&path).await;
     let active = rtsp::camera(&camera, rtsp::h264(), &rtsp::AVC[..6]).await;
@@ -237,3 +256,6 @@ async fn protected_http2_and_multiplexed_topics_use_the_same_camera_grants() {
         .await
         .expect("API deadline");
 }
+
+#[path = "rbac.rs"]
+mod rbac;

@@ -105,6 +105,9 @@ pub struct HttpsConfig {
     )]
     #[schemars(with = "Vec<CameraId>")]
     pub allowed_cameras: Option<Vec<CameraId>>,
+    /// Explicitly provisioned read-only users. Never store passwords in YAML.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub viewers: BTreeMap<corvette_security::admin::ViewerName, Vec<CameraId>>,
 }
 
 // Only an omitted key inherits the admin default. Explicit null must not grant access.
@@ -403,8 +406,13 @@ impl CorvetteConfig {
         {
             return Err(ConfigError::StorageLimits);
         }
-        if let Some(ids) = self.https.as_ref().and_then(|h| h.allowed_cameras.as_ref()) {
-            for id in ids {
+        if let Some(https) = &self.https {
+            for id in https
+                .allowed_cameras
+                .iter()
+                .chain(https.viewers.values())
+                .flatten()
+            {
                 if !self.cameras.contains_key(id.as_str()) {
                     return Err(ConfigError::UnknownCameraGrant);
                 }

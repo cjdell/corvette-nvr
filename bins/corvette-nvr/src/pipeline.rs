@@ -76,6 +76,9 @@ impl Cameras {
             .then(|| Archive::open(base, &cfg.storage))
             .transpose()
             .map_err(|_| "cannot open recording storage")?;
+        if let Some(store) = &archive {
+            catalog.attach_recordings(store.db.clone());
+        }
         let mut inputs = BTreeMap::new();
         for (plan, cam, feed) in plans {
             let input = match (plan, &archive) {

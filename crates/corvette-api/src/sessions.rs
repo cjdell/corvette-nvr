@@ -1,4 +1,4 @@
-//! Bounded, process-local, revocable administrator sessions. Store digests only.
+//! Bounded, process-local, revocable user sessions. Store digests only.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,28 +16,33 @@ pub(crate) fn digest(token: &str) -> DigestId {
 }
 
 #[derive(Default)]
-pub(crate) struct Sessions(VecDeque<(DigestId, Instant)>);
+pub(crate) struct Sessions(VecDeque<(DigestId, Instant, String)>);
 
 impl Sessions {
-    pub(crate) fn issue(&mut self, now: Instant) -> Result<Zeroizing<String>, getrandom::Error> {
+    pub(crate) fn issue(
+        &mut self,
+        now: Instant,
+        user: String,
+    ) -> Result<Zeroizing<String>, getrandom::Error> {
         let mut random = Zeroizing::new([0; 32]);
         getrandom::fill(&mut *random)?;
         let token = Zeroizing::new(URL_SAFE_NO_PAD.encode(random.as_slice()));
         if self.0.len() == CAPACITY {
             self.0.pop_front();
         }
-        self.0.push_back((digest(&token), now));
+        self.0.push_back((digest(&token), now, user));
         Ok(token)
     }
 
-    pub(crate) fn valid(&self, id: DigestId, now: Instant) -> bool {
+    pub(crate) fn owner(&self, id: DigestId, now: Instant) -> Option<&str> {
         self.0
             .iter()
-            .any(|(saved, created)| *saved == id && now.duration_since(*created) < LIFETIME)
+            .find(|(saved, created, _)| *saved == id && now.duration_since(*created) < LIFETIME)
+            .map(|(_, _, name)| name.as_str())
     }
 
     pub(crate) fn revoke(&mut self, id: DigestId) {
-        self.0.retain(|(saved, _)| *saved != id);
+        self.0.retain(|(saved, ..)| *saved != id);
     }
 }
 
@@ -51,19 +56,26 @@ mod tests {
         let mut sessions = Sessions::default();
         let now = Instant::now();
         let ids: Vec<_> = (0..16)
-            .map(|_| digest(&sessions.issue(now).expect("entropy")))
+            .map(|_| digest(&sessions.issue(now, "guest".into()).expect("entropy")))
             .collect();
         for id in &ids {
-            assert!(sessions.valid(*id, now + Duration::from_secs(3599)));
+            assert_eq!(
+                sessions.owner(*id, now + Duration::from_secs(3599)),
+                Some("guest")
+            );
         }
-        assert!(!sessions.valid(ids[1], now + Duration::from_secs(3600)));
-        let next = digest(&sessions.issue(now).expect("entropy"));
-        assert!(!sessions.valid(ids[0], now));
-        assert!(sessions.valid(ids[1], now));
+        assert!(
+            sessions
+                .owner(ids[1], now + Duration::from_secs(3600))
+                .is_none()
+        );
+        let next = digest(&sessions.issue(now, "admin".into()).expect("entropy"));
+        assert!(sessions.owner(ids[0], now).is_none());
+        assert_eq!(sessions.owner(ids[1], now), Some("guest"));
         sessions.revoke(ids[1]);
-        assert!(!sessions.valid(ids[1], now));
-        assert!(sessions.valid(next, now));
-        assert!(!sessions.valid(digest("forged"), now));
-        assert!(!Sessions::default().valid(next, now));
+        assert!(sessions.owner(ids[1], now).is_none());
+        assert_eq!(sessions.owner(next, now), Some("admin"));
+        assert!(sessions.owner(digest("forged"), now).is_none());
+        assert!(Sessions::default().owner(next, now).is_none());
     }
 }
