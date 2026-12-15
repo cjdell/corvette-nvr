@@ -77,8 +77,8 @@ https:
 ```
 
 `serve` binds **127.0.0.1 only**, with TLS 1.3 or 1.2 and no plaintext port.
-Protected requests without a valid session return **401**. There is no public
-configuration, camera endpoint or dashboard. This listener does
+Protected requests without a valid session return **401**. Only the sign-in shell,
+its named assets, the boolean `/session` check and login are public. This listener does
 not encrypt the separate RTSP camera connection.
 
 Use regular files smaller than 1 MiB each beneath the configuration directory.
@@ -162,10 +162,42 @@ viewer, remove the YAML entry and restart; securely retire the verifier before
 reusing that name. `guest: []` permits login but no camera access.
 
 Viewers can read the filtered configuration, stats, events and recording
-metadata, subscribe to authorized topics and log out. They cannot change
+metadata, watch permitted live video, manage their own favorites, subscribe
+to authorized topics and log out. They cannot change
 settings, delete recordings or start Media Sync. Unclassified routes, including
 as-yet unimplemented snapshot, stream and export downloads, are denied to
 viewers (403). This does not create those media or administrative services.
+
+## Embedded live dashboard
+
+With loopback HTTPS and an administrator configured, open the listener root
+(e.g. `https://localhost:8971/` with a matching, trusted certificate). Sign in
+as admin or a provisioned viewer. Use your browser’s Install option to launch
+Corvette NVR as a standalone PWA. It needs a connection to `serve`; no separate
+web server, CDN, Node process or plaintext listener is used. The mobile layout
+does not expose the loopback listener to other devices.
+
+- **All cameras** shows enabled cameras in your granted set. Use the star to
+  add or remove **Favorites**. `GET /api/favorites` returns your IDs. `POST`
+  accepts `{"username":"guest","cameras":["driveway"]}` only for the signed-in
+  user and authorized IDs. The group is shared across that account's sessions
+  **in memory** until `serve` restarts. No password, camera list or video is
+  written to web storage or the service worker cache.
+- Select a tile to focus it; use **Back to grid** or Escape to return. The
+  focused tile keeps its connection and permits audio when present. Other
+  streams close. The grid opens at most four tiles, two on narrow screens or
+  one when data saving or at most two logical processors are reported.
+- Playback uses MSE or browser-native HLS. Codec support depends on your
+  device; prefer H.264 for broad compatibility. Use a lower-bitrate `live`
+  input for limited devices. The dashboard does not transcode, automatically
+  change source resolution, or implement WebRTC or MJPEG.
+
+Rust builds embed `web/public` directly. To change the UI, use Node 24+ and
+run `cd web`, `npm ci --ignore-scripts`, `npm run build`, then `npm run check`.
+Commit the rebuilt gzip bundles with the source. To run the Playwright gate,
+install Chrome, run `cargo test --locked --release -p corvette-nvr --test serve --no-run`
+then `npm test` in `web/`. The fixture needs a non-loopback local interface,
+uses temporary certificates and exercises the release binary, not a dev server.
 
 ## Authenticated REST and WebSockets
 

@@ -1,0 +1,111 @@
+// The server starts each socket with an fMP4 init segment and disconnects on codec changes.
+export function contentType(init: ArrayBuffer) {
+  const header = new TextDecoder('latin1').decode(init);
+  const offset = header.indexOf('avcC');
+  const profile = offset < 0 ? '' : [...new Uint8Array(init, offset + 5, 3)]
+    .map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const video = profile ? `avc1.${profile}` : 'hvc1.1.6.L93.B0';
+  return `video/mp4; codecs="${video}${header.includes('mp4a') ? ',mp4a.40.2' : ''}"`;
+}
+
+// Serialize append/remove operations; never accumulate an unbounded queue for a stalled decoder.
+function consumer(video: HTMLVideoElement, source: MediaSource, failed: () => void) {
+  const pending: ArrayBuffer[] = [];
+  let buffer: SourceBuffer | undefined;
+  let started = false;
+  function pump() {
+    try {
+      if (!buffer || buffer.updating || source.readyState !== 'open') return;
+      const spans = buffer.buffered;
+      if (spans.length) {
+        const last = spans.length - 1;
+        if (!started || spans.end(last) - video.currentTime > 6) video.currentTime = spans.start(last);
+        if (!started) {
+          started = true;
+          void video.play().catch(failed);
+        }
+        if (video.currentTime - spans.start(0) > 16) {
+          buffer.remove(0, video.currentTime - 8);
+          return;
+        }
+      }
+      const next = pending.shift();
+      if (next) buffer.appendBuffer(next);
+    } catch { failed(); }
+  }
+  return (data: ArrayBuffer) => {
+    if (!buffer) {
+      buffer = source.addSourceBuffer(contentType(data));
+      buffer.onupdateend = pump;
+      buffer.onerror = failed;
+    }
+    if (pending.length >= 4) return failed();
+    pending.push(data);
+    pump();
+  };
+}
+
+function mse(video: HTMLVideoElement, path: string, retry: () => void, fallback: () => void) {
+  const source = new MediaSource();
+  const url = URL.createObjectURL(source);
+  let socket: WebSocket | undefined;
+  source.onsourceopen = () => {
+    const consume = consumer(video, source, retry);
+    const ws = new WebSocket(`wss://${location.host}${path}/mse`);
+    socket = ws;
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = event => {
+      try { consume(event.data); } catch { fallback(); }
+    };
+    ws.onclose = retry;
+  };
+  video.src = url;
+  return () => {
+    source.onsourceopen = null;
+    if (socket) {
+      socket.onmessage = socket.onclose = null;
+      if (socket.readyState === WebSocket.CONNECTING) socket.onopen = () => socket?.close();
+      else socket.close();
+    }
+    URL.revokeObjectURL(url);
+  };
+}
+
+export function watch(video: HTMLVideoElement, id: string, status: (s: string) => void) {
+  const path = `/api/live/${encodeURIComponent(id)}`;
+  let closed = false;
+  let generation = 0;
+  let timer: number | undefined;
+  let detach: (() => void) | undefined;
+  const hls = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
+  function reset() {
+    generation++;
+    detach?.();
+    detach = undefined;
+    video.onplaying = video.onwaiting = video.onerror = null;
+    video.removeAttribute('src');
+    video.load();
+  }
+  function start(native: boolean) {
+    const current = generation;
+    if (native && !hls) return status('Unsupported codec');
+    function retry() {
+      if (closed || current !== generation) return;
+      reset();
+      status('Reconnecting');
+      timer = window.setTimeout(() => start(native), 2000);
+    }
+    status('Connecting');
+    video.onplaying = () => status('Live');
+    video.onwaiting = () => status('Buffering');
+    video.onerror = retry;
+    if (native) {
+      video.src = `${path}/index.m3u8`;
+      void video.play().catch(retry);
+    } else {
+      detach = mse(video, path, retry, () => { reset(); start(true); });
+    }
+  }
+  start(!window.MediaSource);
+  return () => { closed = true; clearTimeout(timer); reset(); };
+}
