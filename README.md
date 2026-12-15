@@ -55,8 +55,8 @@ cargo run --release --bin corvette-nvr -- serve config.yml
 Use a trusted network: this version records video over plain RTSP/TCP, not
 RTSPS. Use H.264 or H.265 without reordered frames. No external media process is
 required. Recording needs one distinct `record` URL per enabled camera and
-positive continuous retention. Detect-only streams stay idle. No web listener
-or analytics starts with this command.
+positive continuous retention. Detect-only streams stay idle. This example starts
+no web listener or analytics.
 
 `storage` is optional; the example shows the defaults. Use a directory beneath
 the config directory, 1–128 queued packets per camera and a target of 1–60
@@ -64,6 +64,35 @@ seconds per segment. An exclusive writer stores fMP4 files per camera and a
 shared `index.sqlite` there. Unprotected footage expires by policy; on Unix,
 free space below 256 MiB also triggers emergency cleanup towards 512 MiB free.
 Stop with Ctrl-C or SIGTERM on Unix. A timed-out or failed flush exits nonzero.
+
+## Optional loopback HTTPS
+
+To enable the transport, add this top-level section to `config.yml`:
+
+```yaml
+https:
+  port: 8971
+  certificate: tls/chain.pem
+  private_key: tls/key.pem
+```
+
+`serve` binds **127.0.0.1 only**, with TLS 1.3 or 1.2 and no plaintext port.
+Until authentication is implemented, the Axum fallback returns **401**; there
+is no public configuration, camera endpoint or dashboard. This listener does
+not encrypt the separate RTSP camera connection.
+
+Use regular files smaller than 1 MiB each beneath the configuration directory.
+Supply the PEM chain leaf first and the matching unencrypted PEM key. Restrict
+key and directory permissions to the NVR operator. `validate-config` checks the
+schema; `serve` checks the files and fails startup on an invalid identity or a
+port conflict. Clients must trust the issuing CA and verify the hostname.
+
+For renewal, stage complete files and rename them into place. The NVR checks the
+certificate chain every 500 ms, reading the key only when the chain changes.
+A missing, unreadable or mismatched replacement leaves the previous identity
+active and is retried. New connections use the replacement once loaded;
+established connections and recording sessions continue. Restart to change the
+port or file paths.
 
 ## Quickstart Developer Commands
 

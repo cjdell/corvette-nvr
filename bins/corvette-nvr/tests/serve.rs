@@ -29,6 +29,7 @@ impl Server {
             Command::new(env!("CARGO_BIN_EXE_corvette-nvr"))
                 .arg("serve")
                 .arg(path)
+                .env("RUST_LOG", "info")
                 .env("FRIGATE_TEST_PASS", "camera-secret")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -232,3 +233,6 @@ async fn final_write_failure_is_not_a_clean_shutdown() {
 
 #[path = "serve/recording_gate.rs"]
 mod recording_gate;
+
+#[path = "serve/https.rs"]
+mod https;

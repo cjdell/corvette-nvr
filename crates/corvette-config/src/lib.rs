@@ -84,9 +84,24 @@ pub enum ConfigError {
     DisallowedSecretKey(String),
 }
 
+/// Explicit loopback HTTPS listener. Paths are relative to the configuration directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HttpsConfig {
+    /// TCP port on 127.0.0.1. No plaintext listener is created.
+    pub port: std::num::NonZeroU16,
+    /// PEM chain, leaf first.
+    pub certificate: std::path::PathBuf,
+    /// PEM private key file, never the key material itself.
+    pub private_key: std::path::PathBuf,
+}
+
 /// Top-level Corvette NVR configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CorvetteConfig {
+    /// Omit for recording without an API socket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub https: Option<HttpsConfig>,
     /// Recorder output and buffer budgets.
     #[serde(default)]
     pub storage: StorageConfig,

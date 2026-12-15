@@ -92,12 +92,16 @@ pub async fn camera(
     format: String,
     units: &[(u32, &str, bool)],
 ) -> TcpStream {
-    let mut io = open(listener, &format).await;
+    let mut socket = open(listener, &format).await.into_inner();
+    send_units(&mut socket, units, 1).await;
+    socket
+}
+
+pub async fn send_units(socket: &mut TcpStream, units: &[(u32, &str, bool)], first: u16) {
     for (seq, (frame, encoded, marker)) in units.iter().copied().enumerate() {
         let nal = STANDARD.decode(encoded).expect("fixture NAL");
         let mut bytes = Vec::new();
-        append_rtp(&mut bytes, seq as u16 + 1, frame * 45_000, marker, &nal);
-        io.write_all(&bytes).await.expect("interleaved RTP");
+        append_rtp(&mut bytes, first + seq as u16, frame * 45_000, marker, &nal);
+        socket.write_all(&bytes).await.expect("interleaved RTP");
     }
-    io.into_inner()
 }
