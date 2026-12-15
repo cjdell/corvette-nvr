@@ -223,6 +223,21 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   and [checks](https://github.com/luizbon/corvette-nvr/pull/113/checks) track
   exact-head browser, CRAP, mutation and duplication evidence and merge status.
 
+**PR 11 — [#114: Authenticated RTSP restreaming](https://github.com/luizbon/corvette-nvr/pull/114)**
+
+- [#44](https://github.com/luizbon/corvette-nvr/issues/44) (REQ-STR-005):
+  [binary tests](../bins/corvette-nvr/tests/serve/restream.rs) exercise the
+  Basic challenge, camera-scoped access, interleaved TCP and unicast UDP on
+  one physical source, both video codecs, recording, teardown and disconnect.
+  [Packet tests](../crates/corvette-api/src/restream/rtp.rs) reassemble large
+  slices across sequence and timestamp wrap. Reuse the camera worker, packet
+  bus, negotiated parameter sets, secret resolution and timestamp conversion.
+- [Local-only scope and limits](../README.md#local-rtsp-restreaming). The
+  [PR record](https://github.com/luizbon/corvette-nvr/pull/114) and
+  [checks](https://github.com/luizbon/corvette-nvr/pull/114/checks) track
+  merge status, independent decoding, CRAP, mutation and deduplication results.
+  The wider memory and subsystem lifecycle target (#19) remains separate.
+
 ### 1. Prove a recording from the binary
 
 Track these as follow-ups to closed issues, not new feature requirements. Start with H.264 video and continuous recording; do not wait for a UI, inference model or physical camera.

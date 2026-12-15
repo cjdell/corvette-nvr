@@ -185,6 +185,7 @@ pub fn import_frigate_yaml(
     }
 
     let mut config = CorvetteConfig {
+        restream: None,
         https: None,
         storage: Default::default(),
         defaults,

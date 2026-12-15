@@ -1,5 +1,6 @@
 //! Application wiring: one recorder subscription per effective recording source.
 use crate::recording::{Archive, Recording};
+use corvette_api::restream::{Mounts, Publisher};
 use corvette_config::{CorvetteConfig, EffectiveCameraConfig};
 use corvette_domain::{CameraId, StreamRole};
 use corvette_media::{
@@ -21,10 +22,12 @@ struct Input {
     audio: bool,
     capacity: usize,
     recording: Option<Recording>,
+    publisher: Option<Publisher>,
     feed: Option<corvette_api::HealthFeed>,
 }
 
 pub(crate) struct Cameras {
+    pub(crate) mounts: Arc<Mounts>,
     pub(crate) catalog: Arc<corvette_api::Catalog>,
     inputs: BTreeMap<CameraId, Option<Input>>,
 }
@@ -67,6 +70,7 @@ fn source(
 impl Cameras {
     pub(crate) fn prepare(cfg: &CorvetteConfig, base: &Path) -> Result<Self, &'static str> {
         let mut catalog = corvette_api::Catalog::default();
+        let mut mounts = Mounts::default();
         let mut plans = Vec::new();
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;
@@ -76,7 +80,16 @@ impl Cameras {
                 .as_ref()
                 .and_then(|https| catalog.register(https, &cam));
             if cam.enabled {
-                plans.push((source(&cam, feed.is_some())?, cam, feed));
+                let publisher = cfg
+                    .restream
+                    .as_ref()
+                    .and_then(|service| service.streams.get(&id))
+                    .map(|secret| mounts.register(&id, secret));
+                let plan = source(&cam, feed.is_some() || publisher.is_some())?;
+                if publisher.is_some() && plan.is_none() {
+                    return Err("restream requires a live or active recording source");
+                }
+                plans.push((plan, cam, feed, publisher));
             }
         }
         // Resolve every source before touching the filesystem. An idle NVR needs no archive.
@@ -90,7 +103,7 @@ impl Cameras {
             catalog.attach_recordings(store.db.clone());
         }
         let mut inputs = BTreeMap::new();
-        for (plan, cam, feed) in plans {
+        for (plan, cam, feed, publisher) in plans {
             let input = if let Some(config) = plan {
                 let recording = archive
                     .as_ref()
@@ -113,6 +126,7 @@ impl Cameras {
                     config,
                     capacity: cfg.storage.queue_packets,
                     recording,
+                    publisher,
                     feed,
                 })
             } else {
@@ -122,6 +136,7 @@ impl Cameras {
         }
         Ok(Self {
             inputs,
+            mounts: Arc::new(mounts),
             catalog: Arc::new(catalog),
         })
     }
@@ -189,6 +204,9 @@ impl Input {
             let live = bus.subscribe_live(self.audio).map_err(|_| stream_error())?;
             relay.spawn(feed.live.clone().relay(live));
         }
+        if let Some(publisher) = &self.publisher {
+            publisher.set_source(Some(bus.clone()));
+        }
         let mut session = JoinSet::new();
         session.spawn(run_rtsp_ingest(
             self.config.clone(),
@@ -196,6 +214,9 @@ impl Input {
             cancel.child_token(),
         ));
         let result = self.pump(&mut session, &sub, &cancel).await;
+        if let Some(publisher) = &self.publisher {
+            publisher.set_source(None);
+        }
         if let Some(feed) = &self.feed {
             relay.shutdown().await;
             feed.disconnect();
@@ -355,6 +376,7 @@ mod tests {
         let bus = PacketBus::new(id.clone());
         let sub = bus.subscribe_video(2).expect("queue");
         let video = Arc::new(VideoStream {
+            parameters: None,
             start_unix_us: 1_000_000,
             descriptor: StreamDescriptor {
                 codec: MediaCodec::H264,

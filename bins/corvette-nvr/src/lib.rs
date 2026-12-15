@@ -322,6 +322,19 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         },
         None => None,
     };
+    let restream = match resolved.config.restream {
+        Some(config) => match rt.block_on(corvette_api::restream::Listener::bind(
+            config.port.get(),
+            worker.mounts.clone(),
+        )) {
+            Ok(listener) => Some(listener),
+            Err(_) => {
+                let _ = writeln!(err, "Cannot start loopback RTSP listener");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let cameras = worker.ids();
     let hooks = worker.hooks();
     let supervisor = Supervisor::new(
@@ -342,14 +355,14 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
                 sig.cancel();
             });
         }
-        let recording = supervisor.run_cameras(cameras);
-        match https {
-            None => recording.await,
-            Some(listener) => tokio::select! {
-                summary = recording => summary,
-                never = listener.serve() => never,
-            },
+        let mut listeners = tokio::task::JoinSet::new();
+        if let Some(listener) = restream {
+            listeners.spawn(listener.serve());
         }
+        if let Some(listener) = https {
+            listeners.spawn(listener.serve());
+        }
+        supervisor.run_cameras(cameras).await
     });
 
     rt.shutdown_background();
