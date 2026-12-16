@@ -203,6 +203,16 @@ async fn handshake(listener: &TcpListener, tls: &TlsAcceptor, id: u64) -> Peer {
     peer
 }
 
+async fn expect_heartbeat(peer: &mut Peer, id: u64) {
+    tokio::time::pause();
+    tokio::time::advance(INTERVAL + Duration::from_millis(5)).await;
+    tokio::time::resume();
+    assert_eq!(
+        timeout(BUDGET, request(peer)).await.expect("heartbeat"),
+        json!({"type":"ping","id":id})
+    );
+}
+
 // @REQ-INT-006 @REQ-UI-009
 #[tokio::test]
 async fn authenticated_snapshot_heartbeat_expiry_and_resync() {
@@ -217,15 +227,7 @@ async fn authenticated_snapshot_heartbeat_expiry_and_resync() {
         .await
         .expect("subscription");
     let lease = timeout(BUDGET, gate.admitted()).await.expect("snapshot");
-    tokio::time::pause();
-    tokio::time::advance(INTERVAL + Duration::from_millis(5)).await;
-    tokio::time::resume();
-    assert_eq!(
-        timeout(BUDGET, request(&mut peer))
-            .await
-            .expect("heartbeat"),
-        json!({"type":"ping","id":2})
-    );
+    expect_heartbeat(&mut peer, 2).await;
     write(&mut peer, json!({"type":"pong","id":2})).await;
     write(&mut peer, envelope(1, json!({"r":[ENTITY]}))).await;
     timeout(BUDGET, lease.revoked.cancelled())
@@ -238,15 +240,7 @@ async fn authenticated_snapshot_heartbeat_expiry_and_resync() {
         .as_secs_f64();
     write(&mut peer, envelope(1, snapshot("off", now))).await;
     let lease = timeout(BUDGET, gate.admitted()).await.expect("new switch");
-    tokio::time::pause();
-    tokio::time::advance(INTERVAL + Duration::from_millis(5)).await;
-    tokio::time::resume();
-    assert_eq!(
-        timeout(BUDGET, request(&mut peer))
-            .await
-            .expect("second heartbeat"),
-        json!({"type":"ping","id":3})
-    );
+    expect_heartbeat(&mut peer, 3).await;
     tokio::time::pause();
     timeout(
         INTERVAL + Duration::from_millis(10),
@@ -302,7 +296,7 @@ cameras:
             gate,
         )
         .expect("feed");
-    home.targets[0].feed = Some(feed);
+    home.targets[0].feed = Some(feed.clone());
     home.targets[0].binding.auto_resume = false;
     catalog.register(
         https,
@@ -324,12 +318,27 @@ cameras:
     assert_eq!(catalog.approve(&door, "admin"), Ok(StatusCode::NO_CONTENT));
     assert_eq!(catalog.live_view()["door"], 1);
     let lease = catalog.live(&door).expect("authorized").1;
+    feed.publish(
+        corvette_media::StreamHealthSnapshot {
+            camera_id: door.clone(),
+            role: corvette_domain::StreamRole::Live,
+            status: corvette_media::StreamStatus::Online,
+            quality_score: 99,
+            packets_received: 18,
+            packets_dropped: 0,
+            reconnects: 0,
+        },
+        100,
+    );
+    assert_eq!(catalog.stats()["cameras"]["door"]["packets_received"], 18);
     home.revoke();
+    assert_eq!(catalog.stats()["cameras"]["door"]["packets_received"], 0);
     assert!(lease.revoked.is_cancelled());
     assert_eq!(catalog.live_view(), limited.live_view());
     assert_eq!(catalog.live_view()["yard"], 1);
     drop(lease);
     tokio::task::yield_now().await;
+    assert!(feed.health.borrow().is_none());
     assert_eq!(catalog.activity()["door"]["status"], "privacy_unknown");
     assert_eq!(catalog.approve(&door, "admin"), Err(StatusCode::CONFLICT));
 }
