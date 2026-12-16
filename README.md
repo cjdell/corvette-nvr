@@ -453,8 +453,13 @@ just parser-gate
 # Run Change Risk Anti-Patterns (CRAP <= 30.0) analysis
 just crap
 
-# Run mutation testing (0 surviving mutants target)
+# Mutate whole affected Rust functions since the merge base (cargo-mutants 27.1).
+# Stage new files first. Preview, then include any indirectly affected paths.
+git fetch origin main
+just mutation --list
 just mutation
+# Example: add a consumer of changed profile defaults, or override the PR base
+just mutation --base origin/main crates/corvette-runtime/src/hardware.rs::RuntimeProfile::for_tier
 
 # Verify requirements specification and @REQ-* test traceability
 just verify-requirements

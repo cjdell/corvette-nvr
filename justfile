@@ -5,6 +5,7 @@ default:
 
 # Format check, strict clippy, unit/integration tests, supply-chain audit, requirements check, and CRAP gate
 preflight:
+    python3 -B -m unittest discover -s scripts -p test_mutation.py
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo nextest run --workspace --all-features
@@ -17,9 +18,10 @@ preflight:
 crap:
     python3 scripts/check_crap.py
 
-# Run dependent suites too: storage exercises media through real RTSP sessions.
-mutation:
-    cargo mutants --workspace --test-workspace true --jobs 4
+# Mutate changed functions plus explicit consumers; retain dependent workspace tests.
+[positional-arguments]
+mutation *args:
+    @python3 scripts/mutation.py "$@"
 
 # Verify requirements specification and @REQ-* test traceability report
 verify-requirements:
