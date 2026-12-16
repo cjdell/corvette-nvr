@@ -158,15 +158,19 @@ mod policy_tests {
     // @REQ-ING-006
     #[tokio::test]
     async fn hold_waits_for_last_lease_then_clear_respects_config_and_disabled() {
+        timeout(Duration::from_secs(3), exercise_lease())
+            .await
+            .expect("policy change deadline");
+    }
+
+    async fn exercise_lease() {
         let dir = tempfile::tempdir().expect("root");
         let id = CameraId::new("door").expect("id");
         let load = |enabled, configured| {
             Privacy::load(dir.path(), &id, enabled, configured).expect("policy")
         };
         let gate = load(true, false);
-        let session = timeout(Duration::from_secs(1), gate.admitted())
-            .await
-            .expect("admitted");
+        let session = gate.admitted().await;
         let old = session.revoked.clone();
         let change = gate.set(true, || ());
         tokio::pin!(change);
@@ -198,10 +202,17 @@ mod policy_tests {
     // @REQ-ING-006
     #[tokio::test]
     async fn invalid_marker_fails_closed_and_never_removes_a_file() {
+        timeout(Duration::from_secs(3), exercise_errors())
+            .await
+            .expect("policy change deadline");
+    }
+
+    async fn exercise_errors() {
         let dir = tempfile::tempdir().expect("root");
         let id = CameraId::new("cam").expect("id");
         let load = || Privacy::load(dir.path(), &id, true, false);
         let gate = load().expect("initial");
+        assert!(gate.acquire().is_some());
         fs::write(&gate.marker, "invalid").expect("file");
         assert!(load().is_err());
         assert!(Privacy::load(&gate.marker, &id, true, false).is_err());

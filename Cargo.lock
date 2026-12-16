@@ -339,6 +339,7 @@ dependencies = [
  "corvette-security",
  "corvette-storage",
  "flate2",
+ "futures-util",
  "getrandom 0.4.4",
  "hyper-util",
  "rtsp-types",
