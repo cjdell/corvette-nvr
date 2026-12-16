@@ -456,7 +456,10 @@ mod tests {
             run(["version".to_owned()], &mut out, &mut err),
             ExitCode::SUCCESS
         );
-        assert!(String::from_utf8_lossy(&out).contains("corvette-nvr"));
+        assert_eq!(
+            out,
+            concat!("corvette-nvr ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+        );
 
         let mut diagnostic = Vec::new();
         assert_eq!(

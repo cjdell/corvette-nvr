@@ -107,3 +107,30 @@ has passed every gate and GitHub confirms it was merged.
    is `MERGED`, verify issue closures and record the merge commit and outstanding
    issues. Sync local `main` before starting the next PR. If blocked, report
    the PR, affected issues and blocker, and stop rather than moving ahead.
+
+## Release and real-world validation
+
+Treat publication and real-host testing as part of delivery, **without asking
+for separate permission**. Decide at each merge before moving to the next PR.
+Release meaningful milestones and fixes, not every PR. Use a prerelease for
+unfinished features that need field validation. Reuse a verified release when
+it already contains the change. Record the decision in the PR or linked issue.
+
+1. Gate the workspace version and lockfile in the PR. Wait for green CI on the
+   exact merged `main` commit. Build off-host from a clean export, smoke-test
+   the Linux amd64 native and Docker archives, and include notices and checksums.
+   Pin the digest of `SHA256SUMS` in an annotated version tag. Verify draft
+   assets before publishing on GitHub with compatibility and rollback notes.
+   Never move a published tag or replace its assets.
+2. Install **from the named GitHub Release** on the Frigate host. Verify the
+   manifest against the tag, the archive against the manifest, and the build
+   identity before use. Test previews side by side with isolated state and
+   bounded resources. Keep the stable pilot pinned during preview tests and
+   uninterrupted baselines. Preserve a known-good image and config for rollback.
+3. Exercise the affected behaviour on the old hardware. Start read-only; never
+   alter Frigate, camera privacy switches or feed exclusions. Compare health,
+   restarts, stream continuity, authenticated playback and resource usage before
+   and after. Stop the trial or roll back on regressions. Keep secrets, camera
+   identifiers and footage out of logs and GitHub. Attach sanitised results,
+   version and limitations to the PR or issue. Distinguish fixture tests from
+   real device evidence; track missing access or hardware as an explicit gap.

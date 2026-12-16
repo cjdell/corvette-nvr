@@ -22,7 +22,7 @@ Planning snapshot: 2026-12-16, after `0da7f36` (#121). The [GitHub backlog](http
 
 ## M2: next milestone
 
-[Implementation sequence, acceptance tests and release gates](m2-implementation-plan.md). Start with local privacy holds, then CPU decode and deterministic replay. Detection and tracking must not block recording. Full Home Assistant privacy integration follows in M3.
+[Implementation sequence, acceptance tests and release gates](m2-implementation-plan.md). Start with local privacy holds, then CPU decode and deterministic replay. Detection and tracking must not block recording. Read-only Home Assistant privacy moved forward from M3.
 
 **Planning [PR #118](https://github.com/luizbon/corvette-nvr/pull/118)** references #116 (REQ-ING-006) and #117 (REQ-INT-006). The [PR record](https://github.com/luizbon/corvette-nvr/pull/118) tracks gate results and merge status. This defines requirements and updates traceability assertions, not runtime behaviour. Neither issue closes on planning.
 
@@ -333,9 +333,19 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 
 - [Merged as `4c1cb5b`](https://github.com/luizbon/corvette-nvr/commit/4c1cb5bfd05901d2d54cd4575414fc73cd154254). #19 closed. [Post-merge checks](https://github.com/luizbon/corvette-nvr/actions/runs/49694168813) passed. The preceding PR entries describe the scope at each merge, not today's open issues.
 
+## Release checkpoints
+
+- [#125](https://github.com/luizbon/corvette-nvr/pull/125) closed #117
+  (REQ-INT-006) at `28544f0`. [Post-merge CI](https://github.com/luizbon/corvette-nvr/actions/runs/49879024920)
+  passed. The TLS fixture does not establish physical switch behaviour.
+- [#127](https://github.com/luizbon/corvette-nvr/pull/127) tracks
+  [#126](https://github.com/luizbon/corvette-nvr/issues/126): standing release
+  and field checks, starting with `v0.2.0-alpha.2`. See the PR for exact-head
+  gates and merge status, and the issue for published assets and pilot evidence.
+
 ## After M2
 
-- **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity, add read-only privacy state (#117) and notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
+- **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
 - **M4:** Implement atomic reload and profiles before editable settings. Index motion before historical search. Add telemetry, redacted diagnostics, adaptive live modes, review history and setup tools. Test invalid reload rollback without interrupting recording.
 - **M5:** Deliver discovery and manual PTZ before autotracking. Verify movement suppression and return-to-home against replayable camera responses.
 - **M6:** Bound the enrichment queue and load only enabled models. Add audio, speech, face, plate and classification features plus management UI. Repeat disabled-memory and dynamic activation tests.

@@ -413,7 +413,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corvette-api"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-config"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "corvette-domain",
  "corvette-security",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-domain"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "schemars",
  "serde",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-media"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-nvr"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "base64 0.23.1",
  "corvette-api",
@@ -523,14 +523,14 @@ dependencies = [
 
 [[package]]
 name = "corvette-reqcheck"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "corvette-runtime"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "corvette-domain",
  "sysinfo",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-security"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "argon2",
  "corvette-domain",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-storage"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "corvette-tracking"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "criterion",
  "fearless_simd",
