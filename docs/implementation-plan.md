@@ -342,6 +342,10 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [#126](https://github.com/luizbon/corvette-nvr/issues/126): standing release
   and field checks, starting with `v0.2.0-alpha.2`. See the PR for exact-head
   gates and merge status, and the issue for published assets and pilot evidence.
+- [#131](https://github.com/luizbon/corvette-nvr/pull/131) addresses
+  [#130](https://github.com/luizbon/corvette-nvr/issues/130) (REQ-INT-006):
+  retain numbered switch IDs in validation and TLS subscriptions. The PR tracks
+  gates and merge status. Real-device validation remains separate in #129.
 
 ## After M2
 

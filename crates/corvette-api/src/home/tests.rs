@@ -8,7 +8,7 @@ use tokio_rustls::{
     rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer},
 };
 
-const ENTITY: &str = "switch.door_privacy";
+const ENTITY: &str = "switch.door_privacy_2";
 const SECRET: &str = "fake-test-credential";
 const BUDGET: Duration = Duration::from_secs(3);
 
@@ -102,6 +102,10 @@ async fn ordered_switches_never_replay_off() {
         assert_eq!(gate.generation(), Some(1));
     }
     target.delta(&json!({"c":{(ENTITY):{"+":update("on",93.)}}}), 100.);
+    target.delta(
+        &json!({"a":{"switch.door_privacy":update("off",94.)}}),
+        100.,
+    );
     assert_eq!(gate.status(), Some(Private));
     tokio::task::yield_now().await;
     for (s, t) in [
