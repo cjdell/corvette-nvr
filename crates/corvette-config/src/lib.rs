@@ -199,9 +199,15 @@ fn privacy_switch(entity: &str) -> bool {
     let Some(key) = entity.strip_prefix("switch.") else {
         return false;
     };
+    // HA appends a number to resolve name collisions. Only inspect the stem
+    // for validation; subscription and matching always use the original ID.
+    let stem = match key.rsplit_once('_') {
+        Some((name, n)) if !n.starts_with('0') && n.parse::<u32>().is_ok_and(|v| v >= 2) => name,
+        _ => key,
+    };
     key.bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && (key.ends_with("_privacy") || key.ends_with("_privacy_mode"))
+        && (stem.ends_with("_privacy") || stem.ends_with("_privacy_mode"))
         && !key.contains("privacy_zone")
         && entity.len() <= 255
 }
@@ -942,10 +948,8 @@ cameras:
     }
 }
 
-// @REQ-INT-006
-#[test]
-fn binding_is_explicit_private_exact_unique_and_redacted() -> Result<(), ConfigError> {
-    let yaml = "cameras: {door: {enabled: false}, yard: {enabled: false}}
+#[cfg(test)]
+const PRIVACY_CONFIG: &str = "cameras: {door: {enabled: false}, yard: {enabled: false}}
 ha_privacy:
   ip: 10.1.2.3
   port: 8123
@@ -955,6 +959,11 @@ ha_privacy:
   bindings:
     door: {entity: switch.door_privacy}
 ";
+
+// @REQ-INT-006
+#[test]
+fn binding_is_explicit_private_exact_unique_and_redacted() -> Result<(), ConfigError> {
+    let yaml = PRIVACY_CONFIG;
     for (before, after) in [
         ("10.1.2.3", "127.0.0.1"),
         ("10.1.2.3", "8.8.8.8"),
@@ -990,7 +999,19 @@ ha_privacy:
             .is_err()
         );
     }
+    for suffix in ["_1", "_02", "_0", "_2a", "_2_3", "_", "_zones_2", "_zone_3"] {
+        assert!(!privacy_switch(&format!("switch.door_privacy{suffix}")));
+    }
+    assert!(!privacy_switch("switch.door_privacy_zone_privacy_2"));
     assert!(privacy_switch("switch.2nd_privacy_mode"));
+    assert!(privacy_switch(&format!(
+        "switch.{}_privacy_2",
+        "x".repeat(238)
+    )));
+    assert!(!privacy_switch(&format!(
+        "switch.{}_privacy_2",
+        "x".repeat(239)
+    )));
     assert!(!privacy_switch(&format!(
         "switch.{}_privacy",
         "x".repeat(250)
@@ -1003,5 +1024,23 @@ ha_privacy:
         assert!(!repr.contains("private-test-credential"));
         assert!(!repr.contains("switch.door_privacy"));
     }
+    Ok(())
+}
+
+// @REQ-INT-006
+#[test]
+fn numbered_privacy_switch_keeps_its_exact_identity() -> Result<(), ConfigError> {
+    let yaml = PRIVACY_CONFIG.replace("switch.door_privacy", "switch.door_privacy_2");
+    let yaml = format!("{yaml}    yard: {{entity: switch.door_privacy_mode_10}}\n");
+    let cfg = CorvetteConfig::from_yaml_str(&yaml)?;
+    let bindings = cfg.ha_privacy.ok_or(ConfigError::InvalidBinding)?.bindings;
+    let ids: Vec<_> = bindings
+        .values()
+        .map(|b| b.entity.expose_secret())
+        .collect();
+    assert_eq!(
+        ids,
+        ["switch.door_privacy_2", "switch.door_privacy_mode_10"]
+    );
     Ok(())
 }

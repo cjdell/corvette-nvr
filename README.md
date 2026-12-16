@@ -375,7 +375,9 @@ ha_privacy:
 
 - Verify the actual switch and polarity in Home Assistant first: `on` must
   mean **private**. Use unique `switch.*_privacy` or `switch.*_privacy_mode`
-  IDs, not zones. Names cannot prove what a device does. Map 1–64 cameras.
+  IDs, not zones. Home Assistant collision suffixes such as `switch.door_privacy_2`
+  are supported. Copy the full ID: the numbered and unnumbered switches are
+  distinct. Names cannot prove what a device does. Map 1–64 cameras.
 - Supply a dedicated least-privilege token via `/run/secrets` or environment.
   Use the private IPv4 address of the TLS endpoint and the server name on its
   certificate. The address is fixed (no DNS lookup or redirects). Put the PEM
