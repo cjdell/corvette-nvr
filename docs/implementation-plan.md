@@ -6,7 +6,7 @@ The long-term goal is a local-first, single-binary Rust NVR and video analytics 
 
 ## Backlog and code baseline
 
-Planning snapshot: 2026-12-16, after `8c34f50` (#120). The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (24 closed, 64 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
+Planning snapshot: 2026-12-16, after `0da7f36` (#121). The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (24 closed, 64 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
 
 | Milestone | Closed / total requirements | Open issue numbers |
 | --- | ---: | --- |
@@ -68,6 +68,19 @@ Planning snapshot: 2026-12-16, after `8c34f50` (#120). The [GitHub backlog](http
   arbitrary-byte `cargo-fuzz` targets; #29 remains open.
 - [Tested SHA, gate evidence and merge record](https://github.com/luizbon/corvette-nvr/pull/121) ·
   [CI checks](https://github.com/luizbon/corvette-nvr/pull/121/checks).
+
+**PR 16 — [#122: Motion detection and Eco scheduling](https://github.com/luizbon/corvette-nvr/pull/122)**
+
+- #46 (`REQ-MOT-001`): [scalar and native motion](../crates/corvette-tracking/tests/motion.rs),
+  byte-pair parity, geometry limits, noise, connected components and flash suppression.
+- Partial #36 (`REQ-ING-002`): [binary tests](../bins/corvette-nvr/tests/serve/live.rs)
+  cover keyframe idle, burst, privacy and recorded P pictures. Virtual time tests
+  cover cooldown and demand renewal; connecting real tracks remains PR 21.
+- Partial #20 (`REQ-FND-005`): [offline Criterion motion](../crates/corvette-tracking/benches/motion.rs)
+  in Linux CI. Tracking, muxing, allocations and profile budgets remain PR 27.
+- [Operator guide](../README.md#optional-cpu-decoding) ·
+  [tested head, gate evidence and merge record](https://github.com/luizbon/corvette-nvr/pull/122) ·
+  [CI](https://github.com/luizbon/corvette-nvr/pull/122/checks).
 
 ## M1: delivery order
 

@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+corvette-tracking.workspace = true
 corvette-domain = { workspace = true }
 corvette-security = { workspace = true }
 schemars = { workspace = true }

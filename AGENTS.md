@@ -46,7 +46,7 @@ planned crates and features; check the code before assuming they exist.
 - `just preflight` — CI checks: formatting, Clippy with warnings denied, nextest,
   doctests, cargo-deny, requirements verification and the per-function CRAP ≤ 30 gate.
 - `just crap` — run the coverage-based gate alone. `just mutation` runs the
-  separate mutation suite with `cargo-mutants`.
+  affected-path suite with `cargo-mutants` (preview: `just mutation --list`).
 
 Preflight uses stable Rust with rustfmt, Clippy and `llvm-tools-preview`, plus
 `just`, Python 3, `cargo-nextest`, `cargo-deny` and `cargo-llvm-cov`. See
@@ -77,8 +77,18 @@ has passed every gate and GitHub confirms it was merged.
    on the exact commit proposed for merge and record evidence for each:
    - **CRAP:** every function scores ≤ 30. Reduce branching or test uncovered
      behaviour rather than suppressing the score.
-   - **Mutation:** zero surviving mutants and no timeouts. Strengthen assertions
-     so a change in observable behaviour causes a test failure.
+   - **Mutation:** mutate only affected code paths, not the full workspace.
+     Fetch `origin/main`, preview the selection, and run `just mutation` on the
+     clean PR head. It selects whole functions intersecting the PR diff from
+     the merge base (including internal deletions) and changed top-level
+     operators. Keep dependent workspace tests enabled for each mutant.
+     Review indirect effects (shared types, constants, flags, dependencies,
+     tests and deleted functions); explicitly add affected consumers with
+     `just mutation path.rs::Type::method` or a relevant file. This is not
+     automatic call-graph analysis. Record base, head, extras and counts in
+     the PR. An empty selection is not a pass; document N/A only if there is
+     no mutable behaviour. **Zero survivors and zero timeouts** remain required.
+     Strengthen assertions for survivors; never narrow scope to omit failures.
    - **Deduplication:** compare the diff with the base branch and existing code.
      Resolve new duplication of the same business rule or algorithm. Document
      what was reviewed and why any similar code represents distinct behaviour.

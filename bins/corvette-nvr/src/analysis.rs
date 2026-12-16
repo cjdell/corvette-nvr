@@ -1,0 +1,221 @@
+//! Per-camera, per-admission analysis. No CPU work runs on the RTSP pump.
+use corvette_api::DecodeStats;
+use corvette_config::EffectiveCameraConfig;
+use corvette_domain::HardwareTier;
+use corvette_media::{
+    PacketSubscription,
+    decode::{CpuDecoder, Luma},
+};
+use corvette_tracking::{Detector, Motion, Schedule};
+use std::sync::Arc;
+use tokio::sync::{Semaphore, watch};
+
+#[derive(Clone)]
+pub(crate) struct Plan {
+    stats: watch::Sender<DecodeStats>,
+    slots: Arc<Semaphore>,
+    motion: Motion,
+    eco: bool,
+    fps: u8,
+}
+impl Plan {
+    pub(crate) fn new(
+        cam: &EffectiveCameraConfig,
+        tier: HardwareTier,
+        stats: watch::Sender<DecodeStats>,
+        slots: Arc<Semaphore>,
+    ) -> Self {
+        Self {
+            stats,
+            slots,
+            motion: cam.motion,
+            eco: tier == HardwareTier::EcoLegacy || cam.eco_keyframe_idle,
+            fps: cam.detect_fps,
+        }
+    }
+
+    fn session(&self) -> Session {
+        Session {
+            decoder: CpuDecoder::default(),
+            schedule: Schedule::new(self.eco, self.fps),
+            previous: None,
+            detector: Detector::default(),
+        }
+    }
+
+    pub(crate) async fn run(self, sub: PacketSubscription) {
+        let mut state = self.session();
+        let mut stats = DecodeStats::default();
+        self.stats.send_replace(stats);
+        while let Some((packet, dropped)) = sub.recv_with_loss().await {
+            if dropped != stats.dropped {
+                state = self.session();
+                stats.dropped = dropped;
+            }
+            // Active-track feedback attaches here when association is available.
+            if !state
+                .schedule
+                .decode(packet.pts_us, packet.is_keyframe, false)
+            {
+                stats.skipped += 1;
+                self.stats.send_replace(stats);
+                continue;
+            }
+            let Ok(permit) = self.slots.clone().acquire_owned().await else {
+                return;
+            };
+            let policy = self.motion;
+            let result = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if let Some(frame) = state.decoder.push(&packet)? {
+                    stats.frames += 1;
+                    state.observe(frame, policy, &mut stats);
+                }
+                Ok::<_, corvette_media::MediaError>((state, stats))
+            })
+            .await;
+            match result {
+                Ok(Ok((next, counters))) => {
+                    state = next;
+                    stats = counters;
+                }
+                _ => {
+                    state = self.session();
+                    stats.errors += 1;
+                }
+            }
+            self.stats.send_replace(stats);
+        }
+    }
+}
+
+struct Session {
+    decoder: CpuDecoder,
+    schedule: Schedule,
+    previous: Option<Luma>,
+    detector: Detector,
+}
+impl Session {
+    fn observe(&mut self, frame: Luma, policy: Motion, stats: &mut DecodeStats) {
+        if !self.schedule.sample(frame.pts_us) {
+            return;
+        }
+        stats.samples += 1;
+        if let Some(prev) = &self.previous
+            && Arc::ptr_eq(&prev.generation, &frame.generation)
+            && let Some(boxes) =
+                self.detector
+                    .compare(&prev.y, &frame.y, frame.stride, frame.height, policy)
+            && !boxes.is_empty()
+        {
+            self.schedule.motion(frame.pts_us);
+            stats.motion += 1;
+        }
+        self.previous = Some(frame);
+    }
+}
+
+/// One synthetic keyframe pair; suitable for a smoke check, not timing or benchmarking.
+pub(crate) fn diagnostic(out: &mut impl std::io::Write) {
+    let reference = vec![16; 640 * 360];
+    let mut changed = reference.clone();
+    for row in changed.as_chunks_mut::<640>().0.iter_mut().skip(8).take(8) {
+        row[12..20].fill(235);
+    }
+    for (name, mut detector) in [
+        ("baseline", Detector::scalar()),
+        ("native", Detector::default()),
+    ] {
+        let mut schedule = Schedule::new(true, 5);
+        let idle = schedule.decode(0, false, false);
+        let boxes = detector
+            .compare(&reference, &changed, 640, 360, Motion::default())
+            .unwrap_or_default();
+        if !boxes.is_empty() {
+            schedule.motion(1_000_000);
+        }
+        let burst = schedule.decode(1_100_000, false, false);
+        let cooled = schedule.decode(6_000_000, false, false);
+        let _ = writeln!(
+            out,
+            "{name}: {boxes:?} inter_decode={idle}/{burst}/{cooled}"
+        );
+        let _ = writeln!(out, "lanes={}", detector.lanes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+    use super::{
+        Arc, CpuDecoder, DecodeStats, Detector, HardwareTier, Luma, Motion, Plan, Schedule,
+        Semaphore, Session, watch,
+    };
+    use corvette_config::CorvetteConfig;
+    use corvette_domain::CameraId;
+
+    // @REQ-ING-002
+    #[test]
+    fn legacy_forces_idle_and_other_tiers_follow_camera() {
+        let id = CameraId::new("door").expect("id");
+        let cfg = CorvetteConfig::from_yaml_str("cameras: {door: {enabled: false, detect_fps: 2}}")
+            .expect("config");
+        let mut cam = cfg.effective_camera_state(&id).expect("policy");
+        for (tier, configured, eco) in [
+            (HardwareTier::EcoLegacy, false, true),
+            (HardwareTier::Balanced, true, true),
+            (HardwareTier::HighThroughput, false, false),
+        ] {
+            cam.eco_keyframe_idle = configured;
+            let plan = Plan::new(
+                &cam,
+                tier,
+                watch::channel(DecodeStats::default()).0,
+                Arc::new(Semaphore::new(1)),
+            );
+            let mut session = plan.session();
+            assert_eq!(session.schedule.decode(0, false, false), !eco);
+            assert!(session.schedule.sample(0));
+            assert!(!session.schedule.sample(499_999));
+            assert!(session.schedule.sample(500_000));
+        }
+    }
+
+    // @REQ-ING-002 @REQ-MOT-001
+    #[test]
+    fn first_frame_after_gap_is_a_fresh_reference() {
+        let mut session = Session {
+            decoder: CpuDecoder::default(),
+            schedule: Schedule::new(true, 5),
+            previous: None,
+            detector: Detector::default(),
+        };
+        let mut stats = DecodeStats::default();
+        let source = Arc::new(());
+        let mut observe = |generation, pts_us, level| {
+            let mut y = vec![0; 32];
+            y[..10].fill(level);
+            session.observe(
+                Luma {
+                    camera_id: CameraId::new("door").expect("id"),
+                    generation,
+                    start_unix_us: 0,
+                    pts_us,
+                    stride: 8,
+                    height: 4,
+                    y,
+                },
+                Motion::default(),
+                &mut stats,
+            );
+        };
+        observe(Arc::new(()), 0, 0);
+        observe(source.clone(), 200_000, 150);
+        observe(source.clone(), 210_000, 0);
+        observe(source.clone(), 400_000, 150);
+        observe(source, 600_000, 0);
+        assert_eq!(stats.samples, 4);
+        assert_eq!(stats.motion, 1);
+        assert!(session.schedule.decode(600_001, false, false));
+    }
+}

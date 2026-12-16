@@ -57,6 +57,8 @@ pub enum ConfigError {
         /// Invalid FPS value.
         fps: u8,
     },
+    #[error("motion requires contour_area > 0 and lightning_threshold in 1..=100")]
+    InvalidMotion,
     /// Snapshot quality out of allowed `1..=100` range.
     #[error("{scope} has invalid snapshot quality {quality} (expected 1..=100)")]
     InvalidSnapshotQuality {
@@ -304,6 +306,9 @@ pub struct CameraConfig {
     /// Opt into software decoding of the detect role.
     #[serde(default)]
     pub decode: bool,
+    /// Luma motion settings on the detect input.
+    #[serde(default)]
+    pub motion: corvette_tracking::Motion,
     /// Native Corvette stream inputs.
     #[serde(default)]
     pub streams: Vec<StreamInputConfig>,
@@ -379,6 +384,7 @@ pub struct EffectiveCameraConfig {
     pub privacy_hold: bool,
     /// Software decode enabled explicitly.
     pub decode: bool,
+    pub motion: corvette_tracking::Motion,
     /// Effective stream inputs.
     pub streams: Vec<StreamInputConfig>,
     /// Effective detection FPS.
@@ -424,6 +430,7 @@ impl CorvetteConfig {
             enabled: override_cfg.and_then(|o| o.enabled).unwrap_or(cam.enabled),
             privacy_hold: cam.privacy_hold,
             decode: cam.decode,
+            motion: cam.motion,
             streams: cam.streams.clone(),
             detect_fps: override_cfg.and_then(|o| o.detect_fps).unwrap_or(base_fps),
             eco_keyframe_idle: override_cfg
@@ -512,6 +519,12 @@ fn validate_camera(
     cam: &CameraConfig,
     profiles: &BTreeMap<String, ProfileDefinition>,
 ) -> Result<(), ConfigError> {
+    if !matches!(
+        (cam.motion.contour_area, cam.motion.lightning_threshold),
+        (1.., 1..=100)
+    ) {
+        return Err(ConfigError::InvalidMotion);
+    }
     if let Some(fps) = cam.detect_fps {
         validate_fps(name, fps)?;
     }
@@ -611,6 +624,37 @@ const fn default_snapshot_quality() -> u8 {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    // @REQ-MOT-001
+    #[test]
+    fn motion_policy_is_scoped_and_validated() {
+        let parse = |settings: &str| {
+            CorvetteConfig::from_yaml_str(&format!(
+                "cameras: {{door: {{enabled: false, motion: {{{settings}}}}}}}"
+            ))
+        };
+        for invalid in [
+            "contour_area: 0",
+            "lightning_threshold: 0",
+            "lightning_threshold: 101",
+            "threshold: 256",
+            "thresholds: 5",
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+        let cfg = parse("contour_area: 1, threshold: 3, lightning_threshold: 100").expect("policy");
+        let camera = cfg
+            .effective_camera_state(&CameraId::new("door").expect("id"))
+            .expect("camera");
+        assert_eq!(
+            camera.motion,
+            corvette_tracking::Motion {
+                threshold: 3,
+                contour_area: 1,
+                lightning_threshold: 100
+            }
+        );
+    }
 
     // @REQ-CFG-001 @REQ-CFG-005
     #[test]

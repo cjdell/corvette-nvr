@@ -10,7 +10,7 @@ Corvette NVR is engineered to run reliably on **10+ year-old legacy hardware** (
 
 1. **Elastic Hardware Scaling (Legacy Floor → High-End Ceiling)**
    - **Luma (`Y`-plane) Runtime-SIMD Motion:** Operates directly on decoded `Y`-plane buffers with runtime SIMD dispatch (`SSE2` baseline, `SSE4.2`, `AVX2`, `AVX-512`, `NEON`) — zero mandatory `AVX2`, preventing `SIGILL` on older CPUs.
-   - **Adaptive Eco Keyframe Decode:** Idles on keyframe-only (`I`-frame) probing and bursts to full `detect` FPS only on motion or active tracks.
+   - **Adaptive Eco Keyframe Decode:** Idles on keyframe-only (`I`-frame) probing and bursts to `detect_fps` sampling on motion. Live track feedback is planned.
    - **Zero-Cost Disabled Subsystems:** Lazy-loaded AI enrichments (Face, LPR, Audio, Whisper, CLIP, GenAI) consume **0 MB RAM** when disabled, targeting a **< 50 MB idle RSS** baseline on core 4-camera deployments.
    - **High-End Acceleration:** Unlocks `NVDEC`, `QSV`, `VAAPI` (including Intel Battlemage), `VideoToolbox`, `TensorRT` CUDA Graphs, `OpenVINO` NPU, `CoreML`/ANE, and `ROCm` on modern hardware.
 
@@ -83,6 +83,9 @@ using a shared input:
 cameras:
   driveway:
     decode: true
+    eco_keyframe_idle: true
+    detect_fps: 5
+    motion: {threshold: 25, contour_area: 10, lightning_threshold: 80}
     record: {enabled: true, continuous_days: 3}
     streams:
       - url: 'rtsp://camera:${CORVETTE_CAMERA_PASSWORD}@192.168.1.20:554/stream1'
@@ -95,13 +98,34 @@ live video. Camera privacy holds stop both inputs. Disabled decoding (also the
 Frigate import default) starts no decoder and needs no `detect` input.
 
 The CPU worker reads progressive, non-reordered 8-bit H.264/H.265 pictures
-up to 4096×2304 and emits tightly packed visible luma. It tries every frame;
-`detect_fps`, motion detection, hardware acceleration and inference are not
-implemented here. The live pipeline counts frames and discards the pixels.
+up to 4096×2304 and emits tightly packed visible luma. The example shows the
+native motion defaults. `EcoLegacy` forces keyframe-only idle decode; other
+tiers honour `eco_keyframe_idle`. A motion box renews five seconds of burst
+using media time. Burst or non-Eco mode decodes all reference pictures and
+samples at most once per `detect_fps` time slot. A change between keyframes
+can be missed in idle mode. The host profile limits concurrent CPU work to
+one decode on EcoLegacy, two on Balanced and 2–16 on HighThroughput.
+
+The first sample is a reference. Subsequent samples count pixels whose
+absolute Y difference exceeds `threshold` (0–255). Suppress a frame if at
+least `lightning_threshold` percent (1–100) changed. Keep up to 256 boxes
+from four-connected groups with at least `contour_area` pixels (positive).
+These are motion measurements, not objects, alerts or triggers for recording.
+Track feedback, inference and hardware video decoding are not wired yet.
+
+`corvette-nvr motion-check` prints scalar and runtime-selected results on a
+synthetic 640×360 pair without reading a config, opening a camera or starting
+the server. Expect one box from (12,8) to (19,15) inclusive on both paths and
+`inter_decode=false/true/false` for idle, burst and cooldown. `lanes` counts
+bytes per processing step, not CPU cores. This is a functional check rather
+than a performance measurement. CI runs the separate Criterion benchmark.
+
 Recording always uses compressed packets. A four-packet decode queue evicts the
 oldest on overload. Loss, a format change or a decode error resets references;
 output waits for the next keyframe. With HTTPS, `/api/stats` reports per-camera
-`decoded_frames`, `decode_dropped` (queue evictions) and `decode_errors` for
+`decoded_frames`, `decode_dropped` (queue evictions), `decode_errors`,
+`eco_skipped` (intentional skips), `motion_samples` (including the reference)
+and `motion_frames` (samples with at least one accepted contour) for
 the latest decode session. A private camera reports zeroes. These counters are
 not object detection results or a health check of a separate recording source.
 
@@ -429,8 +453,13 @@ just parser-gate
 # Run Change Risk Anti-Patterns (CRAP <= 30.0) analysis
 just crap
 
-# Run mutation testing (0 surviving mutants target)
+# Mutate whole affected Rust functions since the merge base (cargo-mutants 27.1).
+# Stage new files first. Preview, then include any indirectly affected paths.
+git fetch origin main
+just mutation --list
 just mutation
+# Example: add a consumer of changed profile defaults, or override the PR base
+just mutation --base origin/main crates/corvette-runtime/src/hardware.rs::RuntimeProfile::for_tier
 
 # Verify requirements specification and @REQ-* test traceability
 just verify-requirements
