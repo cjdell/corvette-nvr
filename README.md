@@ -268,6 +268,41 @@ bounded by 128 fragments and 16 MiB per active camera. Inactive clients do not
 block recording. HLS demand expires after 32 seconds without a request. MSE and
 `/ws` share the 32-socket limit.
 
+## Local RTSP restreaming
+
+To let a local client watch the `driveway` camera from the recording example,
+add this top-level section and restart `serve`:
+
+```yaml
+restream:
+  port: 8554
+  streams:
+    driveway: '${CORVETTE_RESTREAM_DRIVEWAY}'
+```
+
+Set `CORVETTE_RESTREAM_DRIVEWAY` in the environment or `/run/secrets` to an
+independent, randomly generated password (minimum 16 bytes). Use a different
+password for each mount, not an upstream password or a dashboard login. In a
+client such as VLC, open `rtsp://127.0.0.1:8554/driveway`, use `driveway` as
+the username and enter the password when prompted. Avoid putting credentials
+in URLs, logs or shell history. Remove the mapping and restart to revoke access.
+Remove the section to disable the listener (the default).
+
+- The server listens only on IPv4 loopback. Basic authentication and RTP are
+  **not encrypted**. HTTPS does not protect RTSP. Do not forward the port.
+  Only listed, enabled cameras are mounted. Sources are configured camera IDs,
+  not client-supplied URLs, commands or expressions.
+- The server uses the active recording source or a `live` role for a camera
+  without continuous recording. If both are configured they must use the same
+  URL. No HTTPS, recorder, transcoder or additional camera connection is needed.
+- One video track (H.264 or H.265, no audio), interleaved TCP or UDP unicast to
+  the control peer. No multicast, RTCP sender reports or seeking. `OPTIONS` is
+  public; `DESCRIBE`, `SETUP`, `PLAY`, `GET_PARAMETER` and `TEARDOWN` require
+  the mount credential. Start with `DESCRIBE` and use the `track1` control URI.
+- Up to 16 connections share compressed packets. Each viewer has a bounded
+  eight-packet queue and starts on a keyframe. Retry after an offline camera
+  returns, or reconnect for fresh SDP after the source or its parameters change.
+
 ## Quickstart Developer Commands
 
 ```bash

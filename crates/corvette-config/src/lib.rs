@@ -29,6 +29,9 @@ pub const DEFAULT_SNAPSHOT_QUALITY: u8 = 60;
 /// Configuration parsing and semantic validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// Restreaming requires an explicit camera and separate service credential.
+    #[error("restream needs known cameras and passwords of at least 16 bytes")]
+    InvalidRestream,
     /// Recording queue or segment duration outside the supported budget.
     #[error("storage requires queue_packets in 1..=128 and segment_seconds in 1..=60")]
     StorageLimits,
@@ -117,9 +120,20 @@ fn camera_grants<'de, D: serde::Deserializer<'de>>(
     Vec::deserialize(de).map(Some)
 }
 
+/// Optional authenticated RTSP service on IPv4 loopback only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestreamConfig {
+    pub port: std::num::NonZeroU16,
+    /// Camera IDs are also the usernames. Supply independent secret placeholders.
+    pub streams: BTreeMap<CameraId, corvette_security::SecretValue>,
+}
+
 /// Top-level Corvette NVR configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CorvetteConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restream: Option<RestreamConfig>,
     /// Omit for recording without an API socket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub https: Option<HttpsConfig>,
@@ -405,6 +419,16 @@ impl CorvetteConfig {
             || !(1..=60).contains(&self.storage.segment_seconds)
         {
             return Err(ConfigError::StorageLimits);
+        }
+        if let Some(service) = &self.restream {
+            if service.streams.is_empty() {
+                return Err(ConfigError::InvalidRestream);
+            }
+            for (id, password) in &service.streams {
+                if !self.cameras.contains_key(id.as_str()) || password.expose_secret().len() < 16 {
+                    return Err(ConfigError::InvalidRestream);
+                }
+            }
         }
         if let Some(https) = &self.https {
             for id in https
@@ -751,5 +775,31 @@ cameras:
             CorvetteConfig::from_yaml_str(unknown_override),
             Err(ConfigError::UnknownProfile(_))
         ));
+    }
+
+    // @REQ-STR-005
+    #[test]
+    fn restream_requires_known_cameras_and_redacted_secrets() -> Result<(), ConfigError> {
+        let config = |streams: &str| {
+            CorvetteConfig::from_yaml_str(&format!(
+                "cameras: {{door: {{enabled: false}}}}\nrestream: {{port: 8554, streams: {{{streams}}}}}"
+            ))
+        };
+        for streams in [
+            "",
+            "door: too-short-token",
+            "yard: long-test-password",
+            "door: ''",
+        ] {
+            assert!(config(streams).is_err(), "accepted invalid restream");
+        }
+        let cfg = config("door: test-password-16")?;
+        assert!(!format!("{cfg:?}").contains("test-password-16"));
+        assert!(
+            !serde_json::to_string(&cfg)
+                .unwrap_or_default()
+                .contains("test-password-16")
+        );
+        Ok(())
     }
 }

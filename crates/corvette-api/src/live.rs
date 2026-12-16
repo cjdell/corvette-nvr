@@ -197,6 +197,7 @@ mod tests {
         let task = tokio::spawn(feed.clone().relay(sub));
         let stream = |width| {
             Arc::new(VideoStream {
+                parameters: None,
                 start_unix_us: 0,
                 descriptor: StreamDescriptor {
                     codec: MediaCodec::H264,

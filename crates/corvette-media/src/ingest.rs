@@ -305,7 +305,10 @@ async fn futures_util_next(
     std::future::poll_fn(|cx| std::pin::Pin::new(&mut *demuxed).poll_next(cx)).await
 }
 
-fn video_descriptor(stream: &retina::client::Stream) -> Result<StreamDescriptor, MediaError> {
+fn video_stream(
+    stream: &retina::client::Stream,
+    start_unix_us: i64,
+) -> Result<VideoStream, MediaError> {
     let Some(ParametersRef::Video(params)) = stream.parameters() else {
         return Err(MediaError::MalformedStream(
             "missing video parameters".into(),
@@ -321,11 +324,15 @@ fn video_descriptor(stream: &retina::client::Stream) -> Result<StreamDescriptor,
         }
     };
     let (width, height) = params.pixel_dimensions();
-    Ok(StreamDescriptor {
-        codec,
-        dimensions: Some(VideoDimensions::new(width, height)?),
-        clock_rate: stream.clock_rate_hz(),
-        extradata: Bytes::copy_from_slice(params.extra_data()),
+    Ok(VideoStream {
+        start_unix_us,
+        parameters: Some(params.codec_params().clone()),
+        descriptor: StreamDescriptor {
+            codec,
+            dimensions: Some(VideoDimensions::new(width, height)?),
+            clock_rate: stream.clock_rate_hz(),
+            extradata: Bytes::copy_from_slice(params.extra_data()),
+        },
     })
 }
 
@@ -396,10 +403,7 @@ impl VideoMapper {
                 .and_then(|d| i64::try_from(d.as_micros()).ok())
                 .ok_or_else(|| MediaError::IngestIo("invalid receive time".into()))?
         };
-        let video = Arc::new(VideoStream {
-            descriptor: video_descriptor(stream)?,
-            start_unix_us,
-        });
+        let video = Arc::new(video_stream(stream, start_unix_us)?);
         self.video = Some(Arc::clone(&video));
         Ok(video)
     }

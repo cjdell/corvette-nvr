@@ -244,3 +244,6 @@ mod recording_gate;
 
 #[path = "serve/https.rs"]
 mod https;
+
+#[path = "serve/restream.rs"]
+mod restream;

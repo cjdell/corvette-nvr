@@ -9,6 +9,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+rtsp-types.workspace = true
+socket2.workspace = true
+subtle.workspace = true
 corvette-domain.workspace = true
 corvette-media.workspace = true
 corvette-storage.workspace = true

@@ -1,9 +1,10 @@
-//! Opt-in, loopback-only HTTPS transport for the NVR.
+//! Opt-in, loopback-only HTTPS and authenticated RTSP transports for the NVR.
 mod accounts;
 mod auth;
 mod catalog;
 mod favorites;
 mod rest;
+pub mod restream;
 pub use catalog::{Catalog, HealthFeed};
 mod identity;
 mod limits;

@@ -29,6 +29,8 @@ pub enum MediaCodec {
 pub struct VideoStream {
     /// Negotiated decoder configuration for these frames, not the latest bus state.
     pub descriptor: StreamDescriptor,
+    /// Original parameter sets for SDP, sharing Retina’s immutable buffers.
+    pub parameters: Option<retina::codec::VideoParametersCodec>,
     /// Unix time of the first frame received, in microseconds. Add relative PTS for indexing.
     pub start_unix_us: i64,
 }

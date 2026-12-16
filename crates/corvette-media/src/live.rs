@@ -283,6 +283,7 @@ mod tests {
             role: StreamRole::Live,
             codec: MediaCodec::H264,
             video: Some(Arc::new(VideoStream {
+                parameters: None,
                 descriptor: StreamDescriptor {
                     codec: MediaCodec::H264,
                     dimensions: Some(VideoDimensions::new(32, 32).expect("size")),

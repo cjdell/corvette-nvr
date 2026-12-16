@@ -21,6 +21,7 @@ pub use probe::{
     MAX_FRAME_DIMENSION, MAX_PACKET_PAYLOAD_BYTES, StreamDescriptor, TimestampAligner,
     VideoDimensions, probe_h264_sps, probe_sdp_video_track,
 };
+pub use retina::codec::VideoParametersCodec;
 pub use watchdog::{StreamHealthSnapshot, StreamStatus, StreamStatusChange, StreamWatchdog};
 
 /// Errors produced by media bus, probing, muxing, ingestion, and watchdog operations.
