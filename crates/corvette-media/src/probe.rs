@@ -46,8 +46,14 @@ pub struct StreamDescriptor {
     pub extradata: Bytes,
 }
 
-pub(crate) fn ticks_to_us(ticks: i128, clock_rate: u32) -> Result<i64, std::num::TryFromIntError> {
-    i64::try_from(ticks * 1_000_000 / i128::from(clock_rate))
+/// Convert an unwrapped absolute media timestamp without accumulating rounding error.
+pub fn ticks_to_us(ticks: i128, clock_rate: u32) -> Option<i64> {
+    i64::try_from(
+        ticks
+            .checked_mul(1_000_000)?
+            .checked_div(i128::from(clock_rate))?,
+    )
+    .ok()
 }
 
 /// Converts 32-bit RTP timestamps (with wraparound) into monotonic microsecond timestamps.

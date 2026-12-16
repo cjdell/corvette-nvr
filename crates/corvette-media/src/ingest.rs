@@ -341,7 +341,7 @@ fn video_stream(
 fn relative_us(timestamp: retina::Timestamp, origin: i64) -> Result<i64, MediaError> {
     let ticks = i128::from(timestamp.timestamp()) - i128::from(origin);
     crate::probe::ticks_to_us(ticks, timestamp.clock_rate().get())
-        .map_err(|_| MediaError::MalformedStream("video timestamp out of range".into()))
+        .ok_or_else(|| MediaError::MalformedStream("video timestamp out of range".into()))
 }
 
 #[derive(Default)]
@@ -390,7 +390,7 @@ impl VideoMapper {
         frame: &VideoFrame,
     ) -> Result<Arc<VideoStream>, MediaError> {
         let start_unix_us = if let Some(current) = &self.video {
-            if !frame.has_new_parameters() {
+            if !frame.has_new_parameters() && frame.loss() == 0 {
                 return Ok(Arc::clone(current));
             }
             current.start_unix_us

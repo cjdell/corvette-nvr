@@ -3,6 +3,7 @@
 pub mod db;
 pub mod pre_capture;
 pub mod recorder;
+pub mod replay;
 pub mod retention;
 mod segment_file;
 

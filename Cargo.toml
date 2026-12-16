@@ -30,6 +30,8 @@ expect_used = "deny"
 opt-level = 3
 
 [workspace.dependencies]
+rust_h264 = "0.6.1"
+rust_h265 = "0.4.1"
 memmap2 = "0.9"
 safetensors = "0.8"
 rtsp-types = "0.2"

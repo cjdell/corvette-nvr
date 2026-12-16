@@ -6,13 +6,13 @@ The long-term goal is a local-first, single-binary Rust NVR and video analytics 
 
 ## Backlog and code baseline
 
-Planning snapshot: 2026-12-16, after `4c1cb5b` and the addition of #116 and #117. The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (23 closed, 65 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
+Planning snapshot: 2026-12-16, after `3d8c17d` (#119). The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (24 closed, 64 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
 
 | Milestone | Closed / total requirements | Open issue numbers |
 | --- | ---: | --- |
 | M0 Foundation | 6 / 6 | None |
 | M1 Secure recorder and live view | 16 / 16 | None |
-| M2 Detection and tracking | 0 / 18 | #20, #29, #36–37, #46–48, #51–54, #57–61, #65, #116 |
+| M2 Detection and tracking | 1 / 18 | #20, #29, #36–37, #46–48, #51–54, #57–61, #65 |
 | M3 Review and integrations | 1 / 15 | #24, #28, #42, #45, #64, #66–71, #89, #91, #117 |
 | M4 Operations and full UI | 0 / 10 | #33–34, #43, #49–50, #94–95, #97, #100–101 |
 | M5 Camera control | 0 / 4 | #85–88 |
@@ -37,6 +37,19 @@ Planning snapshot: 2026-12-16, after `4c1cb5b` and the addition of #116 and #117
   disabled cameras and storage errors. No real privacy switch or source is changed.
 - [Tested SHA, gate results and merge record](https://github.com/luizbon/corvette-nvr/pull/119)
   and [CI](https://github.com/luizbon/corvette-nvr/pull/119/checks). #117 remains M3.
+
+**PR 14 — [#120: Opt-in CPU decode and offline replay](https://github.com/luizbon/corvette-nvr/pull/120)**
+
+- Partial #37 (`REQ-ING-003`): shared, separate and detect-only sources,
+  independent retries and privacy in [binary tests](../bins/corvette-nvr/tests/serve/live.rs).
+  [RTSP tests](../crates/corvette-storage/tests/rtsp_recording.rs) cover AVC/HEVC luma,
+  loss, wrap, cropping, format changes and recording under queue pressure.
+- Partial #61 (`REQ-TRK-005`): two deterministic passes through a confined native
+  segment. Partial #29 (`REQ-SEC-009`): [bounds and malformed clips](../crates/corvette-storage/src/replay.rs).
+  Hardware adapters, the replay UI and the broader fuzz suite remain open.
+- [Configuration and packaging](../README.md#optional-cpu-decoding) ·
+  [tested head, gate evidence and merge status](https://github.com/luizbon/corvette-nvr/pull/120) ·
+  [CI](https://github.com/luizbon/corvette-nvr/pull/120/checks).
 
 ## M1: delivery order
 
