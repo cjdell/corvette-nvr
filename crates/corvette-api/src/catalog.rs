@@ -11,7 +11,7 @@ use tokio::sync::{broadcast, watch};
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-struct Sample {
+pub(crate) struct Sample {
     health: StreamHealthSnapshot,
     fps: f64,
 }
@@ -49,8 +49,8 @@ struct Camera {
 
 impl Camera {
     fn status(&self) -> StreamStatus {
-        if self.privacy.private() {
-            return StreamStatus::Private;
+        if let Some(status) = self.privacy.status() {
+            return status;
         }
         self.health
             .borrow()
@@ -61,11 +61,12 @@ impl Camera {
     fn stats(&self) -> Value {
         let status = self.status();
         let sample = self.health.borrow();
-        let current = sample.as_ref().filter(|_| status != StreamStatus::Private);
+        let public = !matches!(status, StreamStatus::Private | StreamStatus::PrivacyUnknown);
+        let current = sample.as_ref().filter(|_| public);
         let decode = self
             .decode
             .as_ref()
-            .filter(|_| status != StreamStatus::Private)
+            .filter(|_| public)
             .map(|d| *d.borrow())
             .unwrap_or_default();
         json!({
@@ -85,8 +86,13 @@ impl Camera {
 #[derive(Clone)]
 pub struct HealthFeed {
     pub decode: Option<watch::Sender<DecodeStats>>,
-    health: watch::Sender<Option<Sample>>,
+    pub(crate) health: watch::Sender<Option<Sample>>,
     pub live: Feed,
+}
+
+pub(crate) fn purge(live: &Feed, health: &watch::Sender<Option<Sample>>) {
+    live.purge();
+    health.send_replace(None);
 }
 
 impl HealthFeed {
@@ -181,6 +187,16 @@ impl Catalog {
         Ok((&camera.live, lease))
     }
 
+    pub(crate) fn approve(&self, id: &CameraId, user: &str) -> Result<StatusCode, StatusCode> {
+        let approved = self.camera(id)?.privacy.approve();
+        tracing::info!(target:"audit", camera=%id, %user, approved, "privacy_resume");
+        if approved {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(StatusCode::CONFLICT)
+        }
+    }
+
     pub(crate) async fn set_hold(
         &self,
         id: CameraId,
@@ -191,8 +207,7 @@ impl Catalog {
         // A disconnected HTTP client must not leave a half-applied change.
         tokio::spawn(async move {
             let result = camera.privacy.set(hold, || {
-                camera.live.purge();
-                camera.health.send_replace(None);
+                purge(&camera.live, &camera.health);
             }).await;
             tracing::info!(target:"audit", camera=%id, %user, hold, success=result.is_ok(), "camera_privacy");
             result

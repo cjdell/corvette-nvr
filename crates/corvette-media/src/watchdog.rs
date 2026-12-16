@@ -13,6 +13,8 @@ use crate::MediaError;
 pub enum StreamStatus {
     /// Explicit operator policy, never inferred from transport health.
     Private,
+    /// No authoritative external privacy state. Not a transport outage.
+    PrivacyUnknown,
     /// Stream is delivering packets within latency and quality budgets.
     Online,
     /// Stream is active but experiencing packet drops or recent reconnects.

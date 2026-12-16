@@ -3,6 +3,8 @@ mod accounts;
 mod auth;
 mod catalog;
 mod favorites;
+mod home;
+pub use home::HomeAssistant;
 mod privacy;
 pub use privacy::{Lease, Privacy};
 mod rest;

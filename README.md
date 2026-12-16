@@ -327,7 +327,7 @@ subscriptions, lagging review consumers and revoked sessions. Limits: 32 sockets
 
 A hold stops **Corvette**, not the camera or any other recorder. It never changes
 the device's privacy setting. A dropped connection, blank frame or stalled
-stream is not a privacy signal. There is no Home Assistant binding yet.
+stream is not a privacy signal.
 
 - For an independent startup hold, set `privacy_hold: true` directly under
   `cameras.<id>` in `config.yml` and restart. Default: `false`. This also works
@@ -344,7 +344,7 @@ stream is not a privacy signal. There is no Home Assistant binding yet.
   when enabled and otherwise unheld; playback waits for a new keyframe.
 - Check `status` in `/api/stats`, `camera_activity` or `{camera}/record/status`
   for `private` instead of `offline`. These are scoped to the account's grants.
-  The current dashboard has no management controls and may show reconnecting.
+  Live hides held cameras. Management controls are API-only.
 
 **Persistence:** keep the configuration directory private, persistent and
 writable by the service for API changes. Use one running instance per directory.
@@ -355,6 +355,46 @@ An invalid marker prevents startup. A failed write or finalisation returns 503;
 a failed hold still blocks this running process. Do not rely on persistence
 after an error: set the configuration hold before restarting and resolve the
 storage problem.
+
+## Read-only Home Assistant privacy
+
+Optional, off by default. Only the administrator controlling the private YAML
+can bind cameras. Restart to change bindings. Example for two existing camera IDs:
+
+```yaml
+ha_privacy:
+  ip: 192.168.1.25
+  name: ha.example.org
+  port: 8123
+  ca: ha-ca.pem
+  token: '${CORVETTE_HA_TOKEN}'
+  bindings:
+    door: {entity: switch.door_privacy_mode}
+    yard: {entity: switch.yard_privacy, auto_resume: true}
+```
+
+- Verify the actual switch and polarity in Home Assistant first: `on` must
+  mean **private**. Use unique `switch.*_privacy` or `switch.*_privacy_mode`
+  IDs, not zones. Names cannot prove what a device does. Map 1–64 cameras.
+- Supply a dedicated least-privilege token via `/run/secrets` or environment.
+  Use the private IPv4 address of the TLS endpoint and the server name on its
+  certificate. The address is fixed (no DNS lookup or redirects). Put the PEM
+  trust anchor under the configuration directory. Invalid configuration or
+  unreadable trust material stops startup. There is no plaintext fallback.
+- One authenticated `/api/websocket` connection requests `subscribe_entities`
+  for those switches only. No service calls. An authenticated snapshot can
+  confirm a switch unchanged for days. Keep clocks synchronized: new changes
+  may be at most 10 s old or 5 s ahead. Frames and messages are capped at 256 KiB.
+- Mapped cameras start held. Missing, malformed or unavailable state and lost
+  connections show `privacy_unknown` rather than a camera outage. Heartbeat
+  every 5 s with 5 s to answer; reconnect delays double from 1 to 30 s. Each
+  reconnect needs a new snapshot. This reflects HA's view, not an independent
+  check of physical privacy. Keep a local hold if the source is unreliable.
+- `off` normally leaves the camera `private` pending a local admin **`POST
+  /api/{camera}/privacy`** (same HTTPS session, no body or query, 204 accepted,
+  409 if not pending). Without HTTPS no manual resume is possible. Opt in per
+  camera to `auto_resume: true` only if trusted. Neither path overrides other
+  holds or enables a disabled camera. Live and Favorites follow admission.
 
 ## Authenticated live video
 

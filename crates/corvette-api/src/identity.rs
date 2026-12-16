@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 
 const MAX_PEM_BYTES: u64 = 1_048_576;
 
-fn read_pem(base: &Path, relative: &Path) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn read_pem(base: &Path, relative: &Path) -> Option<Zeroizing<Vec<u8>>> {
     // Recheck confinement on every renewal, including symlink replacements.
     let path = confine_relative_path(base, relative)
         .ok()?

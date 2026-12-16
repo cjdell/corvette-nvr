@@ -97,6 +97,9 @@ pub(crate) async fn privacy(
     if !crate::ws::same_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    if method == axum::http::Method::POST {
+        return view.approve(&camera, &profile.username);
+    }
     view.set_hold(camera, profile.username, method == axum::http::Method::PUT)
         .await
 }
