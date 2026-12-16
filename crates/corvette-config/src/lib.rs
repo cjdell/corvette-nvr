@@ -37,6 +37,8 @@ pub enum ConfigError {
     /// Restreaming requires an explicit camera and separate service credential.
     #[error("restream needs known cameras and passwords of at least 16 bytes")]
     InvalidRestream,
+    #[error("invalid Home Assistant privacy settings")]
+    InvalidBinding,
     /// Recording queue or segment duration outside the supported budget.
     #[error("storage requires queue_packets in 1..=128 and segment_seconds in 1..=60")]
     StorageLimits,
@@ -143,9 +145,72 @@ pub struct FaceRecognitionConfig {
     pub enabled: bool,
 }
 
+/// Operator-owned configuration only. The socket destination is never resolved from DNS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HaPrivacy {
+    pub ip: std::net::Ipv4Addr,
+    pub port: std::num::NonZeroU16,
+    pub name: String,
+    pub ca: std::path::PathBuf,
+    pub token: corvette_security::SecretValue,
+    pub bindings: BTreeMap<CameraId, Switch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Switch {
+    pub entity: corvette_security::SecretValue,
+    #[serde(default)]
+    pub auto_resume: bool,
+}
+
+impl HaPrivacy {
+    fn validate(&self, cameras: &BTreeMap<String, CameraConfig>) -> Result<(), ConfigError> {
+        use corvette_security::{SsrfPolicy, validate_outbound_host};
+        if !self.ip.is_private()
+            || validate_outbound_host(&self.name, SsrfPolicy::lan_camera()).is_err()
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            || self
+                .ca
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+            || !(16..=8192).contains(&self.token.expose_secret().len())
+            || !(1..=64).contains(&self.bindings.len())
+        {
+            return Err(ConfigError::InvalidBinding);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (id, binding) in &self.bindings {
+            let entity = binding.entity.expose_secret();
+            if !cameras.contains_key(id.as_str()) || !privacy_switch(entity) || !seen.insert(entity)
+            {
+                return Err(ConfigError::InvalidBinding);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn privacy_switch(entity: &str) -> bool {
+    let Some(key) = entity.strip_prefix("switch.") else {
+        return false;
+    };
+    key.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && (key.ends_with("_privacy") || key.ends_with("_privacy_mode"))
+        && !key.contains("privacy_zone")
+        && entity.len() <= 255
+}
+
 /// Top-level Corvette NVR configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CorvetteConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_privacy: Option<HaPrivacy>,
     #[serde(default)]
     pub face_recognition: FaceRecognitionConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,6 +517,9 @@ impl CorvetteConfig {
             || !(1..=60).contains(&self.storage.segment_seconds)
         {
             return Err(ConfigError::StorageLimits);
+        }
+        if let Some(ha) = &self.ha_privacy {
+            ha.validate(&self.cameras)?;
         }
         if let Some(service) = &self.restream {
             if service.streams.is_empty() {
@@ -872,4 +940,68 @@ cameras:
         );
         Ok(())
     }
+}
+
+// @REQ-INT-006
+#[test]
+fn binding_is_explicit_private_exact_unique_and_redacted() -> Result<(), ConfigError> {
+    let yaml = "cameras: {door: {enabled: false}, yard: {enabled: false}}
+ha_privacy:
+  ip: 10.1.2.3
+  port: 8123
+  name: ha.example.org
+  ca: ha.pem
+  token: 'private-test-credential'
+  bindings:
+    door: {entity: switch.door_privacy}
+";
+    for (before, after) in [
+        ("10.1.2.3", "127.0.0.1"),
+        ("10.1.2.3", "8.8.8.8"),
+        ("10.1.2.3", "169.254.169.254"),
+        ("ha.example.org", "ha.example.org/foo"),
+        ("ha.example.org", "127.0.0.1"),
+        ("switch.door_privacy", "switch.privacy_zone_privacy"),
+        ("switch.door_privacy", "switch.Door_privacy"),
+        ("ha.pem", "../ca"),
+        ("    door:", "    absent:"),
+        ("switch.door_privacy", "switch.door_privacy_zone"),
+        ("switch.door_privacy", "switch.*"),
+        ("switch.door_privacy", "light.privacy"),
+        ("switch.door_privacy", "switch."),
+        ("switch.door_privacy", "switch.Door"),
+        ("private-test-credential", "short"),
+        ("8123", "0"),
+        (
+            "  bindings:\n    door: {entity: switch.door_privacy}",
+            "  bindings: {}",
+        ),
+    ] {
+        assert!(
+            CorvetteConfig::from_yaml_str(&yaml.replace(before, after)).is_err(),
+            "accepted {after}"
+        );
+    }
+    for id in ["door", "yard"] {
+        assert!(
+            CorvetteConfig::from_yaml_str(&format!(
+                "{yaml}    {id}: {{entity: switch.door_privacy}}\n"
+            ))
+            .is_err()
+        );
+    }
+    assert!(privacy_switch("switch.2nd_privacy_mode"));
+    assert!(!privacy_switch(&format!(
+        "switch.{}_privacy",
+        "x".repeat(250)
+    )));
+    let cfg = CorvetteConfig::from_yaml_str(yaml)?;
+    for repr in [
+        format!("{cfg:?}"),
+        serde_json::to_string(&cfg).unwrap_or_default(),
+    ] {
+        assert!(!repr.contains("private-test-credential"));
+        assert!(!repr.contains("switch.door_privacy"));
+    }
+    Ok(())
 }

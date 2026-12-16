@@ -32,6 +32,7 @@ struct Input {
 }
 
 pub(crate) struct Cameras {
+    pub(crate) home: Option<corvette_api::HomeAssistant>,
     pub(crate) mounts: Arc<Mounts>,
     pub(crate) catalog: Arc<corvette_api::Catalog>,
     inputs: BTreeMap<CameraId, Option<Input>>,
@@ -109,16 +110,31 @@ impl Cameras {
     ) -> Result<Self, &'static str> {
         let mut catalog = corvette_api::Catalog::default();
         let mut mounts = Mounts::default();
+        let mut home = cfg
+            .ha_privacy
+            .clone()
+            .map(|ha| corvette_api::HomeAssistant::new(ha, base))
+            .transpose()?;
         let mut plans = Vec::new();
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;
             let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
-            let privacy = corvette_api::Privacy::load(base, &id, cam.enabled, cam.privacy_hold)
-                .map_err(|_| "cannot load camera privacy policy")?;
+            let bound = cfg.ha_privacy.as_ref().and_then(|ha| ha.bindings.get(&id));
+            let privacy = corvette_api::Privacy::load_policy(
+                base,
+                &id,
+                cam.enabled,
+                cam.privacy_hold,
+                bound.is_some(),
+            )
+            .map_err(|_| "cannot load camera privacy policy")?;
             let feed = cfg
                 .https
                 .as_ref()
                 .and_then(|https| catalog.register(https, &cam, privacy.clone()));
+            if let (Some(client), Some(binding)) = (&mut home, bound) {
+                client.bind(binding, privacy.clone(), feed.clone());
+            }
             if cam.enabled {
                 let publisher = cfg
                     .restream
@@ -205,6 +221,7 @@ impl Cameras {
             inputs.insert(cam.id, input);
         }
         Ok(Self {
+            home,
             inputs,
             secondary: Workers(secondary),
             mounts: Arc::new(mounts),
@@ -437,6 +454,43 @@ mod tests {
 
     fn config(policy: &str) -> CorvetteConfig {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
+    }
+
+    // @REQ-INT-006
+    #[tokio::test]
+    async fn privacy_precedes_eco_worker_admission() {
+        let root = tempfile::tempdir().expect("root");
+        let pair =
+            rcgen::generate_simple_self_signed(vec!["ha.example.org".into()]).expect("fixture");
+        std::fs::write(root.path().join("ha.pem"), pair.cert.pem()).expect("certificate");
+        let base = "https: {port: 9443, certificate: chain.pem, private_key: key.pem}
+cameras:
+  door: {streams: [{url: 'rtsp://192.0.2.1/video', roles: [live]}]}
+";
+        let ha = "ha_privacy:
+  name: ha.example.org
+  ip: 10.2.1.1
+  port: 8123
+  ca: ha.pem
+  token: 'fake-test-credential'
+  bindings: {door: {entity: switch.door_privacy_mode}}
+";
+        for bound in [true, false] {
+            let cfg =
+                CorvetteConfig::from_yaml_str(&format!("{base}{}", if bound { ha } else { "" }))
+                    .expect("cfg");
+            let cameras = prepare(&cfg, root.path()).expect("prepared offline");
+            assert_eq!(cameras.home.is_some(), bound);
+            let input = cameras.inputs[&CameraId::new("door").expect("door")]
+                .as_ref()
+                .expect("input");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(15), input.privacy.admitted())
+                    .await
+                    .is_err(),
+                bound
+            );
+        }
     }
 
     // @REQ-CFG-003 @REQ-STR-001

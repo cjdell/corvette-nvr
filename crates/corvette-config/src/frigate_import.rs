@@ -185,6 +185,7 @@ pub fn import_frigate_yaml(
     }
 
     let mut config = CorvetteConfig {
+        ha_privacy: None,
         face_recognition: Default::default(),
         restream: None,
         https: None,

@@ -92,6 +92,16 @@ PR 16 merged `1f05bbe` ([gate results](https://github.com/luizbon/corvette-nvr/p
   #117 tracks Home Assistant. [Gate evidence and merge status](https://github.com/luizbon/corvette-nvr/pull/124),
   [CI](https://github.com/luizbon/corvette-nvr/pull/124/checks).
 
+**PR 16b — [#125: Read-only Home Assistant privacy](https://github.com/luizbon/corvette-nvr/pull/125)**
+
+- [#117](https://github.com/luizbon/corvette-nvr/issues/117) (`REQ-INT-006`, brought forward from M3),
+  reuses #116 and #123. [Configuration and limits](../README.md#read-only-home-assistant-privacy).
+- [Synthetic TLS and policy tests](../crates/corvette-api/src/home/tests.rs) cover
+  subscription, scope, state order, expiry, approval and reconnect. [EcoLegacy startup](../bins/corvette-nvr/src/pipeline.rs)
+  and [HTTPS tests](../bins/corvette-nvr/tests/serve/privacy.rs) check initial holds and roles.
+- [Tested SHA, gate evidence and merge status](https://github.com/luizbon/corvette-nvr/pull/125)
+  · [CI](https://github.com/luizbon/corvette-nvr/pull/125/checks). No pilot or device changes.
+
 ## M1: delivery order
 
 **PR 1 — [#104: RTSP frame metadata](https://github.com/luizbon/corvette-nvr/pull/104)**

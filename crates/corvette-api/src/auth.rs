@@ -61,7 +61,9 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
             Router::new()
                 .route(
                     "/api/{camera}/privacy",
-                    axum::routing::put(crate::rest::privacy).delete(crate::rest::privacy),
+                    axum::routing::put(crate::rest::privacy)
+                        .delete(crate::rest::privacy)
+                        .post(crate::rest::privacy),
                 )
                 .route_layer(middleware::from_fn_with_state(
                     (auth.clone(), Policy::Manage),

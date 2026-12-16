@@ -18,7 +18,18 @@ pub struct Lease {
     _active: watch::Receiver<()>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum External {
+    Clear,
+    Unknown,
+    On,
+    Pending,
+}
+
 struct State {
+    local: bool,
+    external: External,
+    draining: bool,
     generation: u64,
     admission: Admission,
     lease: Option<Lease>,
@@ -65,6 +76,21 @@ impl Privacy {
         enabled: bool,
         configured: bool,
     ) -> io::Result<Arc<Self>> {
+        Self::load_policy(base, id, enabled, configured, false)
+    }
+
+    pub fn load_policy(
+        base: &Path,
+        id: &CameraId,
+        enabled: bool,
+        configured: bool,
+        bound: bool,
+    ) -> io::Result<Arc<Self>> {
+        let external = if bound {
+            External::Unknown
+        } else {
+            External::Clear
+        };
         let marker = base.join(format!(".corvette-private-{id}"));
         let local = held(&marker)?;
         let gate = Arc::new(Self {
@@ -72,6 +98,9 @@ impl Privacy {
             configured,
             marker,
             state: watch::channel(State {
+                local,
+                external,
+                draining: false,
                 generation: 0,
                 admission: Admission::Private,
                 lease: None,
@@ -81,13 +110,15 @@ impl Privacy {
             change: Mutex::new(()),
             finalized: AtomicBool::new(true),
         });
-        gate.reconcile(local);
+        gate.reconcile(|_| {});
         Ok(gate)
     }
 
-    fn reconcile(&self, local: bool) {
-        let admission = Admission::resolve(self.enabled, self.configured, local);
+    fn reconcile(&self, update: impl FnOnce(&mut State)) {
         self.state.send_if_modified(|state| {
+            update(state);
+            let held = state.external != External::Clear || state.draining;
+            let admission = Admission::resolve(self.enabled, self.configured || held, state.local);
             if state.admission == admission {
                 return false;
             }
@@ -112,8 +143,48 @@ impl Privacy {
         state.lease.as_ref().map(|_| state.generation)
     }
 
-    pub(crate) fn private(&self) -> bool {
-        self.state.borrow().admission == Admission::Private
+    pub(crate) fn status(&self) -> Option<corvette_media::StreamStatus> {
+        use corvette_media::StreamStatus;
+        let state = self.state.borrow();
+        if state.external == External::Unknown {
+            return Some(StreamStatus::PrivacyUnknown);
+        }
+        (state.admission == Admission::Private).then_some(StreamStatus::Private)
+    }
+
+    /// Revoke synchronously, even when persistence or a previous drain is slow.
+    /// Only the first revocation has a lease. A rapid off must wait for cleanup.
+    pub(crate) fn external(self: &Arc<Self>, value: External, feed: Option<&crate::HealthFeed>) {
+        let mut drain = false;
+        self.reconcile(|state| {
+            state.external = value;
+            if value != External::Clear && state.lease.is_some() {
+                state.draining = true;
+                drain = true;
+            }
+        });
+        if drain {
+            let gate = self.clone();
+            let feed = feed.cloned();
+            tokio::spawn(async move {
+                gate.active.closed().await;
+                if let Some(feed) = feed {
+                    crate::catalog::purge(&feed.live, &feed.health);
+                }
+                gate.reconcile(|state| state.draining = false);
+            });
+        }
+    }
+
+    pub(crate) fn approve(&self) -> bool {
+        let mut approved = false;
+        self.reconcile(|state| {
+            if state.external == External::Pending {
+                state.external = External::Clear;
+                approved = true;
+            }
+        });
+        approved
     }
 
     pub(crate) fn acquire(&self) -> Option<Lease> {
@@ -136,7 +207,7 @@ impl Privacy {
     pub(crate) async fn set(&self, hold: bool, purge: impl FnOnce()) -> io::Result<()> {
         let _change = self.change.lock().await;
         if hold {
-            self.reconcile(true);
+            self.reconcile(|s| s.local = true);
         }
         let marker = self.marker.clone();
         let saved = tokio::task::spawn_blocking(move || persist(&marker, hold)).await;
@@ -149,7 +220,7 @@ impl Privacy {
         }
         saved??;
         if !hold {
-            self.reconcile(false);
+            self.reconcile(|s| s.local = false);
         }
         Ok(())
     }
@@ -194,11 +265,11 @@ mod policy_tests {
         change.await.expect("hold");
         for (enabled, configured) in [(true, true), (false, false)] {
             let gate = load(enabled, configured);
-            assert!(gate.private());
+            assert!(gate.status().is_some());
             gate.set(false, || panic!("purge on clear"))
                 .await
                 .expect("clear");
-            assert_eq!(gate.private(), configured);
+            assert_eq!(gate.status().is_some(), configured);
             assert!(gate.acquire().is_none());
             gate.set(true, || ()).await.expect("hold again");
         }
@@ -207,7 +278,7 @@ mod policy_tests {
         gate.set(false, || ()).await.expect("duplicate");
         assert!(old.is_cancelled());
         assert!(!active.revoked.is_cancelled());
-        assert!(!load(true, false).private());
+        assert!(!load(true, false).status().is_some());
     }
 
     // @REQ-ING-006
@@ -229,14 +300,54 @@ mod policy_tests {
         assert!(Privacy::load(&gate.marker, &id, true, false).is_err());
         for hold in [true, false] {
             assert!(gate.set(hold, || ()).await.is_err());
-            assert!(gate.private());
+            assert!(gate.status().is_some());
         }
         assert!(gate.marker.is_file());
         fs::remove_file(&gate.marker).expect("repair");
         gate.recording_finalized(false);
         assert!(gate.set(true, || ()).await.is_err());
-        assert!(load().expect("still persisted").private());
+        assert!(load().expect("still persisted").status().is_some());
         gate.recording_finalized(true);
         gate.set(true, || ()).await.expect("recovered");
     }
+}
+
+// @REQ-INT-006
+#[tokio::test]
+async fn external_hold_drains_before_resume_and_never_clears_local_holds() -> io::Result<()> {
+    use External::{Clear, On, Pending};
+    use corvette_media::StreamStatus::*;
+    let root = tempfile::tempdir()?;
+    let id = CameraId::new("door").map_err(io::Error::other)?;
+    for configured in [true, false] {
+        let gate = Privacy::load_policy(root.path(), &id, true, configured, true)?;
+        assert_eq!(gate.status(), Some(PrivacyUnknown));
+        assert!(!gate.approve());
+        assert!(gate.acquire().is_none());
+        gate.external(On, None);
+        assert_eq!(gate.status(), Some(Private));
+        assert!(!gate.approve());
+        gate.external(Pending, None);
+        gate.set(true, || {}).await?;
+        assert!(gate.approve());
+        assert!(!gate.approve());
+        assert!(gate.acquire().is_none());
+        gate.set(false, || {}).await?;
+        assert_eq!(gate.acquire().is_none(), configured);
+        if configured {
+            continue;
+        }
+        let active =
+            tokio::time::timeout(std::time::Duration::from_secs(1), gate.admitted()).await?;
+        gate.external(Clear, None);
+        assert!(!active.revoked.is_cancelled());
+        gate.external(On, None);
+        assert!(active.revoked.is_cancelled());
+        gate.external(Clear, None);
+        assert!(gate.acquire().is_none());
+        drop(active);
+        tokio::time::timeout(std::time::Duration::from_secs(1), gate.admitted()).await?;
+        assert_eq!(gate.generation(), Some(2));
+    }
+    Ok(())
 }

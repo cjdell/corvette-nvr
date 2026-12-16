@@ -9,7 +9,7 @@ async fn no_attempt(camera: &TcpListener, wait: Duration) {
     );
 }
 
-// @REQ-ING-006 @REQ-UI-009
+// @REQ-ING-006 @REQ-UI-009 @REQ-INT-006
 #[tokio::test]
 async fn private_during_backoff_and_restart() {
     let root = tempfile::tempdir().expect("root");
@@ -24,6 +24,9 @@ async fn private_during_backoff_and_restart() {
     let admin = client.session().await;
     let viewer = client.sign_in("guest", VIEWER).await;
     let mut api = client.rest().await;
+    api.call("POST", HOLD, "", 401).await;
+    api.call("POST", HOLD, &viewer, 403).await;
+    api.call("POST", HOLD, &admin, 409).await;
     api.call("PUT", HOLD, "", 401).await;
     api.call("PUT", HOLD, &viewer, 403).await;
     api.call("PUT", "lobby/privacy", &admin, 403).await;

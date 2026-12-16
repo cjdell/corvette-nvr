@@ -299,7 +299,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
     let tier = HardwareTier::classify(&caps);
     let profile = RuntimeProfile::for_tier(tier, caps.logical_cores);
 
-    let worker = match pipeline::Cameras::prepare(&core, base, profile) {
+    let mut worker = match pipeline::Cameras::prepare(&core, base, profile) {
         Ok(worker) => worker,
         Err(reason) => {
             let _ = writeln!(err, "Cannot start recording: {reason}");
@@ -348,6 +348,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         },
         None => None,
     };
+    let home = worker.home.take();
     let hooks = worker.hooks();
     let (primary, secondary) = worker.split();
     let cameras = primary.ids();
@@ -375,6 +376,9 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
                 let _ = shutdown_signal().await;
                 sig.cancel();
             });
+        }
+        if let Some(client) = home {
+            listeners.spawn(client.serve());
         }
         if let Some(listener) = restream {
             listeners.spawn(listener.serve());
