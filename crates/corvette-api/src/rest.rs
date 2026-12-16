@@ -1,4 +1,4 @@
-//! Read-only M1 API. No detector event producer exists yet.
+//! Camera-scoped REST handlers. Mutations are mounted separately under Manage.
 use crate::catalog::{Catalog, VERSION};
 use axum::{
     Extension, Json, Router,
@@ -75,4 +75,19 @@ async fn recordings(
     _: Query<NoParams>,
 ) -> Result<Json<Value>, StatusCode> {
     view.recordings(camera).await.map(Json)
+}
+
+pub(crate) async fn privacy(
+    Extension(view): View,
+    Extension(profile): Extension<crate::auth::Profile>,
+    Path(camera): Path<CameraId>,
+    _: Query<NoParams>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    if !crate::ws::same_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    view.set_hold(camera, profile.username, method == axum::http::Method::PUT)
+        .await
 }

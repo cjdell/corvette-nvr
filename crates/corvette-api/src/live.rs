@@ -80,7 +80,8 @@ async fn resource(
     Path((camera, file)): Path<(CameraId, String)>,
     _: Query<NoParams>,
 ) -> Result<Response, StatusCode> {
-    let reader = view.live(&camera)?.poll_hls();
+    let (feed, _lease) = view.live(&camera)?;
+    let reader = feed.poll_hls();
     let window = reader.borrow();
     let (kind, bytes) = if file == "index.m3u8" {
         let text = playlist(&window).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -102,13 +103,17 @@ async fn upgrade(
     Extension(session): Extension<Session>,
     Extension(slots): Extension<Arc<Semaphore>>,
 ) -> Result<Response, StatusCode> {
-    let feed = view.live(&camera)?;
+    let (feed, lease) = view.live(&camera)?;
     let (ws, slot) = ws::checked_socket(ws, &headers, slots, 10_485_760)?;
     let reader = feed.subscribe();
     let cursor = Cursor::join(&reader.borrow());
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _slot = slot;
-        stream(&mut socket, reader, &session, cursor).await;
+        tokio::select! {
+            biased;
+            () = lease.revoked.cancelled() => (),
+            _ = stream(&mut socket, reader, &session, cursor) => (),
+        }
         let _ = ws::write(&mut socket, Message::Close(None)).await;
     }))
 }

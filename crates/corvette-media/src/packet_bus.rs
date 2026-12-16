@@ -58,6 +58,7 @@ pub struct PacketSubscription {
 /// Single-publisher, multi-subscriber zero-copy packet fan-out bus for one camera.
 #[derive(Debug)]
 pub struct PacketBus {
+    revoked: tokio_util::sync::CancellationToken,
     camera_id: CameraId,
     pub(crate) audio: Arc<OnceLock<Aac>>,
     subscribers: Mutex<Vec<std::sync::Weak<SubscriberQueue>>>,
@@ -67,7 +68,14 @@ impl PacketBus {
     /// Creates a new [`PacketBus`] for `camera_id`.
     #[must_use]
     pub fn new(camera_id: CameraId) -> Self {
+        Self::scoped(camera_id, tokio_util::sync::CancellationToken::new())
+    }
+
+    /// Check at publication, not just before the network read: a demuxed frame
+    /// may finish after its generation is revoked.
+    pub fn scoped(camera_id: CameraId, revoked: tokio_util::sync::CancellationToken) -> Self {
         Self {
+            revoked,
             camera_id,
             audio: Arc::default(),
             subscribers: Mutex::new(Vec::new()),
@@ -155,6 +163,9 @@ impl PacketBus {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut report = PublishReport::default();
+        if self.revoked.is_cancelled() {
+            return report;
+        }
 
         subs.retain(|weak| {
             let Some(sub) = weak.upgrade() else {

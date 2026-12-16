@@ -224,6 +224,39 @@ impl HardwareTier {
     }
 }
 
+/// Camera admission precedes the watchdog. Network symptoms never change policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Disabled,
+    Private,
+    Ready,
+}
+
+impl Admission {
+    pub fn resolve(enabled: bool, configured: bool, local: bool) -> Self {
+        if configured || local {
+            Self::Private
+        } else if enabled {
+            Self::Ready
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+// @REQ-ING-006
+#[test]
+fn either_hold_wins_and_clear_does_not_enable_a_disabled_camera() {
+    use Admission::{Disabled, Private, Ready};
+    for enabled in [false, true] {
+        for (configured, local) in [(false, true), (true, true), (true, false)] {
+            assert_eq!(Admission::resolve(enabled, configured, local), Private);
+        }
+    }
+    assert_eq!(Admission::resolve(false, false, false), Disabled);
+    assert_eq!(Admission::resolve(true, false, false), Ready);
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {

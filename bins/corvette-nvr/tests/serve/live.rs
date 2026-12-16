@@ -300,3 +300,6 @@ async fn optional_aac_uses_one_rtsp_session_without_entering_the_video_recorder(
         .await
         .expect("AAC deadline");
 }
+
+#[path = "privacy.rs"]
+mod privacy;

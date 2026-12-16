@@ -1,4 +1,6 @@
 //! One pre-filtered projection per identity. Never store raw configuration or URLs.
+use crate::{Lease, Privacy};
+use axum::http::StatusCode;
 use corvette_config::{EffectiveCameraConfig, HttpsConfig};
 use corvette_domain::CameraId;
 use corvette_media::{StreamHealthSnapshot, StreamStatus, live::Feed};
@@ -30,11 +32,15 @@ struct Camera {
     snapshots: bool,
     fps: u8,
     live: Feed,
-    health: watch::Receiver<Option<Sample>>,
+    health: watch::Sender<Option<Sample>>,
+    privacy: Arc<Privacy>,
 }
 
 impl Camera {
     fn status(&self) -> StreamStatus {
+        if self.privacy.private() {
+            return StreamStatus::Private;
+        }
         self.health
             .borrow()
             .as_ref()
@@ -42,10 +48,11 @@ impl Camera {
     }
 
     fn stats(&self) -> Value {
+        let status = self.status();
         let sample = self.health.borrow();
-        let current = sample.as_ref();
+        let current = sample.as_ref().filter(|_| status != StreamStatus::Private);
         json!({
-            "status": current.map_or(StreamStatus::Offline, |s| s.health.status),
+            "status": status,
             "packets_received": current.map_or(0, |s| s.health.packets_received),
             "packets_dropped": current.map_or(0, |s| s.health.packets_dropped),
             "quality_score": current.map_or(0, |s| s.health.quality_score),
@@ -103,13 +110,14 @@ impl Catalog {
         &mut self,
         https: &HttpsConfig,
         cam: &EffectiveCameraConfig,
+        privacy: Arc<Privacy>,
     ) -> Option<HealthFeed> {
         if let Some(grants) = &https.allowed_cameras
             && !grants.contains(&cam.id)
         {
             return None;
         }
-        let (tx, health) = watch::channel(None);
+        let (tx, _) = watch::channel(None);
         let live = Feed::default();
         self.cameras.insert(
             cam.id.to_string(),
@@ -119,7 +127,8 @@ impl Catalog {
                 snapshots: cam.snapshots.enabled,
                 fps: cam.detect_fps,
                 live: live.clone(),
-                health,
+                health: tx.clone(),
+                privacy,
             }),
         );
         Some(HealthFeed { health: tx, live })
@@ -129,22 +138,47 @@ impl Catalog {
         self.recordings = Some(index);
     }
 
-    pub(crate) fn authorize(&self, id: &CameraId) -> Result<(), axum::http::StatusCode> {
-        self.live(id).map(|_| ())
+    fn camera(&self, id: &CameraId) -> Result<&Arc<Camera>, StatusCode> {
+        self.cameras.get(id.as_str()).ok_or(StatusCode::FORBIDDEN)
     }
 
-    pub(crate) fn live(&self, id: &CameraId) -> Result<&Feed, axum::http::StatusCode> {
-        self.cameras
-            .get(id.as_str())
-            .map(|camera| &camera.live)
-            .ok_or(axum::http::StatusCode::FORBIDDEN)
+    pub(crate) fn authorize(&self, id: &CameraId) -> Result<(), StatusCode> {
+        self.camera(id).map(|_| ())
+    }
+
+    pub(crate) fn live(&self, id: &CameraId) -> Result<(&Feed, Lease), StatusCode> {
+        let camera = self.camera(id)?;
+        let lease = camera
+            .privacy
+            .acquire()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok((&camera.live, lease))
+    }
+
+    pub(crate) async fn set_hold(
+        &self,
+        id: CameraId,
+        user: String,
+        hold: bool,
+    ) -> Result<StatusCode, StatusCode> {
+        let camera = self.camera(&id)?.clone();
+        // A disconnected HTTP client must not leave a half-applied change.
+        tokio::spawn(async move {
+            let result = camera.privacy.set(hold, || {
+                camera.live.purge();
+                camera.health.send_replace(None);
+            }).await;
+            tracing::info!(target:"audit", camera=%id, %user, hold, success=result.is_ok(), "camera_privacy");
+            result
+        }).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        Ok(StatusCode::NO_CONTENT)
     }
 
     pub(crate) async fn recordings(
         &self,
         camera: CameraId,
     ) -> Result<Value, axum::http::StatusCode> {
-        use axum::http::StatusCode;
         self.authorize(&camera)?;
         let Some(db) = self.recordings.clone() else {
             return Ok(json!([]));

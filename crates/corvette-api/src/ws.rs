@@ -17,7 +17,7 @@ use tokio::{
     time::{MissedTickBehavior, interval, timeout},
 };
 
-fn same_origin(headers: &HeaderMap) -> bool {
+pub(crate) fn same_origin(headers: &HeaderMap) -> bool {
     let mut values = headers.get_all(header::ORIGIN).iter();
     let Some(origin) = values.next() else {
         return true; // Non-browser client
@@ -226,6 +226,7 @@ mod tests {
             .register(
                 config.https.as_ref().expect("https"),
                 &config.effective_camera_state(&id).expect("enabled feed"),
+                crate::Privacy::load(std::path::Path::new("."), &id, true, false).expect("gate"),
             )
             .expect("authorized");
         let now = Instant::now();
@@ -318,6 +319,8 @@ mod tests {
                 view.register(
                     https,
                     &config.effective_camera_state(camera).expect("configured"),
+                    crate::Privacy::load(std::path::Path::new("."), camera, true, false)
+                        .expect("gate"),
                 );
             }
             view

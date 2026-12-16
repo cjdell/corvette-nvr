@@ -7,14 +7,14 @@ use tokio::{
 };
 
 pub(super) const PASSWORD: &str = "restream-test-secret";
-struct Viewer {
-    socket: BufReader<TcpStream>,
+pub(super) struct Viewer {
+    pub(super) socket: BufReader<TcpStream>,
     seq: u32,
     session: String,
     auth: String,
 }
 impl Viewer {
-    async fn connect(addr: SocketAddr) -> Self {
+    pub(super) async fn connect(addr: SocketAddr) -> Self {
         Self {
             socket: BufReader::new(TcpStream::connect(addr).await.expect("RTSP connection")),
             seq: 0,
@@ -56,7 +56,7 @@ impl Viewer {
         assert!(!reply.contains(PASSWORD));
         reply
     }
-    async fn play(&mut self, camera: &str, format: &str, transport: &str) -> String {
+    pub(super) async fn play(&mut self, camera: &str, format: &str, transport: &str) -> String {
         let options = self.request("OPTIONS", camera, "", 200).await;
         assert!(options.contains("DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN"));
         let challenge = self.request("DESCRIBE", camera, "", 401).await;
@@ -113,7 +113,7 @@ impl Viewer {
         self.request("PLAY", camera, "", 200).await;
         setup
     }
-    async fn frame(&mut self) -> Vec<u8> {
+    pub(super) async fn frame(&mut self) -> Vec<u8> {
         assert_eq!(self.socket.read_u16().await.expect("channel"), 0x2402);
         let mut payload = vec![0; self.socket.read_u16().await.expect("length") as usize];
         self.socket.read_exact(&mut payload).await.expect("RTP");
