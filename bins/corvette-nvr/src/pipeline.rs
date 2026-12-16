@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 struct Input {
+    privacy: Arc<corvette_api::Privacy>,
     config: RtspIngestConfig,
     audio: bool,
     capacity: usize,
@@ -75,21 +76,23 @@ impl Cameras {
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;
             let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
+            let privacy = corvette_api::Privacy::load(base, &id, cam.enabled, cam.privacy_hold)
+                .map_err(|_| "cannot load camera privacy policy")?;
             let feed = cfg
                 .https
                 .as_ref()
-                .and_then(|https| catalog.register(https, &cam));
+                .and_then(|https| catalog.register(https, &cam, privacy.clone()));
             if cam.enabled {
                 let publisher = cfg
                     .restream
                     .as_ref()
                     .and_then(|service| service.streams.get(&id))
-                    .map(|secret| mounts.register(&id, secret));
+                    .map(|secret| mounts.register(&id, secret, privacy.clone()));
                 let plan = source(&cam, feed.is_some() || publisher.is_some())?;
                 if publisher.is_some() && plan.is_none() {
                     return Err("restream requires a live or active recording source");
                 }
-                plans.push((plan, cam, feed, publisher));
+                plans.push((plan, cam, feed, publisher, privacy));
             }
         }
         // Resolve every source before touching the filesystem. An idle NVR needs no archive.
@@ -103,7 +106,7 @@ impl Cameras {
             catalog.attach_recordings(store.db.clone());
         }
         let mut inputs = BTreeMap::new();
-        for (plan, cam, feed, publisher) in plans {
+        for (plan, cam, feed, publisher, privacy) in plans {
             let input = if let Some(config) = plan {
                 let recording = archive
                     .as_ref()
@@ -119,6 +122,7 @@ impl Cameras {
                     .transpose()
                     .map_err(|_| "cannot recover recording index")?;
                 Some(Input {
+                    privacy,
                     audio: cam
                         .streams
                         .iter()
@@ -192,10 +196,39 @@ fn check_transition(
 
 impl Input {
     async fn run(self, cancel: CancellationToken) -> Result<(), RuntimeError> {
-        if let Some(recording) = &self.recording {
-            recording.finish().await?;
+        loop {
+            let lease = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(()),
+                lease = self.privacy.admitted() => lease,
+            };
+            let result = self.session(&cancel, &lease.revoked).await;
+            if !lease.revoked.is_cancelled() {
+                return result;
+            }
+            // A policy stop is not a failed stream. Park here, outside the retry loop.
         }
-        let bus = Arc::new(PacketBus::new(self.config.camera_id.clone()));
+    }
+
+    async fn finalize(&self) -> Result<(), RuntimeError> {
+        if let Some(recording) = &self.recording {
+            let result = recording.finish().await;
+            self.privacy.recording_finalized(result.is_ok());
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn session(
+        &self,
+        cancel: &CancellationToken,
+        revoked: &CancellationToken,
+    ) -> Result<(), RuntimeError> {
+        self.finalize().await?;
+        let bus = Arc::new(PacketBus::scoped(
+            self.config.camera_id.clone(),
+            revoked.clone(),
+        ));
         let sub = bus
             .subscribe_video(self.capacity)
             .map_err(|_| stream_error())?;
@@ -208,12 +241,16 @@ impl Input {
             publisher.set_source(Some(bus.clone()));
         }
         let mut session = JoinSet::new();
-        session.spawn(run_rtsp_ingest(
-            self.config.clone(),
-            bus,
-            cancel.child_token(),
-        ));
-        let result = self.pump(&mut session, &sub, &cancel).await;
+        let ingest = run_rtsp_ingest(self.config.clone(), bus, cancel.child_token());
+        let stop = revoked.clone();
+        session.spawn(async move {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => Ok(corvette_media::IngestStats::default()),
+                result = ingest => result,
+            }
+        });
+        let result = self.pump(&mut session, &sub, cancel, revoked).await;
         if let Some(publisher) = &self.publisher {
             publisher.set_source(None);
         }
@@ -223,11 +260,9 @@ impl Input {
         }
         // Stop the producer before draining; DESCRIBE/SETUP may still be pending.
         session.shutdown().await;
-        self.drain(&sub).await?;
-        if let Some(recording) = &self.recording {
-            recording.finish().await?;
-        }
-        result
+        let drained = self.drain(&sub).await;
+        self.finalize().await?;
+        drained.and(result)
     }
 
     async fn drain(&self, sub: &PacketSubscription) -> Result<(), RuntimeError> {
@@ -259,6 +294,7 @@ impl Input {
         session: &mut JoinSet<Result<corvette_media::IngestStats, corvette_media::MediaError>>,
         sub: &PacketSubscription,
         cancel: &CancellationToken,
+        revoked: &CancellationToken,
     ) -> Result<(), RuntimeError> {
         let mut health = StreamWatchdog::new(
             self.config.camera_id.clone(),
@@ -272,6 +308,8 @@ impl Input {
         let mut retention = tokio::time::interval(Duration::from_secs(60));
         loop {
             tokio::select! {
+                biased;
+                () = revoked.cancelled() => return Ok(()),
                 () = cancel.cancelled() => return Ok(()),
                 _ = session.join_next() => return Err(stream_error()),
                 packet = sub.recv() => {
@@ -420,7 +458,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let result = tokio::time::timeout(
             Duration::from_secs(12),
-            input.pump(&mut session, &sub, &cancel),
+            input.pump(&mut session, &sub, &cancel, &CancellationToken::new()),
         )
         .await
         .expect("watchdog deadline");

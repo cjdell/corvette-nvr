@@ -57,6 +57,17 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
                     require_session,
                 )),
         )
+        .merge(
+            Router::new()
+                .route(
+                    "/api/{camera}/privacy",
+                    axum::routing::put(crate::rest::privacy).delete(crate::rest::privacy),
+                )
+                .route_layer(middleware::from_fn_with_state(
+                    (auth.clone(), Policy::Manage),
+                    require_session,
+                )),
+        )
         .fallback(
             axum::routing::any(|| async { StatusCode::NOT_FOUND }).layer(
                 middleware::from_fn_with_state((auth.clone(), Policy::Manage), require_session),

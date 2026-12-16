@@ -9,6 +9,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+futures-util.workspace = true
+tokio-util.workspace = true
 rtsp-types.workspace = true
 socket2.workspace = true
 subtle.workspace = true

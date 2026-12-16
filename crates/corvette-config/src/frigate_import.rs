@@ -347,6 +347,7 @@ fn convert_camera(
 
     CameraConfig {
         enabled: raw_cam.enabled,
+        privacy_hold: false,
         streams: Vec::new(),
         ffmpeg: raw_cam.ffmpeg,
         detect_fps: raw_cam.detect.and_then(|d| d.fps),

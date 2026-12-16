@@ -11,6 +11,8 @@ use crate::MediaError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamStatus {
+    /// Explicit operator policy, never inferred from transport health.
+    Private,
     /// Stream is delivering packets within latency and quality budgets.
     Online,
     /// Stream is active but experiencing packet drops or recent reconnects.

@@ -75,12 +75,31 @@ fn file_bytes(window: &Window, file: &str) -> Option<Bytes> {
         .find(|i| i.epoch == id)
         .map(|i| i.bytes.clone())
 }
+// A stalled HTTP stream must not retain a lease and block a hold. Check the
+// original generation again each time the transport asks for another chunk.
+fn hls_body(bytes: Bytes, revoked: tokio_util::sync::CancellationToken) -> axum::body::Body {
+    axum::body::Body::from_stream(futures_util::stream::try_unfold(
+        (bytes, revoked),
+        |(mut bytes, revoked)| async move {
+            if revoked.is_cancelled() {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            let chunk = bytes.split_to(bytes.len().min(16_384));
+            Ok(Some((chunk, (bytes, revoked))))
+        },
+    ))
+}
+
 async fn resource(
     Extension(view): Extension<Arc<Catalog>>,
     Path((camera, file)): Path<(CameraId, String)>,
     _: Query<NoParams>,
 ) -> Result<Response, StatusCode> {
-    let reader = view.live(&camera)?.poll_hls();
+    let (feed, lease) = view.live(&camera)?;
+    let reader = feed.poll_hls();
     let window = reader.borrow();
     let (kind, bytes) = if file == "index.m3u8" {
         let text = playlist(&window).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -91,7 +110,11 @@ async fn resource(
             file_bytes(&window, &file).ok_or(StatusCode::NOT_FOUND)?,
         )
     };
-    Ok(([(header::CONTENT_TYPE, kind)], bytes).into_response())
+    Ok((
+        [(header::CONTENT_TYPE, kind)],
+        hls_body(bytes, lease.revoked),
+    )
+        .into_response())
 }
 async fn upgrade(
     ws: WebSocketUpgrade,
@@ -102,14 +125,19 @@ async fn upgrade(
     Extension(session): Extension<Session>,
     Extension(slots): Extension<Arc<Semaphore>>,
 ) -> Result<Response, StatusCode> {
-    let feed = view.live(&camera)?;
+    let (feed, lease) = view.live(&camera)?;
     let (ws, slot) = ws::checked_socket(ws, &headers, slots, 10_485_760)?;
     let reader = feed.subscribe();
     let cursor = Cursor::join(&reader.borrow());
     Ok(ws.on_upgrade(move |mut socket| async move {
         let _slot = slot;
-        stream(&mut socket, reader, &session, cursor).await;
+        tokio::select! {
+            biased;
+            () = lease.revoked.cancelled() => (),
+            _ = stream(&mut socket, reader, &session, cursor) => (),
+        }
         let _ = ws::write(&mut socket, Message::Close(None)).await;
+        drop(lease);
     }))
 }
 
@@ -185,6 +213,21 @@ mod tests {
         EncodedPacket, MediaCodec, PacketBus, StreamDescriptor, VideoDimensions, VideoStream,
         live::Feed,
     };
+
+    // @REQ-ING-006
+    #[tokio::test]
+    async fn revoked_hls_response_cannot_continue_after_a_stalled_read() {
+        use futures_util::StreamExt;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let bytes = Bytes::from(vec![1; 65536]);
+        let mut body = hls_body(bytes.clone(), stop.clone()).into_data_stream();
+        let first = body.next().await.expect("first chunk").expect("admitted");
+        assert!(!first.is_empty() && first.len() < bytes.len());
+        stop.cancel();
+        assert!(body.next().await.expect("interrupted").is_err());
+        let pending = hls_body(bytes, stop);
+        assert!(axum::body::to_bytes(pending, 65536).await.is_err());
+    }
 
     // @REQ-STR-002 @REQ-STR-001
     #[tokio::test]

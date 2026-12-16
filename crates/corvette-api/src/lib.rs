@@ -3,6 +3,8 @@ mod accounts;
 mod auth;
 mod catalog;
 mod favorites;
+mod privacy;
+pub use privacy::{Lease, Privacy};
 mod rest;
 pub mod restream;
 pub use catalog::{Catalog, HealthFeed};

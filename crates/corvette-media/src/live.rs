@@ -134,6 +134,11 @@ impl Feed {
             w.history.clear();
         });
     }
+    /// Revoke old URLs without reusing their sequence or initialization numbers.
+    pub fn purge(&self) {
+        self.hls.send_replace(None);
+        self.idle();
+    }
     pub fn disconnect(&self) {
         self.window.send_modify(|w| w.current = None);
     }

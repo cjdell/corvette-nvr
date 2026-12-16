@@ -238,6 +238,39 @@ producer in M1. The server closes malformed, duplicate, unknown or unauthorized
 subscriptions, lagging review consumers and revoked sessions. Limits: 32 sockets,
 4 KiB inbound messages, two seconds per write. No camera commands are accepted.
 
+## Local camera privacy
+
+A hold stops **Corvette**, not the camera or any other recorder. It never changes
+the device's privacy setting. A dropped connection, blank frame or stalled
+stream is not a privacy signal. There is no Home Assistant binding yet.
+
+- For an independent startup hold, set `privacy_hold: true` directly under
+  `cameras.<id>` in `config.yml` and restart. Default: `false`. This also works
+  without HTTPS. A profile or API clear cannot override this hold.
+- For an immediate local hold, send **`PUT /api/{camera}/privacy`** using the
+  HTTPS admin session, no body or query. **`DELETE`** on the same path clears
+  only this local hold. Both are idempotent. Missing sessions get 401; viewers,
+  unknown cameras and cameras outside the admin grant get 403. Changes are
+  audited with account, camera, requested hold and result, never credentials.
+- HTTP 204 on a hold means new media is blocked, the worker and active viewers
+  have stopped, pre-hold recording is finalised and the live window is purged.
+  Already delivered media cannot be recalled. Existing recordings retain their
+  normal access and retention policies. A clear allows one new session only
+  when enabled and otherwise unheld; playback waits for a new keyframe.
+- Check `status` in `/api/stats`, `camera_activity` or `{camera}/record/status`
+  for `private` instead of `offline`. These are scoped to the account's grants.
+  The current dashboard has no management controls and may show reconnecting.
+
+**Persistence:** keep the configuration directory private, persistent and
+writable by the service for API changes. Use one running instance per directory.
+Preserve its hidden `.corvette-private-<id>` directories when migrating or
+restoring. Their presence is the local hold, even if the camera was removed
+and later reused. Do not rename the camera or edit markers to clear a hold.
+An invalid marker prevents startup. A failed write or finalisation returns 503;
+a failed hold still blocks this running process. Do not rely on persistence
+after an error: set the configuration hold before restarting and resolve the
+storage problem.
+
 ## Authenticated live video
 
 Enable HTTPS, sign in, and use a camera granted to that account. An active

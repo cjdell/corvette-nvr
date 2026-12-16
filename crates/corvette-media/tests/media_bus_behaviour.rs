@@ -157,3 +157,22 @@ fn stream_watchdog_tracks_online_degraded_stalled_offline_and_recovery() {
     assert_eq!(snap80.quality_score, 80);
     assert_eq!(snap80.status, StreamStatus::Online);
 }
+
+// @REQ-ING-006
+#[test]
+#[allow(clippy::expect_used)]
+fn revoked_generation_rejects_late_packets_even_after_a_new_bus_starts() {
+    let cam = CameraId::new("door").expect("camera");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let bus = PacketBus::scoped(cam.clone(), stop.clone());
+    let sub = bus.subscribe_video(2).expect("video");
+    assert_eq!(bus.publish(sample_packet(&cam, 0)).delivered, 1);
+    stop.cancel();
+    let fresh = PacketBus::new(cam.clone());
+    let live = fresh.subscribe_live(false).expect("live");
+    assert_eq!(fresh.publish(sample_packet(&cam, 30)).delivered, 1);
+    assert_eq!(bus.publish(sample_packet(&cam, 1)).delivered, 0);
+    assert_eq!(sub.try_recv().expect("prior packet").pts_us, 0);
+    assert!(sub.try_recv().is_none());
+    assert_eq!(live.try_recv().expect("fresh").pts_us, 30);
+}

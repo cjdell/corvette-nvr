@@ -26,6 +26,18 @@ Planning snapshot: 2026-12-16, after `4c1cb5b` and the addition of #116 and #117
 
 **Planning [PR #118](https://github.com/luizbon/corvette-nvr/pull/118)** references #116 (REQ-ING-006) and #117 (REQ-INT-006). The [PR record](https://github.com/luizbon/corvette-nvr/pull/118) tracks gate results and merge status. This defines requirements and updates traceability assertions, not runtime behaviour. Neither issue closes on planning.
 
+**PR 13 — [#119: Local camera privacy and safe resume](https://github.com/luizbon/corvette-nvr/pull/119)**
+
+- Resolves [#116](https://github.com/luizbon/corvette-nvr/issues/116) (REQ-ING-006);
+  follows up #39 and #26. [Operator contract](../README.md#local-camera-privacy).
+- [Two-camera binary tests](../bins/corvette-nvr/tests/serve/privacy.rs) cover
+  authenticated holds, restart/backoff, ACLs, recording finalisation, RTSP/MSE
+  revocation, HLS eviction, sibling continuity and a single IDR-aligned resume.
+  [Lease tests](../crates/corvette-api/src/privacy.rs) cover independent holds,
+  disabled cameras and storage errors. No real privacy switch or source is changed.
+- [Tested SHA, gate results and merge record](https://github.com/luizbon/corvette-nvr/pull/119)
+  and [CI](https://github.com/luizbon/corvette-nvr/pull/119/checks). #117 remains M3.
+
 ## M1: delivery order
 
 **PR 1 — [#104: RTSP frame metadata](https://github.com/luizbon/corvette-nvr/pull/104)**

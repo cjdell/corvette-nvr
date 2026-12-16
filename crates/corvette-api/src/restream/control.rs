@@ -96,6 +96,7 @@ fn sdp(video: &VideoStream) -> Option<String> {
 
 #[derive(Clone)]
 struct Source {
+    lease: crate::Lease,
     epoch: watch::Receiver<Option<Arc<PacketBus>>>,
     video: Arc<VideoStream>,
 }
@@ -104,11 +105,17 @@ impl Source {
         epoch.borrow().as_ref()?.subscribe_video(8).ok()
     }
     async fn describe(mount: &Mount) -> Option<Self> {
+        let lease = mount.privacy.acquire()?;
         let mut epoch = mount.source.clone();
         epoch.mark_unchanged();
         let sub = Self::subscribe(&epoch)?;
-        let pkt = timeout(DEADLINE, sub.recv()).await.ok()??;
+        let pkt = tokio::select! {
+            biased;
+            () = lease.revoked.cancelled() => return None,
+            pkt = timeout(DEADLINE, sub.recv()) => pkt.ok()??,
+        };
         Some(Self {
+            lease,
             epoch,
             video: pkt.video.clone()?,
         })
@@ -210,17 +217,32 @@ pub(super) async fn client(socket: TcpStream, peer: IpAddr, mounts: Arc<Mounts>)
         ..Session::default()
     };
     while !session.closed && !session.playing {
-        let req = timeout(DEADLINE, reader.request()).await??;
+        let read = timeout(DEADLINE, reader.request());
+        let req = if let Some(source) = &session.source {
+            tokio::select! {
+                biased;
+                () = source.lease.revoked.cancelled() => return Ok(()),
+                req = read => req??,
+            }
+        } else {
+            read.await??
+        };
         session.reply(&req, &mut out, peer).await?;
     }
     if session.closed {
         return Ok(());
     }
-    let Source { mut epoch, video } = session.source.as_ref().ok_or(InvalidData)?.clone();
+    let Source {
+        mut epoch,
+        video,
+        lease,
+    } = session.source.as_ref().ok_or(InvalidData)?.clone();
     let sub = Source::subscribe(&epoch).ok_or(InvalidData)?;
     let mut started = false;
     while !session.closed {
         tokio::select! {
+            biased;
+            () = lease.revoked.cancelled() => break,
             _ = epoch.changed() => break,
             req = reader.request() => session.reply(&req?, &mut out, peer).await?,
             pkt = sub.recv() => {
@@ -230,7 +252,11 @@ pub(super) async fn client(socket: TcpStream, peer: IpAddr, mounts: Arc<Mounts>)
                 started |= pkt.is_keyframe;
                 if started {
                     let sender = session.sender.as_mut().ok_or(InvalidData)?;
-                    timeout(DEADLINE, sender.send(&mut out, &pkt)).await??;
+                    tokio::select! {
+                        biased;
+                        () = lease.revoked.cancelled() => break,
+                        sent = timeout(DEADLINE, sender.send(&mut out, &pkt)) => sent??,
+                    }
                 }
             }
         }
@@ -250,9 +276,11 @@ mod tests {
         let mut mounts = Mounts::default();
         let mut sources = Vec::new();
         for id in ["door", "yard"] {
+            let name = CameraId::new(id).expect("camera");
             sources.push(mounts.register(
-                &CameraId::new(id).expect("camera"),
+                &name,
                 &SecretValue::new(format!("{id}-service-secret")).expect("password"),
+                crate::Privacy::load(std::path::Path::new("."), &name, true, false).expect("gate"),
             ));
         }
         let mut session = Session {

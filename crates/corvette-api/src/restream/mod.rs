@@ -20,19 +20,26 @@ impl Publisher {
     }
 }
 struct Mount {
+    privacy: Arc<crate::Privacy>,
     credential: DigestId,
     source: watch::Receiver<Option<Arc<PacketBus>>>,
 }
 #[derive(Default)]
 pub struct Mounts(BTreeMap<String, Mount>);
 impl Mounts {
-    pub fn register(&mut self, id: &CameraId, secret: &SecretValue) -> Publisher {
+    pub fn register(
+        &mut self,
+        id: &CameraId,
+        secret: &SecretValue,
+        privacy: Arc<crate::Privacy>,
+    ) -> Publisher {
         let plain = Zeroizing::new(format!("{id}:{}", secret.expose_secret()));
         let encoded = Zeroizing::new(STANDARD.encode(plain.as_bytes()));
         let (tx, source) = watch::channel(None);
         self.0.insert(
             id.to_string(),
             Mount {
+                privacy,
                 credential: digest(&encoded),
                 source,
             },
