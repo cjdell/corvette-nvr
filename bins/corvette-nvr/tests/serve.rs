@@ -41,7 +41,15 @@ impl Server {
                 .expect("start NVR"),
         ))
     }
-    async fn stop(mut self, signal: Signal, success: bool) -> String {
+    async fn stop(self, signal: Signal, success: bool) -> String {
+        self.stop_with_log(signal, success, String::new).await
+    }
+    async fn stop_with_log(
+        mut self,
+        signal: Signal,
+        success: bool,
+        captured: impl FnOnce() -> String,
+    ) -> String {
         let child = self.0.as_mut().expect("child");
         kill_process(Pid::from_child(child), signal).expect("send signal");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -56,7 +64,8 @@ impl Server {
             .wait_with_output()
             .expect("logs");
         let log = format!(
-            "{}{}",
+            "{}{}{}",
+            captured(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -247,3 +256,6 @@ mod https;
 
 #[path = "serve/restream.rs"]
 mod restream;
+
+#[path = "serve/enrichments.rs"]
+mod enrichments;

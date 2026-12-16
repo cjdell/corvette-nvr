@@ -87,6 +87,10 @@ async fn viewer_access() {
     rest.get("door/recordings?camera=yard", &viewer, 400).await;
     deny_management(&mut rest, &viewer).await;
     rest.call("POST", "media/sync", &admin, 404).await;
+    for route in ["faces", "lpr", "whisper", "clip", "genai", "models"] {
+        rest.get(route, &admin, 404).await;
+        rest.call("POST", route, &admin, 404).await;
+    }
     assert!(matches!(
         client.upgrade(&viewer, ORIGIN, "/ws?camera=yard").await,
         Err(403)
@@ -151,7 +155,7 @@ async fn viewer_access() {
     server.stop(Signal::TERM, true).await;
 }
 
-// @REQ-SEC-006 @REQ-SEC-003 @REQ-INT-002
+// @REQ-SEC-006 @REQ-SEC-003 @REQ-INT-002 @REQ-FND-004
 #[tokio::test]
 async fn viewer_is_scoped_across_http2_ws_and_acl_restart() {
     timeout(Duration::from_secs(20), viewer_access())

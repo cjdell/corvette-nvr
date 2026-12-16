@@ -236,7 +236,24 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [PR record](https://github.com/luizbon/corvette-nvr/pull/114) and
   [checks](https://github.com/luizbon/corvette-nvr/pull/114/checks) track
   merge status, independent decoding, CRAP, mutation and deduplication results.
-  The wider memory and subsystem lifecycle target (#19) remains separate.
+  Merged as `1b9a120`; #44 closed. See PR 12 for the memory target.
+
+**PR 12 — [#115: Lazy model residency and memory gates](https://github.com/luizbon/corvette-nvr/pull/115)**
+
+- [#19](https://github.com/luizbon/corvette-nvr/issues/19) (REQ-FND-004):
+  [binary tests](../bins/corvette-nvr/tests/serve/enrichments.rs) toggle a
+  local SafeTensors pair with SIGHUP, reject incomplete pairs and mixed
+  changes, and measure release on disable. [Loader tests](../bins/corvette-nvr/src/enrichments.rs)
+  cover exact payloads, limits and confinement. Authenticated requests to
+  disabled enrichment endpoints return 404.
+- [Four-camera gate](../bins/corvette-nvr/tests/serve/recording_gate.rs):
+  zero loaded weights and **every** release RSS sample below 50,000,000 bytes
+  both recording alone and with active/stalled RTSP clients. The enabled
+  48 MiB reload trial is a separate, intentionally larger workload.
+- [Configuration and limits](../README.md#optional-face-model-loading).
+  [PR record and gate evidence](https://github.com/luizbon/corvette-nvr/pull/115)
+  track merge status, CRAP, mutation and duplicate review alongside
+  [CI results](https://github.com/luizbon/corvette-nvr/pull/115/checks).
 
 ### 1. Prove a recording from the binary
 
@@ -266,7 +283,7 @@ Start security work after the recording pipeline PRs merge. Live delivery depend
 
 For [#19](https://github.com/luizbon/corvette-nvr/issues/19), begin measuring with PR 3 and repeat after live view. Run a release binary against four repeatable sources in a separate fixture process. Record host, bitrate, GOP interval, buffer limits, warm-up, steady-state RSS and peak RSS. Require **under 50 MB steady-state RSS** with enrichments off, no disabled model allocations or routes and no recording gaps. Run a separate slow-viewer stress case. Automate the regression budget in #20.
 
-The second acceptance criterion of #19 needs hot reload (#33) and real face loading (#73, #76). Test lazy activation when the loader exists, but keep the real-model criterion open or explicitly split it with maintainer approval. Likewise, publish watchdog status to WebSockets in #90 and verify MQTT delivery when #89 lands.
+PR 12 isolates the #19 reload and weight-lifecycle requirement from general config diffs (#33), queued enrichment jobs (#73) and face inference/library management (#76). Exercise actual weights separately from deterministic offline CI fixtures. Likewise, publish watchdog status to WebSockets in #90 and verify MQTT delivery when #89 lands.
 
 ## After M1
 

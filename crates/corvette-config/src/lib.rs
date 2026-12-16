@@ -129,9 +129,18 @@ pub struct RestreamConfig {
     pub streams: BTreeMap<CameraId, corvette_security::SecretValue>,
 }
 
+/// Local face model residency. Disabled unless explicitly requested.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FaceRecognitionConfig {
+    pub enabled: bool,
+}
+
 /// Top-level Corvette NVR configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CorvetteConfig {
+    #[serde(default)]
+    pub face_recognition: FaceRecognitionConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restream: Option<RestreamConfig>,
     /// Omit for recording without an API socket.

@@ -1,5 +1,5 @@
 //! Release-only workload, separate from the NVR process and its memory budget.
-use super::{Server, listener, recorded_payload, rtsp};
+use super::{Server, listener, recorded_payload, restream, rtsp};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use corvette_domain::CameraId;
 use corvette_storage::StorageDb;
@@ -126,7 +126,7 @@ fn verify_camera(db: &StorageDb, root: &Path, camera: usize, seconds: u32) {
     println!("{id}: {ordinal} frames in {} segments", rows.len());
 }
 
-fn rss(system: &mut System, pid: Pid) -> u64 {
+pub(super) fn rss(system: &mut System, pid: Pid) -> u64 {
     let refreshed = system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
@@ -136,7 +136,8 @@ fn rss(system: &mut System, pid: Pid) -> u64 {
     system.process(pid).expect("NVR").memory()
 }
 
-async fn trial(seconds: u32) {
+async fn trial(seconds: u32, viewers: bool) {
+    println!("four cameras, RTSP viewer stress: {viewers}");
     let dir = tempfile::tempdir().expect("archive");
     let config = dir.path().join("config.yml");
     let mut yaml = String::from(
@@ -151,8 +152,20 @@ async fn trial(seconds: u32) {
         ));
         sources.spawn(stream(socket, camera, seconds));
     }
+    let addr = if viewers {
+        let addr = restream::local_addr().await;
+        yaml.push_str(&format!(
+            "restream: {{port: {}, streams: {{cam1: {}}}}}\n",
+            addr.port(),
+            restream::PASSWORD
+        ));
+        Some(addr)
+    } else {
+        None
+    };
     fs::write(&config, yaml).expect("yaml");
     let server = Server::start(&config);
+    let clients = addr.map(|addr| tokio::spawn(restream::exercise_viewers(addr)));
     let pid = Pid::from_u32(server.0.as_ref().expect("child").id());
     let mut system = System::new().expect("process sampler");
     let mut samples = Vec::new();
@@ -174,9 +187,14 @@ async fn trial(seconds: u32) {
             },
         }
     }
+    if let Some(clients) = clients {
+        assert!(clients.is_finished(), "viewer stalled");
+        clients.await.expect("viewer exercise");
+    }
     let stop = Instant::now();
     let log = server.stop(Signal::TERM, true).await;
     println!("shutdown {:?}", stop.elapsed());
+    assert!(log.contains("resident face weights: 0 bytes"), "{log}");
     assert!(log.contains("4 cameras, 2 restarts"), "{log}");
     let root = dir.path().join("recordings");
     let db = StorageDb::open(&root.join("index.sqlite")).expect("db");
@@ -207,7 +225,19 @@ async fn four_camera_recording_gate() {
     let seconds =
         std::env::var("CORVETTE_SOAK_SECONDS").map_or(60, |s| s.parse::<u32>().expect("seconds"));
     assert!((60..=3600).contains(&seconds) && seconds.is_multiple_of(10));
-    timeout(Duration::from_secs(u64::from(seconds) + 30), trial(seconds))
+    timeout(
+        Duration::from_secs(u64::from(seconds) + 30),
+        trial(seconds, false),
+    )
+    .await
+    .expect("recording deadline");
+}
+
+// @REQ-FND-004
+#[tokio::test]
+#[ignore = "release-mode slow viewer load via just recording-gate"]
+async fn four_camera_viewer_gate() {
+    timeout(Duration::from_secs(90), trial(60, true))
         .await
-        .expect("recording deadline");
+        .expect("viewer deadline");
 }
