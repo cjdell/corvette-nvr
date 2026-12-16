@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod analysis;
 mod enrichments;
 mod pipeline;
 mod recording;
@@ -32,6 +33,10 @@ where
     let argv: Vec<String> = args.into_iter().collect();
     match argv.first().map(String::as_str) {
         Some("version") => cmd_version(out),
+        Some("motion-check") => {
+            analysis::diagnostic(out);
+            ExitCode::SUCCESS
+        }
         Some("hardware-info") => cmd_hardware_info(out),
         Some("print-schema") => cmd_print_schema(out),
         Some("verify-requirements") => cmd_verify_requirements(&argv[1..], out, err),
@@ -290,7 +295,11 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         let _ = writeln!(err, "Cannot load face weights");
         return ExitCode::FAILURE;
     }
-    let worker = match pipeline::Cameras::prepare(&core, base) {
+    let caps = probe_host_capabilities();
+    let tier = HardwareTier::classify(&caps);
+    let profile = RuntimeProfile::for_tier(tier, caps.logical_cores);
+
+    let worker = match pipeline::Cameras::prepare(&core, base, profile) {
         Ok(worker) => worker,
         Err(reason) => {
             let _ = writeln!(err, "Cannot start recording: {reason}");
@@ -299,10 +308,6 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
     };
 
     init_tracing("info");
-    let caps = probe_host_capabilities();
-    let tier = HardwareTier::classify(&caps);
-    let profile = RuntimeProfile::for_tier(tier, caps.logical_cores);
-
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(profile.worker_threads)
         .enable_all()
@@ -406,7 +411,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
 fn print_usage<W: Write>(err: &mut W) -> ExitCode {
     let _ = writeln!(
         err,
-        "Usage: corvette-nvr <version|hardware-info|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|init-viewer <path> <username>|serve <path>>"
+        "Usage: corvette-nvr <version|hardware-info|motion-check|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|init-viewer <path> <username>|serve <path>>"
     );
     ExitCode::FAILURE
 }
@@ -449,6 +454,16 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&out).contains("corvette-nvr"));
 
+        let mut diagnostic = Vec::new();
+        assert_eq!(
+            run(["motion-check".to_owned()], &mut diagnostic, &mut err),
+            ExitCode::SUCCESS
+        );
+        let report = String::from_utf8_lossy(&diagnostic);
+        for backend in ["baseline", "native"] {
+            assert!(report.contains(&format!("{backend}: [Rect {{ left: 12, top: 8, right: 19, bottom: 15 }}] inter_decode=false/true/false")));
+        }
+        assert!(report.contains("lanes=1\n"));
         let mut hw_out = Vec::new();
         assert_eq!(
             run(["hardware-info".to_owned()], &mut hw_out, &mut err),

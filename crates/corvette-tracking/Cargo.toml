@@ -1,0 +1,21 @@
+[package]
+name = "corvette-tracking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fearless_simd.workspace = true
+schemars.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "motion"
+harness = false

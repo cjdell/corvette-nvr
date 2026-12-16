@@ -29,6 +29,9 @@ fn stream_fps(frames: u64, pts_us: i64) -> f64 {
 #[derive(Clone, Copy, Default)]
 pub struct DecodeStats {
     pub frames: u64,
+    pub skipped: u64,
+    pub samples: u64,
+    pub motion: u64,
     pub errors: u64,
     pub dropped: u64,
 }
@@ -66,6 +69,7 @@ impl Camera {
             .map(|d| *d.borrow())
             .unwrap_or_default();
         json!({
+            "eco_skipped":decode.skipped,"motion_samples":decode.samples,"motion_frames":decode.motion,
             "decoded_frames":decode.frames, "decode_errors":decode.errors, "decode_dropped":decode.dropped,
             "status": status,
             "packets_received": current.map_or(0, |s| s.health.packets_received),

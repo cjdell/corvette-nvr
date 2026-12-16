@@ -304,7 +304,7 @@ async fn optional_aac_uses_one_rtsp_session_without_entering_the_video_recorder(
 #[path = "privacy.rs"]
 mod privacy;
 
-// @REQ-ING-003 @REQ-ING-006 @REQ-STR-001
+// @REQ-ING-003 @REQ-ING-006 @REQ-STR-001 @REQ-ING-002 @REQ-MOT-001
 #[tokio::test]
 async fn cpu_decode_requires_opt_in_and_is_independent_of_recording() {
     timeout(Duration::from_secs(15), async {
@@ -350,10 +350,14 @@ async fn decode_source(roles: &str) {
     } else {
         None
     };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let stats = rest.get("stats", &cookie, 200).await;
         let door = &stats["cameras"]["door"];
-        if door["decoded_frames"] == 2 {
+        assert!(tokio::time::Instant::now() < deadline, "idle: {door}");
+        if door["eco_skipped"] == 1 {
+            assert_eq!(door["decoded_frames"], 1);
+            assert_eq!(door["motion_frames"], 0);
             assert_eq!(door["status"], "online");
             assert_eq!(door["decode_errors"], 0);
             break;
@@ -361,9 +365,42 @@ async fn decode_source(roles: &str) {
         sleep(Duration::from_millis(15)).await;
     }
     drop(secondary);
-    rtsp::send_units(&mut active, &rtsp::AVC[2..6], 3).await;
+    // libx264 constrained baseline, same SPS/PPS, 8x8 white square appears on IDR.
+    let burst = [
+        (
+            2,
+            "ZYiCP/x8AHFRQABBD/A4ABwAAQHwAIZdwcAA6AAIDxHw//yEgrrw",
+            true,
+        ),
+        (3, "QZo4I5Y=", true),
+    ];
+    rtsp::send_units(&mut active, &burst, 3).await;
+    if roles != "record" {
+        loop {
+            let stats = rest.get("stats", &cookie, 200).await;
+            let door = &stats["cameras"]["door"];
+            assert!(tokio::time::Instant::now() < deadline, "burst: {door}");
+            if door["decoded_frames"] == 3 {
+                assert_eq!(door["motion_frames"], 1);
+                assert_eq!(door["motion_samples"], 3);
+                assert_eq!(door["eco_skipped"], 1);
+                break;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+    }
+    rtsp::send_units(&mut active, &rtsp::AVC[4..6], 5).await;
     if roles != "detect" {
-        recorded(&root.path().join("recordings"), "door", 1).await;
+        let dir = root.path().join("recordings");
+        recorded(&dir, "door", 1).await;
+        let cam = CameraId::new("door").expect("id");
+        let db = StorageDb::open(&dir.join("index.sqlite")).expect("index");
+        let rows = db.list_segments_for_camera(&cam).expect("segments");
+        let media = recorded_payload(&dir, &cam, &rows[0]);
+        // The first P picture was skipped for analysis, never for recording.
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let p = STANDARD.decode(rtsp::AVC[1].1).expect("fixture");
+        assert!(media.windows(p.len()).any(|w| w == p));
     } else {
         assert!(!root.path().join("recordings").exists());
         rest.get(INDEX, &cookie, 503).await;
@@ -376,6 +413,8 @@ async fn decode_source(roles: &str) {
     rest.call("PUT", "door/privacy", &cookie, 204).await;
     let stats = rest.get("stats", &cookie, 200).await;
     assert_eq!(stats["cameras"]["door"]["decoded_frames"], 0);
+    assert_eq!(stats["cameras"]["door"]["eco_skipped"], 0);
+    assert_eq!(stats["cameras"]["door"]["motion_frames"], 0);
     assert_eq!(stats["cameras"]["door"]["status"], "private");
     server.stop(Signal::TERM, true).await;
 }

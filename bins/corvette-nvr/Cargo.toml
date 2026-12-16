@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+corvette-tracking.workspace = true
 memmap2.workspace = true
 safetensors.workspace = true
 zeroize.workspace = true

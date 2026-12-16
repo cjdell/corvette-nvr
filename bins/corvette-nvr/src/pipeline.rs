@@ -1,4 +1,5 @@
 //! Application wiring: one recorder subscription per effective recording source.
+use crate::analysis::Plan;
 use crate::recording::{Archive, Recording};
 use corvette_api::DecodeStats;
 use corvette_api::restream::{Mounts, Publisher};
@@ -22,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 struct Input {
     privacy: Arc<corvette_api::Privacy>,
     config: RtspIngestConfig,
-    decode: Option<watch::Sender<DecodeStats>>,
+    decode: Option<Plan>,
     audio: bool,
     capacity: usize,
     recording: Option<Recording>,
@@ -101,7 +102,11 @@ fn endpoint(
 }
 
 impl Cameras {
-    pub(crate) fn prepare(cfg: &CorvetteConfig, base: &Path) -> Result<Self, &'static str> {
+    pub(crate) fn prepare(
+        cfg: &CorvetteConfig,
+        base: &Path,
+        profile: corvette_runtime::RuntimeProfile,
+    ) -> Result<Self, &'static str> {
         let mut catalog = corvette_api::Catalog::default();
         let mut mounts = Mounts::default();
         let mut plans = Vec::new();
@@ -140,11 +145,14 @@ impl Cameras {
         }
         let mut inputs = BTreeMap::new();
         let mut secondary = BTreeMap::new();
+        let slots = Arc::new(tokio::sync::Semaphore::new(profile.max_concurrent_decodes));
         for (plan, cam, feed, publisher, privacy, detection) in plans {
             let mut decode = detection.as_ref().map(|_| {
-                feed.as_ref()
+                let stats = feed
+                    .as_ref()
                     .and_then(|f| f.decode.clone())
-                    .unwrap_or_else(|| watch::channel(DecodeStats::default()).0)
+                    .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
+                Plan::new(&cam, profile.tier, stats, slots.clone())
             });
             if let (Some(main), Some(config)) = (&plan, &detection)
                 && main.url != config.url
@@ -298,9 +306,9 @@ impl Input {
             .subscribe_video(self.capacity)
             .map_err(|_| stream_error())?;
         let mut relay = JoinSet::new();
-        if let Some(stats) = &self.decode {
+        if let Some(plan) = &self.decode {
             let detect = bus.subscribe_decode().map_err(|_| stream_error())?;
-            relay.spawn(decode_loop(detect, stats.clone()));
+            relay.spawn(plan.clone().run(detect));
         }
         if let Some(feed) = &self.feed
             && self.config.role != StreamRole::Detect
@@ -410,47 +418,22 @@ impl Input {
     }
 }
 
-/// Only this subscriber waits for the CPU pool. A decoder failure invalidates
-/// its own references, never the recording subscription or the RTSP session.
-async fn decode_loop(sub: PacketSubscription, stats: watch::Sender<DecodeStats>) {
-    use corvette_media::decode::CpuDecoder;
-    let mut decoder = CpuDecoder::default();
-    let mut sample = DecodeStats::default();
-    stats.send_replace(sample);
-    while let Some((packet, dropped)) = sub.recv_with_loss().await {
-        if dropped != sample.dropped {
-            decoder = CpuDecoder::default();
-            sample.dropped = dropped;
-        }
-        let result = tokio::task::spawn_blocking(move || {
-            let frame = decoder.push(&packet);
-            (decoder, frame)
-        })
-        .await;
-        match result {
-            Ok((state, Ok(frame))) => {
-                decoder = state;
-                if frame.is_some() {
-                    sample.frames += 1;
-                }
-            }
-            _ => {
-                decoder = CpuDecoder::default();
-                sample.errors += 1;
-            }
-        }
-        stats.send_replace(sample);
-    }
-}
-
 #[cfg(test)]
-#[allow(clippy::expect_used)]
 mod tests {
+    #![allow(clippy::expect_used)]
     use super::*;
     use corvette_media::{
         EncodedPacket, MediaCodec, StreamDescriptor, VideoDimensions, VideoStream,
     };
     use corvette_storage::StorageDb;
+
+    fn prepare(cfg: &CorvetteConfig, base: &Path) -> Result<Cameras, &'static str> {
+        Cameras::prepare(
+            cfg,
+            base,
+            corvette_runtime::RuntimeProfile::for_tier(corvette_domain::HardwareTier::EcoLegacy, 1),
+        )
+    }
 
     fn config(policy: &str) -> CorvetteConfig {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
@@ -464,7 +447,7 @@ mod tests {
             "enabled: true, continuous_days: 0",
             "enabled: false, continuous_days: 1",
         ] {
-            let cameras = Cameras::prepare(&config(policy), dir.path()).expect("idle");
+            let cameras = prepare(&config(policy), dir.path()).expect("idle");
             assert!(cameras.hooks().is_empty());
             assert!(cameras.inputs.values().all(Option::is_none));
             assert_eq!(cameras.inputs.len(), 1);
@@ -475,7 +458,7 @@ mod tests {
         other.url =
             corvette_security::RedactedUrl::parse("rtsp://192.0.2.2/video").expect("endpoint");
         streams.push(other);
-        assert!(Cameras::prepare(&cfg, dir.path()).is_err());
+        assert!(prepare(&cfg, dir.path()).is_err());
         assert!(!dir.path().join("recordings").exists());
     }
 
@@ -491,7 +474,7 @@ mod tests {
             ("live,audio", true, true),
         ] {
             let cfg=CorvetteConfig::from_yaml_str(&format!("https: {{port: 8971, certificate: chain.pem, private_key: key.pem}}\ncameras:\n  door:\n    record: {{enabled: false, continuous_days: 0}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [{roles}]}},{{url: 'rtsp://192.0.2.2/audio', roles: [audio]}}]\n")).expect("config");
-            let cameras = Cameras::prepare(&cfg, dir.path()).expect("prepare");
+            let cameras = prepare(&cfg, dir.path()).expect("prepare");
             assert_eq!(
                 cameras.inputs[&id].as_ref().map(|p| p.audio),
                 enabled.then_some(audio)
@@ -499,7 +482,7 @@ mod tests {
         }
         let mut cfg = config("enabled: true, continuous_days: 1");
         cfg.cameras.get_mut("door").expect("camera").streams.clear();
-        assert!(Cameras::prepare(&cfg, dir.path()).is_err());
+        assert!(prepare(&cfg, dir.path()).is_err());
     }
 
     // @REQ-ING-005 @REQ-STR-001 @REQ-REC-002
@@ -508,11 +491,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("root");
         let mut cfg = config("enabled: true, continuous_days: 1");
         cfg.storage.segment_seconds = 2;
-        let cameras = Cameras::prepare(&cfg, dir.path()).expect("prepare");
-        assert!(
-            Cameras::prepare(&cfg, dir.path()).is_err(),
-            "exclusive writer"
-        );
+        let cameras = prepare(&cfg, dir.path()).expect("prepare");
+        assert!(prepare(&cfg, dir.path()).is_err(), "exclusive writer");
         let id = CameraId::new("door").expect("camera");
         let input = cameras.inputs[&id].as_ref().expect("recording");
         let bus = PacketBus::new(id.clone());
@@ -613,7 +593,16 @@ mod tests {
             }));
         }
         let (tx, mut stats) = watch::channel(DecodeStats::default());
-        let task = tokio::spawn(decode_loop(sub, tx));
+        let cam = config("enabled: false, continuous_days: 0")
+            .effective_camera_state(&CameraId::new("door").expect("id"))
+            .expect("policy");
+        let plan = Plan::new(
+            &cam,
+            corvette_domain::HardwareTier::EcoLegacy,
+            tx,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+        );
+        let task = tokio::spawn(plan.run(sub));
         tokio::time::timeout(Duration::from_secs(1), stats.wait_for(|s| s.errors == 4))
             .await
             .expect("decode deadline")
