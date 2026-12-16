@@ -28,3 +28,7 @@ verify-requirements:
 # Release-only four-camera recording continuity and peak RSS regression gate.
 recording-gate:
     cargo nextest run --locked --release -p corvette-nvr --test serve --run-ignored only --no-tests fail --no-capture -E 'test(=recording_gate::four_camera_recording_gate) | test(=recording_gate::four_camera_viewer_gate) | test(=enrichments::release_resident_weights_on_disable)'
+
+# Repeat deterministic contracts after preflight has cached the locked dependencies.
+parser-gate:
+    CARGO_NET_OFFLINE=true cargo nextest run --locked --workspace --all-features --no-tests fail -E 'test(parser_contract_)'

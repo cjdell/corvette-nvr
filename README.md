@@ -35,6 +35,14 @@ Save a `config.yml` beside the directory where you want recordings. Replace the
 example LAN address and stream path. Supply `CORVETTE_CAMERA_PASSWORD` through
 the environment or a file of that name under `/run/secrets`.
 
+Use one UTF-8 YAML document, at most **1 MiB** both before and after secret
+expansion. Individual secret files also have a 1 MiB read limit. Validation,
+Frigate import, startup and reload share the same parser limits: depth 32,
+32,768 nodes, 65,536 events, and at most 256 anchors, 256 aliases and 256
+merge keys. The parser also limits the alias-to-anchor ratio. These are
+ceilings, not minimum supported sizes. Oversized configurations are rejected,
+not truncated. A rejected reload leaves the running configuration intact.
+
 ```yaml
 storage:
   directory: recordings
@@ -414,6 +422,9 @@ just recording-gate
 
 # Run formatting, strict clippy, unit/integration tests, supply-chain audit, requirements verification, and CRAP <= 30 gate
 just preflight
+
+# Repeat deterministic parser checks offline after preflight caches dependencies
+just parser-gate
 
 # Run Change Risk Anti-Patterns (CRAP <= 30.0) analysis
 just crap

@@ -171,7 +171,7 @@ pub fn import_frigate_yaml(
     yaml: &str,
     host_tier: HardwareTier,
 ) -> Result<ImportReport, ConfigError> {
-    let raw: RawFrigateConfig = serde_saphyr::from_str(yaml)?;
+    let raw: RawFrigateConfig = crate::yaml::parse(yaml)?;
     let mut diagnostics = Vec::new();
 
     check_go2rtc_safety(&raw.go2rtc)?;

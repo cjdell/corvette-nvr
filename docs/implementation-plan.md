@@ -6,7 +6,7 @@ The long-term goal is a local-first, single-binary Rust NVR and video analytics 
 
 ## Backlog and code baseline
 
-Planning snapshot: 2026-12-16, after `3d8c17d` (#119). The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (24 closed, 64 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
+Planning snapshot: 2026-12-16, after `8c34f50` (#120). The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (24 closed, 64 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
 
 | Milestone | Closed / total requirements | Open issue numbers |
 | --- | ---: | --- |
@@ -50,6 +50,24 @@ Planning snapshot: 2026-12-16, after `3d8c17d` (#119). The [GitHub backlog](http
 - [Configuration and packaging](../README.md#optional-cpu-decoding) ·
   [tested head, gate evidence and merge status](https://github.com/luizbon/corvette-nvr/pull/120) ·
   [CI](https://github.com/luizbon/corvette-nvr/pull/120/checks).
+
+**PR 15 — [#121: Bounded configuration and offline parser contracts](https://github.com/luizbon/corvette-nvr/pull/121)**
+
+- Partial [#29](https://github.com/luizbon/corvette-nvr/issues/29) (`REQ-SEC-009`).
+  [Configuration regressions](../crates/corvette-config/tests/budgets.rs) cover
+  exact byte and alias boundaries, block/flow depth, multiple documents and
+  template expansion. CLI tests reject truncation in validation, import and
+  the shared startup/reload loader.
+- `just parser-gate` replays [synthetic camera contracts](../crates/corvette-api/tests/parser_contract.rs)
+  (64 cases per property, seed `0xC0150009`), incomplete messages and typed
+  [HTTP query cases](../crates/corvette-api/src/rest.rs) offline. Keep reduced
+  regression examples as assertions beside the relevant contract. Linux CI
+  limits each test process to 512 MiB address space, 10 CPU seconds and
+  15 seconds wall time with a two-second termination grace period. These are
+  test limits, not per-request production guarantees. No live inputs or
+  arbitrary-byte `cargo-fuzz` targets; #29 remains open.
+- [Tested SHA, gate evidence and merge record](https://github.com/luizbon/corvette-nvr/pull/121) ·
+  [CI checks](https://github.com/luizbon/corvette-nvr/pull/121/checks).
 
 ## M1: delivery order
 

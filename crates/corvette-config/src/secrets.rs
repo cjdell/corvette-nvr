@@ -1,7 +1,6 @@
 //! Secret placeholder interpolation (`${CORVETTE_*}`, `${FRIGATE_*}`) preserving templates on save.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use corvette_security::confine_relative_path;
@@ -66,7 +65,7 @@ impl FileSecretResolver {
 impl SecretResolver for FileSecretResolver {
     fn resolve(&self, key: &str) -> Option<String> {
         let confined = confine_relative_path(&self.secrets_dir, Path::new(key)).ok()?;
-        let raw = fs::read_to_string(confined).ok()?;
+        let raw = crate::read_config_text(confined).ok()?;
         let trimmed = raw.trim_end_matches(['\r', '\n']).to_owned();
         if trimmed.is_empty() {
             None
@@ -140,15 +139,22 @@ impl CorvetteConfig {
     }
 }
 
+fn append(out: &mut String, part: &str) -> Result<(), ConfigError> {
+    crate::yaml::check_size(out.len().saturating_add(part.len()))?;
+    out.push_str(part);
+    Ok(())
+}
+
 fn interpolate_placeholders(
     template: &str,
     resolver: &dyn SecretResolver,
 ) -> Result<String, ConfigError> {
+    crate::yaml::check_size(template.len())?;
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
 
     while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
+        append(&mut out, &rest[..start])?;
         let after_open = &rest[start + 2..];
         let Some(end) = after_open.find('}') else {
             return Err(ConfigError::UnresolvedSecret(
@@ -162,11 +168,11 @@ fn interpolate_placeholders(
         let value = resolver
             .resolve(key)
             .ok_or_else(|| ConfigError::UnresolvedSecret(key.to_owned()))?;
-        out.push_str(&value);
+        append(&mut out, &value)?;
         rest = &after_open[end + 1..];
     }
 
-    out.push_str(rest);
+    append(&mut out, rest)?;
     Ok(out)
 }
 
@@ -175,6 +181,7 @@ fn interpolate_placeholders(
 mod tests {
     use super::*;
     use corvette_domain::CameraId;
+    use std::fs;
 
     // @REQ-CFG-003
     #[test]
