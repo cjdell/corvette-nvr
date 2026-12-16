@@ -78,3 +78,20 @@
 ### Behavioural Acceptance Criteria
 - **Given** a valid Frigate+ API key and an admin submitting a snapshot for annotation, **When** upload executes, **Then** the clean snapshot and metadata are transmitted over TLS with redacted logs.
 - **Given** no Frigate+ API key is configured, **When** Corvette NVR runs, **Then** zero outbound connections to Frigate+ endpoints are made.
+
+---
+
+## REQ-INT-006: Read-Only Home Assistant Camera Privacy Binding
+
+- **Priority:** `P1`
+- **Milestone:** `M3`
+- **Labels:** `domain:integrations`, `security`
+- **Upstream Reference:** Corvette-specific Home Assistant state integration for `REQ-ING-006`.
+- **Elastic Hardware Behaviour:** Disabled by default with no client allocation. Share one bounded state subscription across explicitly mapped cameras, with bounded retry backoff independent of video workers.
+- **Security Constraints:** Only administrators may bind an exact state entity to a camera. Authenticate the state source, confine outbound destinations, verify TLS, redact secrets and entity identifiers, and never call services or write back to devices. Reject ambiguous mappings and unsolicited or stale state changes.
+
+### Behavioural Acceptance Criteria
+- **Given** a camera explicitly mapped to a privacy switch, **When** a current authenticated `on` state arrives, **Then** apply the external hold through `REQ-ING-006` without changing the switch, unrelated cameras or local policy. A privacy-zone setting is not a privacy switch.
+- **Given** a mapped camera at startup, after connection loss or with unknown, unavailable, expired or malformed state, **When** fresh authority is absent, **Then** prevent capture, show `privacy_unknown` to authorised users, surface the integration fault separately from camera outages and never reuse a cached `off` to resume.
+- **Given** a fresh `off` for the correct entity after resynchronisation, **When** the operator explicitly authorised automatic resume for that mapping or approves this resume locally, **Then** clear only the external hold. Otherwise remain held; duplicates, older updates and events from an earlier subscription cannot reopen the stream.
+- **Given** no binding for a camera, **When** the integration is disabled, fails or receives a different entity's update, **Then** the camera's capture policy is unchanged. No client or subscription is created when no mappings exist.

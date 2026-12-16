@@ -1,6 +1,6 @@
 # Corvette NVR — Requirements Traceability Matrix
 
-This matrix maps all **15 Epics** and **86 Requirements** in `docs/requirements/` across **9 Milestones (`M0`–`M8`)** and upstream Frigate `v0.18.4` references.
+This matrix maps all **15 Epics** and **88 Requirements** in `docs/requirements/` across **9 Milestones (`M0`–`M8`)** and upstream Frigate `v0.18.4` references.
 
 ## Milestones
 
@@ -18,7 +18,7 @@ This matrix maps all **15 Epics** and **86 Requirements** in `docs/requirements/
 
 ---
 
-## Complete Requirements Matrix (86 Requirements)
+## Complete Requirements Matrix (88 Requirements)
 
 | Req ID | Epic | Milestone | Priority | Title | Upstream Frigate Reference |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -46,6 +46,7 @@ This matrix maps all **15 Epics** and **86 Requirements** in `docs/requirements/
 | `REQ-ING-003` | `EPIC-04` | `M2` | `P1` | Elastic Hardware Video Decode Backends with CPU Fallback | `frigate/ffmpeg_presets.py` |
 | `REQ-ING-004` | `EPIC-04` | `M1` | `P1` | Automatic Stream Codec/Resolution Probing & Timestamp Alignment | `frigate/util/media.py` |
 | `REQ-ING-005` | `EPIC-04` | `M1` | `P0` | Per-Camera Stream Watchdog & Connection Quality Scoring | `frigate/camera/state.py` |
+| `REQ-ING-006` | `EPIC-04` | `M2` | `P0` | Per-Camera Privacy Hold and Safe Resume | Corvette privacy policy |
 | `REQ-STR-001` | `EPIC-05` | `M1` | `P0` | Zero-Copy Encoded Packet Fan-Out Bus | `go2rtc` stream sharing & `frigate/output/` |
 | `REQ-STR-002` | `EPIC-05` | `M1` | `P0` | Low-Latency MSE (fMP4 over WebSocket) & HLS Live Streaming | `frigate/output/camera.py` |
 | `REQ-STR-003` | `EPIC-05` | `M3` | `P1` | Native WebRTC Live Streaming & Two-Way Audio Talkback | `go2rtc` WebRTC & two-way audio |
@@ -100,6 +101,7 @@ This matrix maps all **15 Epics** and **86 Requirements** in `docs/requirements/
 | `REQ-INT-003` | `EPIC-14` | `M3` | `P1` | Native VAPID WebPush PWA Notifications | `frigate/comms/webpush.py` & `api/notification.py` |
 | `REQ-INT-004` | `EPIC-14` | `M8` | `P3` | Native HomeKit Accessory Protocol (HAP) Bridge | `docs/docs/integrations/homekit.md` |
 | `REQ-INT-005` | `EPIC-14` | `M8` | `P3` | Optional Frigate+ Cloud Integration Client | `frigate/plus.py` & `api/plus_util.py` |
+| `REQ-INT-006` | `EPIC-14` | `M3` | `P1` | Read-Only Home Assistant Camera Privacy Binding | Corvette Home Assistant privacy binding |
 | `REQ-UI-001` | `EPIC-15` | `M4` | `P1` | Hardware & Pipeline Telemetry + Prometheus `/api/metrics` | `frigate/stats/` |
 | `REQ-UI-002` | `EPIC-15` | `M4` | `P1` | Redacted Log Viewer, Live Message Inspector & System Notices | `frigate/notices/` & `web/src/pages/Logs.tsx` |
 | `REQ-UI-003` | `EPIC-15` | `M1` | `P0` | Embedded React/TypeScript PWA (`rust-embed`) & Live Dashboard | `web/src/pages/Live.tsx` |

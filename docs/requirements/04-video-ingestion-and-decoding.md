@@ -78,3 +78,20 @@
 ### Behavioural Acceptance Criteria
 - **Given** an active camera stream stops delivering packets beyond the stall timeout, **When** the watchdog fires, **Then** it marks the stream status offline, publishes an MQTT/WS status update, and reconnects with jittered exponential backoff.
 - **Given** a stream experiences intermittent packet loss or reconnects, **When** connection quality metrics are queried, **Then** an accurate quality score and drop counter are reported per stream role.
+
+---
+
+## REQ-ING-006: Per-Camera Privacy Hold and Safe Resume
+
+- **Priority:** `P0`
+- **Milestone:** `M2`
+- **Labels:** `domain:ingestion`, `security`
+- **Upstream Reference:** Corvette-specific privacy policy above the stream watchdog (`REQ-ING-005`).
+- **Elastic Hardware Behaviour:** A held camera has no capture, decode or inference workers and no polling or reconnect loop. Other cameras and their resource budgets are unaffected on every tier.
+- **Security Constraints:** Only an authenticated administrator may change local policy. Enforce the hold across every stream role and downstream consumer, not only in the UI. Apply camera ACLs to status, audit changes without credentials or media, and never change the physical camera's privacy setting.
+
+### Behavioural Acceptance Criteria
+- **Given** an enabled camera with an explicit privacy hold at startup or during retry backoff, **When** the supervisor reconciles it, **Then** it reports `private` rather than `offline`, makes zero source connection attempts and emits no outage alerts or new retry failures, including after restart.
+- **Given** active viewers, recorders and analytics, **When** an administrator applies the hold, **Then** block new media immediately, cancel in-flight work, disconnect live and restream clients, invalidate transient buffers and reject late results before acknowledging success. Finalise only pre-hold footage under existing retention and ACLs; other cameras continue uninterrupted.
+- **Given** multiple holds or a disabled camera, **When** one hold clears, **Then** remain stopped until enabled and all holds have cleared under authorised policy. Repeated clear requests start at most one fresh session, discard pre-hold state and wait for a new keyframe before publishing video.
+- **Given** an unbound, enabled camera with no hold, **When** its stream drops or delivers blank frames, **Then** normal watchdog behaviour remains in force; a transport symptom never establishes privacy. An unauthorised change leaves state untouched and ungranted clients cannot discover the camera's status.

@@ -6,25 +6,25 @@ The long-term goal is a local-first, single-binary Rust NVR and video analytics 
 
 ## Backlog and code baseline
 
-Snapshot: 2026-12-15, `main` at `d7f5602`. The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) contains 15 open parent epics and 86 requirement issues (15 closed, 71 open). Requirement milestones and priorities match the [traceability matrix](requirements/traceability-matrix.md). Count requirements, not their parent epics, when measuring delivery.
+Planning snapshot: 2026-12-16, after `4c1cb5b` and the addition of #116 and #117. The [GitHub backlog](https://github.com/luizbon/corvette-nvr/issues) has 15 parent epics and **88 requirement issues** (23 closed, 65 open). Count requirements only. The [matrix](requirements/traceability-matrix.md) is the scope ledger; test tags show traceability, not end-to-end acceptance.
 
 | Milestone | Closed / total requirements | Open issue numbers |
 | --- | ---: | --- |
 | M0 Foundation | 6 / 6 | None |
-| M1 Secure recorder and live view | 9 / 16 | #19, #22, #23, #41, #44, #90, #96 |
-| M2 Detection and tracking | 0 / 17 | #20, #29, #36–37, #46–48, #51–54, #57–61, #65 |
-| M3 Review and integrations | 0 / 14 | #24, #26, #28, #42, #45, #64, #66–71, #89, #91 |
+| M1 Secure recorder and live view | 16 / 16 | None |
+| M2 Detection and tracking | 0 / 18 | #20, #29, #36–37, #46–48, #51–54, #57–61, #65, #116 |
+| M3 Review and integrations | 1 / 15 | #24, #28, #42, #45, #64, #66–71, #89, #91, #117 |
 | M4 Operations and full UI | 0 / 10 | #33–34, #43, #49–50, #94–95, #97, #100–101 |
 | M5 Camera control | 0 / 4 | #85–88 |
 | M6 Optional enrichments | 0 / 7 | #73–78, #99 |
 | M7 Semantic search and GenAI | 0 / 8 | #72, #79–84, #98 |
 | M8 Plugins and external services | 0 / 4 | #55–56, #92–93 |
 
-**The first blocker is integration, not the absence of an API.** At `d7f5602` the workspace passed 45 tests. `just verify-requirements` finds 19 distinct tagged requirements, including open #34, #41, #58 and #69. Tags establish traceability, not end-to-end acceptance. In particular:
+## M2: next milestone
 
-- [`serve`](../bins/corvette-nvr/src/lib.rs) starts `StandbyCameraWorker`, which only waits for cancellation. No recorder or flush hooks are registered. Only Ctrl-C is wired.
-- [RTSP ingestion](../crates/corvette-media/src/ingest.rs) sets up video only, labels every video frame H.264 and non-keyframe, and sets both timestamps to zero. The [recorder](../crates/corvette-storage/src/recorder.rs) discards frames until a keyframe arrives. Connecting the two as-is would record nothing.
-- The recorder derives file names and database times from packet PTS and writes directly to the final path. Relative stream time is not Unix time. Reconnects must not overwrite footage, and interrupted writes must not publish incomplete files.
+[Implementation sequence, acceptance tests and release gates](m2-implementation-plan.md). Start with local privacy holds, then CPU decode and deterministic replay. Detection and tracking must not block recording. Full Home Assistant privacy integration follows in M3.
+
+**Planning [PR #118](https://github.com/luizbon/corvette-nvr/pull/118)** references #116 (REQ-ING-006) and #117 (REQ-INT-006). The [PR record](https://github.com/luizbon/corvette-nvr/pull/118) tracks gate results and merge status. This defines requirements and updates traceability assertions, not runtime behaviour. Neither issue closes on planning.
 
 ## M1: delivery order
 
@@ -199,7 +199,7 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   same-session AAC track. #40 (REQ-STR-001) and #62 (REQ-REC-001) compare ten
   viewers and HLS with recorded payloads on a single upstream. The [cursor
   test](../crates/corvette-api/src/live.rs) exercises lag and format changes.
-- #19 (REQ-FND-004) remains open: [demand and window bounds](../crates/corvette-media/src/live.rs)
+- #19 (REQ-FND-004) was still open at PR 9: [demand and window bounds](../crates/corvette-media/src/live.rs)
   cover inactive readers, not enabled-model memory or all active viewer loads.
   See [operator limits](../README.md#authenticated-live-video). The shared mux,
   WebSocket guards and camera fixture avoid duplicating policy and setup.
@@ -255,40 +255,11 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   track merge status, CRAP, mutation and duplicate review alongside
   [CI results](https://github.com/luizbon/corvette-nvr/pull/115/checks).
 
-### 1. Prove a recording from the binary
+- [Merged as `4c1cb5b`](https://github.com/luizbon/corvette-nvr/commit/4c1cb5bfd05901d2d54cd4575414fc73cd154254). #19 closed. [Post-merge checks](https://github.com/luizbon/corvette-nvr/actions/runs/49694168813) passed. The preceding PR entries describe the scope at each merge, not today's open issues.
 
-Track these as follow-ups to closed issues, not new feature requirements. Start with H.264 video and continuous recording; do not wait for a UI, inference model or physical camera.
+## After M2
 
-1. **PR 1 — RTSP metadata and a reproducible fixture** (#35, #38, #62). Feed a short, known-good H.264 stream with several GOPs through the actual `retina` demux path using an in-process test source. Carry the negotiated codec, dimensions, clock and codec configuration to consumers. Read `timestamp()`, `is_random_access_point()` and parameter changes before consuming the frame. Separate media timing from the wall-clock recording anchor. Test wraparound, reconnect, changes of parameters and out-of-bounds dimensions. Verify a downstream recorder starts and rotates on the expected keyframes.
-2. **PR 2 — Durable segments and indexing** (#62, #63). Validate timescale conversion, sample durations and decode versus presentation order. Bound buffered bytes and time even when a keyframe never arrives. Use unique, confined paths, finalise via a same-directory temporary file and atomic rename, then batch SQLite WAL inserts. Test interrupted writes, same-second restarts and database failures. Check playback with an independent reader or decoder, not just box names.
-3. **PR 3 — Real `serve` worker** (#16, #18, #27, #32, #39, #40). Wire media and storage in `bins/corvette-nvr`, keeping `corvette-runtime` independent of concrete adapters. Resolve secrets and `effective_camera_state`, validate storage paths and queue budgets, and share one upstream connection per distinct camera input across roles. Subscribe the recorder before ingest. Run disk and database work off Tokio workers. Connect the watchdog, reconnect backoff, scheduled retention and shutdown hooks. Handle SIGINT and SIGTERM under one five-second drain-and-flush deadline; report failed flushes.
-
-**Acceptance:** A binary-level test starts `serve` with a fixture camera and nonzero continuous retention, rotates at least two playable segments, then stops mid-segment. Reopen SQLite and check file sizes, camera identity, timestamps and the final flush. Repeat with two cameras, disconnect one, and verify the other continues. Exercise disk pressure without deleting protected footage.
-
-Before declaring ingest complete, verify H.265, AAC/PCMU role selection, RTSPS and the HTTP/file input scope of #35. The existing `FileStreamSource` accepts pre-framed packets, not a media file. Test five-second GOP pre-capture with an injected trigger until M2 supplies real events.
-
-### 2. Secure the service and expose live video
-
-Start security work after the recording pipeline PRs merge. Live delivery depends on both the media and authorization paths. All items below are P0 except #44 (P1).
-
-| Work | Implementation and required evidence |
-| --- | --- |
-| [#22](https://github.com/luizbon/corvette-nvr/issues/22) TLS and [#23](https://github.com/luizbon/corvette-nvr/issues/23) authentication | Add `corvette-api` with Axum and rustls. Test TLS 1.3 and certificate rotation without stopping cameras. Provide local first-admin setup, bounded Argon2id work, sessions, account/IP throttling and audit events. Protected routes return 401 before bootstrap; repeated failures return 429. |
-| [#90](https://github.com/luizbon/corvette-nvr/issues/90) REST and WebSockets | Bring forward the camera permission checks needed from #26. Apply one deny-by-default policy to responses, topic subscriptions and media requests. Contract-test Frigate-compatible `/api/version`, `/api/config`, `/api/events` and `/api/stats` over HTTP/2, redacted configuration and authorized-only topic delivery. |
-| [#41](https://github.com/luizbon/corvette-nvr/issues/41) MSE and HLS | Reuse stream descriptors and encoded packets. Serve initialization data, keyframe-aligned fragments and bounded sliding playlists. Authorize upgrades, playlists and individual segments. Test playable output, denied cameras, reconnects and slow viewers while recording. |
-| [#96](https://github.com/luizbon/corvette-nvr/issues/96) Live PWA | Build `web/` with React/TypeScript and embed production assets with `rust-embed`. Test installability, security headers, login, permitted camera groups, focus and stream switching in desktop/mobile Playwright. Start with MSE/HLS; WebRTC and MJPEG follow in #42 and #43. |
-| [#44](https://github.com/luizbon/corvette-nvr/issues/44) RTSP restream | After PR 3, add an opt-in authenticated TCP/UDP restream subscriber. Verify a 401 challenge, per-stream access and no second upstream connection. Follow the PWA PR. |
-
-### 3. Measure the four-camera target from the start
-
-For [#19](https://github.com/luizbon/corvette-nvr/issues/19), begin measuring with PR 3 and repeat after live view. Run a release binary against four repeatable sources in a separate fixture process. Record host, bitrate, GOP interval, buffer limits, warm-up, steady-state RSS and peak RSS. Require **under 50 MB steady-state RSS** with enrichments off, no disabled model allocations or routes and no recording gaps. Run a separate slow-viewer stress case. Automate the regression budget in #20.
-
-PR 12 isolates the #19 reload and weight-lifecycle requirement from general config diffs (#33), queued enrichment jobs (#73) and face inference/library management (#76). Exercise actual weights separately from deterministic offline CI fixtures. Likewise, publish watchdog status to WebSockets in #90 and verify MQTT delivery when #89 lands.
-
-## After M1
-
-- **M2:** Build CPU decode and deterministic replay first. Add Eco scheduling, luma motion, masks and zones, then crop batching, detector backends, tracking, lifecycle events and snapshots. Feed events into pre-capture and retention. Replay the same clip on legacy and accelerated paths; compare events and confirm recording continuity. Add performance and untrusted-input tests throughout.
-- **M3:** Complete RBAC, session hardening and auditing before broadening access. Use tracked events for review aggregation, MQTT and notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
+- **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity, add read-only privacy state (#117) and notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
 - **M4:** Implement atomic reload and profiles before editable settings. Index motion before historical search. Add telemetry, redacted diagnostics, adaptive live modes, review history and setup tools. Test invalid reload rollback without interrupting recording.
 - **M5:** Deliver discovery and manual PTZ before autotracking. Verify movement suppression and return-to-home against replayable camera responses.
 - **M6:** Bound the enrichment queue and load only enabled models. Add audio, speech, face, plate and classification features plus management UI. Repeat disabled-memory and dynamic activation tests.
