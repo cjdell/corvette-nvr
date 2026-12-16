@@ -30,6 +30,7 @@ expect_used = "deny"
 opt-level = 3
 
 [workspace.dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 rust_h264 = "0.6.1"
 rust_h265 = "0.4.1"
 memmap2 = "0.9"

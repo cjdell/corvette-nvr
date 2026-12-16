@@ -23,17 +23,18 @@ fn provision(config: &Path, viewer: Option<&str>, password: &str, success: bool)
 }
 
 fn initialize(command: &str, config: &Path, viewer: Option<&str>, password: &str, success: bool) {
-    let mut child = binary()
+    // Invalid arguments can cause an immediate exit without reading stdin.
+    // Queue the short fixture first so that even those cases have a reader.
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    writeln!(writer, "{password}").expect("password");
+    drop(writer);
+    let output = binary()
         .arg(command)
         .arg(config)
         .args(viewer)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("bootstrap");
-    writeln!(child.stdin.take().expect("pipe"), "{password}").expect("password");
-    let output = child.wait_with_output().expect("bootstrap exited");
+        .stdin(reader)
+        .output()
+        .expect("bootstrap exited");
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

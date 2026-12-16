@@ -1,6 +1,5 @@
 //! Corvette NVR CLI entrypoint logic.
 
-use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -105,21 +104,25 @@ fn cmd_verify_requirements<W1: Write, W2: Write>(
     }
 }
 
+fn config_argument(args: &[String], command: &str, err: &mut impl Write) -> Option<String> {
+    let Some(path) = args.first() else {
+        let _ = writeln!(err, "Usage: corvette-nvr {command} <path>");
+        return None;
+    };
+    corvette_config::read_config_text(path)
+        .inspect_err(|e| {
+            let _ = writeln!(err, "Failed to read '{path}': {e}");
+        })
+        .ok()
+}
+
 fn cmd_validate_config<W1: Write, W2: Write>(
     args: &[String],
     out: &mut W1,
     err: &mut W2,
 ) -> ExitCode {
-    let Some(path) = args.first() else {
-        let _ = writeln!(err, "Usage: corvette-nvr validate-config <path>");
+    let Some(yaml) = config_argument(args, "validate-config", err) else {
         return ExitCode::FAILURE;
-    };
-    let yaml = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) => {
-            let _ = writeln!(err, "Failed to read '{path}': {e}");
-            return ExitCode::FAILURE;
-        }
     };
     match CorvetteConfig::from_yaml_str(&yaml) {
         Ok(cfg) => {
@@ -138,16 +141,8 @@ fn cmd_import_frigate_config<W1: Write, W2: Write>(
     out: &mut W1,
     err: &mut W2,
 ) -> ExitCode {
-    let Some(path) = args.first() else {
-        let _ = writeln!(err, "Usage: corvette-nvr import-frigate-config <path>");
+    let Some(yaml) = config_argument(args, "import-frigate-config", err) else {
         return ExitCode::FAILURE;
-    };
-    let yaml = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(e) => {
-            let _ = writeln!(err, "Failed to read '{path}': {e}");
-            return ExitCode::FAILURE;
-        }
     };
     let tier = HardwareTier::classify(&probe_host_capabilities());
     match import_frigate_yaml(&yaml, tier) {
@@ -260,7 +255,8 @@ fn cmd_serve<W1: Write, W2: Write>(args: &[String], out: &mut W1, err: &mut W2) 
 
 // Separate reloadable settings from the immutable startup configuration.
 fn serve_config(path: &Path) -> Result<(CorvetteConfig, bool), &'static str> {
-    let yaml = fs::read_to_string(path).map_err(|_| "Failed to read configuration")?;
+    let yaml =
+        corvette_config::read_config_text(path).map_err(|_| "Failed to read configuration")?;
     let resolver = CompositeSecretResolver::new(
         Some(FileSecretResolver::new("/run/secrets")),
         EnvSecretResolver,
@@ -419,6 +415,29 @@ fn print_usage<W: Write>(err: &mut W) -> ExitCode {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    // @REQ-SEC-009
+    #[test]
+    fn parser_contract_cli_refuses_truncation() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.yml");
+        let mut yaml = String::from("cameras: {}\n#");
+        yaml.push_str(&"x".repeat(corvette_config::MAX_CONFIG_BYTES - yaml.len()));
+        fs::write(&path, &yaml)?;
+        assert_eq!(corvette_config::read_config_text(&path)?, yaml);
+        assert!(serve_config(&path).is_ok());
+        yaml.push('x');
+        fs::write(&path, yaml)?;
+        assert_eq!(serve_config(&path), Err("Failed to read configuration"));
+        for command in ["validate-config", "import-frigate-config"] {
+            let mut err = Vec::new();
+            let args = [command.to_owned(), path.display().to_string()];
+            assert_eq!(run(args, &mut Vec::new(), &mut err), ExitCode::FAILURE);
+            assert!(String::from_utf8_lossy(&err).contains("exceeds the 1 MiB byte limit"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn cli_version_hardware_schema_and_usage_work() {

@@ -21,6 +21,10 @@ jobs:
         with:
           tool: cargo-llvm-cov,cargo-nextest,cargo-deny
       - run: just preflight
+      - name: Offline parser contracts (per-process memory and time limits)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: timeout -k 2s 15s prlimit --as=536870912 --cpu=10 --
+        run: just parser-gate
 
   recording-gate:
     runs-on: ubuntu-latest

@@ -2,6 +2,8 @@
 
 pub mod frigate_import;
 pub mod secrets;
+mod yaml;
+pub use yaml::{MAX_CONFIG_BYTES, read_config_text};
 
 use std::collections::BTreeMap;
 
@@ -29,6 +31,9 @@ pub const DEFAULT_SNAPSHOT_QUALITY: u8 = 60;
 /// Configuration parsing and semantic validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    /// Raw or interpolated YAML exceeds the configured byte ceiling.
+    #[error("configuration exceeds the 1 MiB byte limit")]
+    TooLarge,
     /// Restreaming requires an explicit camera and separate service credential.
     #[error("restream needs known cameras and passwords of at least 16 bytes")]
     InvalidRestream,
@@ -389,7 +394,7 @@ pub struct EffectiveCameraConfig {
 impl CorvetteConfig {
     /// Parses, normalises (importing Frigate `ffmpeg.inputs` if present), and validates YAML.
     pub fn from_yaml_str(yaml: &str) -> Result<Self, ConfigError> {
-        let mut cfg: Self = serde_saphyr::from_str(yaml)?;
+        let mut cfg: Self = yaml::parse(yaml)?;
         cfg.normalise_and_validate()?;
         Ok(cfg)
     }

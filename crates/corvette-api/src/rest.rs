@@ -91,3 +91,21 @@ pub(crate) async fn privacy(
     view.set_hold(camera, profile.username, method == axum::http::Method::PUT)
         .await
 }
+
+// @REQ-SEC-009
+#[test]
+fn parser_contract_http_query_scope_and_limit() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::http::Uri;
+    for (key, limit) in [("camera", 1u16), ("cameras", u16::MAX)] {
+        let uri: Uri = format!("/api/events?{key}=door%2Cyard&limit={limit}").parse()?;
+        let Query(params) = Query::<EventParams>::try_from_uri(&uri)?;
+        assert_eq!(params.cameras.as_deref(), Some("door,yard"));
+        assert_eq!(params._limit, NonZeroU16::new(limit));
+        assert!(Query::<NoParams>::try_from_uri(&uri).is_err());
+    }
+    for query in ["limit=0", "limit=65536", "camera=a&cameras=b", "unknown=x"] {
+        let uri: Uri = format!("/api/events?{query}").parse()?;
+        assert!(Query::<EventParams>::try_from_uri(&uri).is_err());
+    }
+    Ok(())
+}
