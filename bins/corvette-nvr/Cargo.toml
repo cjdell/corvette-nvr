@@ -9,6 +9,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+memmap2.workspace = true
+safetensors.workspace = true
 zeroize.workspace = true
 corvette-api.workspace = true
 corvette-media.workspace = true

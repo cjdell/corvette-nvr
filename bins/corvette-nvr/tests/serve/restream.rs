@@ -6,7 +6,7 @@ use tokio::{
     net::{TcpStream, UdpSocket},
 };
 
-const PASSWORD: &str = "restream-test-secret";
+pub(super) const PASSWORD: &str = "restream-test-secret";
 struct Viewer {
     socket: BufReader<TcpStream>,
     seq: u32,
@@ -56,24 +56,24 @@ impl Viewer {
         assert!(!reply.contains(PASSWORD));
         reply
     }
-    async fn play(&mut self, format: &str, transport: &str) -> String {
-        let options = self.request("OPTIONS", "door", "", 200).await;
+    async fn play(&mut self, camera: &str, format: &str, transport: &str) -> String {
+        let options = self.request("OPTIONS", camera, "", 200).await;
         assert!(options.contains("DESCRIBE, SETUP, PLAY, GET_PARAMETER, TEARDOWN"));
-        let challenge = self.request("DESCRIBE", "door", "", 401).await;
+        let challenge = self.request("DESCRIBE", camera, "", 401).await;
         assert!(challenge.contains("WWW-Authenticate: Basic realm="));
         self.request(
             "DESCRIBE",
-            "door",
+            camera,
             "Authorization: Basic ZG9vcjp3cm9uZw==\r\n",
             401,
         )
         .await;
         self.auth = format!(
             "Authorization: Basic {}\r\n",
-            STANDARD.encode(format!("door:{PASSWORD}"))
+            STANDARD.encode(format!("{camera}:{PASSWORD}"))
         );
         self.request("DESCRIBE", "other", "", 401).await;
-        let desc = self.request("DESCRIBE", "door", "", 200).await;
+        let desc = self.request("DESCRIBE", camera, "", 200).await;
         assert!(
             desc.contains("Content-Type: application/sdp") && desc.contains(format),
             "{desc}"
@@ -81,22 +81,22 @@ impl Viewer {
         assert!(desc.contains("a=control:track1\r\n"));
         self.request(
             "SETUP",
-            "door/track1",
+            &format!("{camera}/track1"),
             "Transport: RTP/AVP;multicast\r\n",
             461,
         )
         .await;
-        self.request("PLAY", "door", "", 454).await;
+        self.request("PLAY", camera, "", 454).await;
         let setup = self
             .request(
                 "SETUP",
-                "door/track1",
+                &format!("{camera}/track1"),
                 &format!("Transport: {transport}\r\n"),
                 200,
             )
             .await;
         assert!(setup.contains(transport), "{setup}");
-        self.request("PLAY", "door", "Session: bogus\r\n", 454)
+        self.request("PLAY", camera, "Session: bogus\r\n", 454)
             .await;
         let token = setup
             .lines()
@@ -105,12 +105,12 @@ impl Viewer {
         self.session = format!("Session: {token}\r\n");
         self.request(
             "SETUP",
-            "door/track1",
+            &format!("{camera}/track1"),
             &format!("Transport: {transport}\r\n"),
             455,
         )
         .await;
-        self.request("PLAY", "door", "", 200).await;
+        self.request("PLAY", camera, "", 200).await;
         setup
     }
     async fn frame(&mut self) -> Vec<u8> {
@@ -121,16 +121,44 @@ impl Viewer {
     }
 }
 
+pub(super) async fn local_addr() -> SocketAddr {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("port")
+        .local_addr()
+        .expect("addr")
+}
+
+pub(super) async fn exercise_viewers(addr: SocketAddr) {
+    let connect = async || {
+        let mut viewer = Viewer::connect(addr).await;
+        viewer
+            .play("cam1", "H264/90000", "RTP/AVP/TCP;unicast;interleaved=2-3")
+            .await;
+        viewer.frame().await;
+        viewer
+    };
+    // Stop draining one TCP stream while a sibling consumes complete frames.
+    // Reconnect both to check the recording path across client churn.
+    sleep(Duration::from_secs(3)).await;
+    for _ in 0..2 {
+        let (_stalled, mut active) = tokio::join!(connect(), connect());
+        let mut frames = 0;
+        while frames < 180 {
+            let packet = active.frame().await;
+            if packet[1] & 0x80 != 0 {
+                frames += 1;
+            }
+        }
+    }
+}
+
 async fn run(format: String, units: &'static [(u32, &str, bool)], record: bool) {
     let root = tempfile::tempdir().expect("root");
     let cfg = root.path().join("config.yml");
     let camera = listener().await;
     let upstream = camera.local_addr().expect("addr");
-    let addr = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .await
-        .expect("port")
-        .local_addr()
-        .expect("addr");
+    let addr = local_addr().await;
     let role = if record { "record" } else { "live" };
     fs::write(
         &cfg,
@@ -171,7 +199,7 @@ cameras:
     send(0).await;
     let setup = tokio::select! {
         ready = async {
-            tokio::join!(tcp.play(&format, "RTP/AVP/TCP;unicast;interleaved=2-3"), udp.play(&format, &offer))
+            tokio::join!(tcp.play("door", &format, "RTP/AVP/TCP;unicast;interleaved=2-3"), udp.play("door", &format, &offer))
         } => ready.1,
         _ = async { loop { sleep(Duration::from_millis(30)).await; send(1).await; } } => unreachable!(),
     };

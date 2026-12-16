@@ -30,6 +30,8 @@ expect_used = "deny"
 opt-level = 3
 
 [workspace.dependencies]
+memmap2 = "0.9"
+safetensors = "0.8"
 rtsp-types = "0.2"
 socket2 = "0.6"
 subtle = "2.6"

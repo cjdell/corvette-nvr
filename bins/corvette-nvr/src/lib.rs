@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod enrichments;
 mod pipeline;
 mod recording;
 use corvette_config::{
@@ -257,6 +258,21 @@ fn cmd_serve<W1: Write, W2: Write>(args: &[String], out: &mut W1, err: &mut W2) 
     run_serve_with_cancel(Path::new(path), cancel, out, err, Some(sig_cancel))
 }
 
+// Separate reloadable settings from the immutable startup configuration.
+fn serve_config(path: &Path) -> Result<(CorvetteConfig, bool), &'static str> {
+    let yaml = fs::read_to_string(path).map_err(|_| "Failed to read configuration")?;
+    let resolver = CompositeSecretResolver::new(
+        Some(FileSecretResolver::new("/run/secrets")),
+        EnvSecretResolver,
+    );
+    // Parser diagnostics can contain expanded secrets.
+    let mut config = CorvetteConfig::from_yaml_template(&yaml, &resolver)
+        .map_err(|_| "Config validation or secret resolution failed")?
+        .config;
+    let enabled = std::mem::take(&mut config.face_recognition.enabled);
+    Ok((config, enabled))
+}
+
 /// Validates config, sizes the Tokio runtime to the host tier, and runs the supervisor until cancelled.
 pub fn run_serve_with_cancel<W1: Write, W2: Write>(
     config_path: &Path,
@@ -265,24 +281,20 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
     err: &mut W2,
     signal_hook: Option<CancellationToken>,
 ) -> ExitCode {
-    let yaml = match fs::read_to_string(config_path) {
-        Ok(content) => content,
-        Err(e) => {
-            let _ = writeln!(err, "Failed to read '{}': {e}", config_path.display());
+    let (core, enabled) = match serve_config(config_path) {
+        Ok(config) => config,
+        Err(reason) => {
+            let _ = writeln!(err, "{reason}");
             return ExitCode::FAILURE;
         }
     };
-    let resolver = CompositeSecretResolver::new(
-        Some(FileSecretResolver::new("/run/secrets")),
-        EnvSecretResolver,
-    );
-    let Ok(resolved) = CorvetteConfig::from_yaml_template(&yaml, &resolver) else {
-        // Parser diagnostics can contain fragments of expanded secret values.
-        let _ = writeln!(err, "Config validation or secret resolution failed");
-        return ExitCode::FAILURE;
-    };
     let base = config_dir(config_path);
-    let worker = match pipeline::Cameras::prepare(&resolved.config, base) {
+    let mut weights = enrichments::Weights::default();
+    if weights.apply(base, enabled).is_err() {
+        let _ = writeln!(err, "Cannot load face weights");
+        return ExitCode::FAILURE;
+    }
+    let worker = match pipeline::Cameras::prepare(&core, base) {
         Ok(worker) => worker,
         Err(reason) => {
             let _ = writeln!(err, "Cannot start recording: {reason}");
@@ -308,7 +320,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         return ExitCode::FAILURE;
     };
 
-    let https = match resolved.config.https {
+    let https = match core.https.clone() {
         Some(config) => match rt.block_on(corvette_api::Https::bind(
             base,
             config,
@@ -322,7 +334,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         },
         None => None,
     };
-    let restream = match resolved.config.restream {
+    let restream = match &core.restream {
         Some(config) => match rt.block_on(corvette_api::restream::Listener::bind(
             config.port.get(),
             worker.mounts.clone(),
@@ -349,23 +361,35 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
     );
 
     let summary = rt.block_on(async move {
+        let mut listeners = tokio::task::JoinSet::new();
         if let Some(sig) = signal_hook {
+            #[cfg(unix)]
+            let reload = enrichments::Reload::install(config_path, core, weights)?;
             tokio::spawn(async move {
+                #[cfg(unix)]
+                tokio::select! {
+                    _ = shutdown_signal() => (),
+                    () = reload.watch() => tracing::error!("reload handler stopped"),
+                }
+                #[cfg(not(unix))]
                 let _ = shutdown_signal().await;
                 sig.cancel();
             });
         }
-        let mut listeners = tokio::task::JoinSet::new();
         if let Some(listener) = restream {
             listeners.spawn(listener.serve());
         }
         if let Some(listener) = https {
             listeners.spawn(listener.serve());
         }
-        supervisor.run_cameras(cameras).await
+        Ok::<_, std::io::Error>(supervisor.run_cameras(cameras).await)
     });
 
     rt.shutdown_background();
+    let Ok(summary) = summary else {
+        let _ = writeln!(err, "Failed to install reload signal handler");
+        return ExitCode::FAILURE;
+    };
     let _ = writeln!(
         out,
         "Supervisor stopped: {} cameras, {} restarts, timed_out={}",

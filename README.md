@@ -303,9 +303,37 @@ Remove the section to disable the listener (the default).
   eight-packet queue and starts on a keyframe. Retry after an offline camera
   returns, or reconnect for fresh SDP after the source or its parameters change.
 
+## Optional face model loading
+
+`serve` on Unix can keep a detector and recognizer in memory. This loads
+**weights only**, not inference, identification or a face database. No model
+is downloaded, bundled, scanned or parsed by default. There is no model upload
+route or enrichment IPC service.
+
+1. In a trusted `models/` directory next to the YAML, install
+   `face-detector.safetensors` and `face-recognizer.safetensors`. Use regular
+   files, not symlinks (including `models/`). Each file must contain nonempty
+   tensor data, at most 256 MiB total per file and at most 1 MiB of header.
+   Verify provenance, hashes, model roles and licensing before installation;
+   the loader checks container structure, not identity or architecture.
+2. Set the top-level `face_recognition: {enabled: true}` in the YAML. Allow
+   enough RAM for both files in addition to the recorder. Startup fails if
+   the requested pair cannot be loaded.
+3. For a running process, atomically replace the config and send `kill -HUP
+   <serve-pid>` to apply just this toggle. Check the `resident face weights`
+   byte count or `reload rejected` log before another change. Invalid settings,
+   a failed load or unrelated changes to the typed configuration leave the
+   previous state intact. Other settings require a restart.
+4. Set `enabled: false` or omit `face_recognition` and reload to unmap both
+   files. An unchanged setting does not reread models; disable and re-enable
+   to pick up new weights. Camera workers stay running throughout.
+
 ## Quickstart Developer Commands
 
 ```bash
+# Verify release RSS and continuity: record, add active/stalled viewers, toggle test weights
+just recording-gate
+
 # Run formatting, strict clippy, unit/integration tests, supply-chain audit, requirements verification, and CRAP <= 30 gate
 just preflight
 
