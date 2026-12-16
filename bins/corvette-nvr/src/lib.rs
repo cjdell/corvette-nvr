@@ -473,7 +473,7 @@ mod tests {
             &mut err,
         );
         assert_eq!(code, ExitCode::SUCCESS);
-        assert!(String::from_utf8_lossy(&out).contains("15 epics, 86 requirements"));
+        assert!(String::from_utf8_lossy(&out).contains("15 epics, 88 requirements"));
 
         let tmp_cfg = std::env::temp_dir().join(format!("corvette_cli_{}.yml", std::process::id()));
         fs::write(
