@@ -183,3 +183,17 @@ fn fractional_rate_uses_media_origin_and_ignores_late_samples() {
     }
     assert!(c.sample(i64::MAX));
 }
+
+// @REQ-MOT-001
+#[test]
+fn adjacent_bytes_across_a_row_boundary_are_not_neighbours() {
+    let rows = [0, 0, 255, 255, 0, 0];
+    let policy = Motion {
+        contour_area: 2,
+        ..Motion::default()
+    };
+    assert_eq!(
+        Detector::default().compare(&rows, &[0; 6], 3, 2, policy),
+        Some(&[][..])
+    );
+}

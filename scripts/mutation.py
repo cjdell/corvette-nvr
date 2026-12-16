@@ -89,7 +89,7 @@ def main():
         for name in sorted({scope(m) for m in selected}):
             print(name, flush=True)
         if not args.list:
-            subprocess.run([*cargo, '--test-workspace', 'true', '--jobs', '4'], check=True)
+            raise SystemExit(subprocess.call([*cargo, '--test-workspace', 'true', '--jobs', '4']))
 
 
 if __name__ == '__main__':
