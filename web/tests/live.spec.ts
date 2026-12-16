@@ -1,4 +1,4 @@
-import { expect, test, chromium, type Page, type WebSocket } from '@playwright/test';
+import { expect, test, chromium, request, type Page, type WebSocket } from '@playwright/test';
 import { spawn } from 'node:child_process';
 import { X509Certificate, createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -37,14 +37,35 @@ async function playing(page: Page, count: number) {
   )), { timeout: 10000 }).toBe(true);
 }
 
+function launch(pin: string, mobile: boolean) {
+  return chromium.launchPersistentContext('', { channel: 'chrome', args: [`--ignore-certificate-errors-spki-list=${pin}`],
+        isMobile: mobile, hasTouch: mobile,
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+}
+
+// Delay a parsed snapshot, even if the request is subsequently cancelled.
+async function pauseSnapshot(page: Page) {
+  return page.evaluateHandle(() => new Promise<() => void>(ready => {
+    const original = window.fetch;
+    window.fetch = async (...args) => {
+      const reply = await original(...args);
+      if (args[0] === '/api/live-view') {
+        window.fetch = original;
+        const snapshot = await reply.json();
+        reply.json = () => new Promise(resolve => ready(() => resolve(snapshot)));
+      }
+      return reply;
+    };
+    window.dispatchEvent(new Event('pageshow'));
+  }));
+}
+
 for (const mobile of [false, true]) {
   // @REQ-UI-003 @REQ-STR-002 @REQ-SEC-006
   test(`embedded live dashboard on ${mobile ? 'mobile' : 'desktop'}`, async () => {
     test.setTimeout(60000);
     const fixture = await start();
-    const browser = await chromium.launchPersistentContext('', { channel: 'chrome', args: [`--ignore-certificate-errors-spki-list=${fixture.pin}`],
-        isMobile: mobile, hasTouch: mobile,
-        viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
+    const browser = await launch(fixture.pin, mobile);
     try {
       const page = await browser.newPage();
       const errors: string[] = [];
@@ -124,6 +145,83 @@ for (const mobile of [false, true]) {
       expect(await page.evaluate(async () => [localStorage.length, sessionStorage.length, ...(await caches.keys())])).toEqual([0, 0]);
       expect(errors).toEqual([]);
     } finally {
+      await browser.close();
+      await fixture.stop();
+    }
+  });
+
+  // @REQ-UI-009 @REQ-ING-006
+  test(`Live privacy on ${mobile ? 'mobile' : 'desktop'}`, async () => {
+    test.setTimeout(60000);
+    const fixture = await start();
+    const browser = await launch(fixture.pin, mobile);
+    const admin = await request.newContext({ baseURL: fixture.origin, ignoreHTTPSErrors: true });
+    try {
+      expect((await admin.post('/api/login', {data:{user:'admin',password:'local-fixture credential'}})).ok()).toBeTruthy();
+      async function hold(on: boolean) {
+        const reply = await admin.fetch('/api/door/privacy', {method: on ? 'PUT' : 'DELETE'});
+        expect(reply.status()).toBe(204);
+      }
+      await hold(true);
+      const page = await browser.newPage();
+      const opened: string[] = [];
+      page.on('websocket', socket => opened.push(new URL(socket.url()).pathname));
+      await page.goto(fixture.origin);
+      await signIn(page);
+      await playing(page, 1);
+      expect(opened).toEqual(['/api/live/yard/mse']);
+      const yard = await page.locator('video').getAttribute('src');
+      await hold(false);
+      await playing(page, 2);
+      await expect(page.locator('article strong')).toHaveText(['door', 'yard']);
+      await page.getByLabel('Favorite door').click();
+      await expect(page.getByLabel('Favorite door')).toHaveAttribute('aria-pressed','true');
+      const other = await browser.newPage();
+      await other.goto(fixture.origin);
+      await other.getByRole('button', {name:'Favorites'}).click();
+      await playing(other, 1);
+      await other.getByLabel('Focus door').click();
+      const old = await other.locator('video').elementHandle();
+      await hold(true);
+      await expect(other.locator('video')).toHaveCount(0);
+      await expect(other.getByRole('button', {name:'Favorites'})).toHaveAttribute('aria-pressed','true');
+      await expect.poll(() => old!.evaluate(v => v.getAttribute('src'))).toBeNull();
+      await playing(page, 1);
+      expect(await page.locator('video').getAttribute('src')).toBe(yard);
+      await page.getByLabel('Focus yard').click();
+      await hold(false);
+      await playing(other, 1);
+      await expect(other.getByLabel('Focus door')).toBeVisible();
+      await expect(other.getByLabel('Favorite door')).toHaveAttribute('aria-pressed','true');
+      await expect(page.getByLabel('Exit focus')).toBeVisible();
+      expect(opened).toEqual(['/api/live/yard/mse','/api/live/door/mse']);
+      await page.getByLabel('Exit focus').click();
+      await playing(page, 2);
+
+      // If both transitions happen during a poll, the new admission must
+      // replace the player even though the camera list didn't change.
+      const first = await page.locator('video').first().elementHandle();
+      const paused = await pauseSnapshot(page);
+      await hold(true);
+      await hold(false);
+      await paused.evaluate(resume => resume());
+      await expect.poll(() => first!.evaluate(v => v.isConnected)).toBe(false);
+      await playing(page, 2);
+      expect(await page.locator('video').last().getAttribute('src')).toBe(yard);
+
+      const stale = await pauseSnapshot(page);
+      await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+      await expect(page.locator('video')).toHaveCount(0);
+      await hold(true);
+      await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+      await playing(page, 1);
+      const before = opened.length;
+      await stale.evaluate(resume => resume());
+      await page.waitForResponse('**/api/live-view');
+      expect(opened).toHaveLength(before);
+      await expect(page.locator('article strong')).toHaveText(['yard']);
+    } finally {
+      await admin.dispose();
       await browser.close();
       await fixture.stop();
     }

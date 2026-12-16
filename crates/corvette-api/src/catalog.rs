@@ -276,6 +276,13 @@ impl Catalog {
         json!({"cameras":cameras,"detectors":{},"mqtt":{"enabled":false},"auth":{"enabled":true}})
     }
 
+    pub(crate) fn live_view(&self) -> HashMap<&str, u64> {
+        self.cameras
+            .iter()
+            .filter_map(|(id, cam)| Some((id.as_str(), cam.privacy.generation()?)))
+            .collect()
+    }
+
     pub(crate) fn stats(&self) -> Value {
         let cameras = self.project(|_, cam| cam.stats());
         json!({"cameras":cameras,"service":{"version":VERSION,"uptime":self.started.elapsed().as_secs()},"detectors":{},"detection_fps":0.0})

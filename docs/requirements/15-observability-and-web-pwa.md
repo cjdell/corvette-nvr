@@ -123,3 +123,19 @@
 ### Behavioural Acceptance Criteria
 - **Given** an admin edits camera-level overrides in Settings UI, **When** they click Save All or Reset to Global Default, **Then** unsaved diffs are summarised, validated, and hot-reloaded (or prompt for restart only if restart-required fields changed).
 - **Given** the Playwright E2E test suite running against a live `corvette-nvr` test instance, **When** `just preflight` executes browser tests, **Then** auth, Live, Review, Settings, Profiles, and RBAC flows pass across desktop and mobile viewports.
+
+---
+
+## REQ-UI-009: Privacy-aware Live camera membership
+
+- **Priority:** `P0`
+- **Milestone:** `M2`
+- **Labels:** `domain:ui`, `security`
+- **Upstream Reference:** Corvette extension to `web/src/pages/Live.tsx`
+- **Elastic Hardware Behaviour:** Share one bounded authenticated state refresh across tiles. Keep unaffected players mounted and avoid hidden media subscriptions.
+- **Security Constraints:** Only fresh, server-authorized admissions permit playback. Never infer privacy from a stream failure or change camera settings. Never restore a stale frame, bypass another hold or reveal ungranted identifiers.
+
+### Behavioural Acceptance Criteria
+- **Given** a private camera or unknown bound privacy state, **When** Live opens or state changes, **Then** remove the tile from All and Favorites without reload, exit its focus, clear frames and retries, reflow the grid and preserve the saved favorite even when the group becomes empty.
+- **Given** a fresh authorized snapshot after every hold clears, **When** an enabled, granted camera returns, **Then** restore it once in the correct sorted group with a new player without stealing focus. Offline alone is not private.
+- **Given** multiple clients, delayed replies, reconnects or rapid toggles, **When** Live refreshes or returns to the foreground, **Then** ignore obsolete snapshots, preserve unaffected playback and stop all subscriptions on logout. Verify synthetic desktop and mobile sources.

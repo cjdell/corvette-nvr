@@ -1,6 +1,6 @@
 # Corvette NVR — Requirements Traceability Matrix
 
-This matrix maps all **15 Epics** and **88 Requirements** in `docs/requirements/` across **9 Milestones (`M0`–`M8`)** and upstream Frigate `v0.18.4` references.
+This matrix maps all **15 Epics** and **89 Requirements** in `docs/requirements/` across **9 Milestones (`M0`–`M8`)** and upstream Frigate `v0.18.4` references.
 
 ## Milestones
 
@@ -18,7 +18,7 @@ This matrix maps all **15 Epics** and **88 Requirements** in `docs/requirements/
 
 ---
 
-## Complete Requirements Matrix (88 Requirements)
+## Complete Requirements Matrix (89 Requirements)
 
 | Req ID | Epic | Milestone | Priority | Title | Upstream Frigate Reference |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -110,6 +110,7 @@ This matrix maps all **15 Epics** and **88 Requirements** in `docs/requirements/
 | `REQ-UI-006` | `EPIC-15` | `M6` | `P2` | Exports/Cases, Media Sync, Face Library & Classification Wizard UI | `web/src/pages/Exports.tsx`, `FaceLibrary.tsx`, `ClassificationModel.tsx` |
 | `REQ-UI-007` | `EPIC-15` | `M4` | `P1` | Setup/Add-Camera Wizards, Polygon Mask/Zone Editor & Debug Replay UI | `web/src/pages/SetupWizard.tsx`, `Replay.tsx` |
 | `REQ-UI-008` | `EPIC-15` | `M4` | `P1` | Schema-Driven Hot-Reload Settings UI, Profiles, i18n & Playwright E2E | `web/src/pages/Settings.tsx` & `web/public/locales/` |
+| `REQ-UI-009` | `EPIC-15` | `M2` | `P0` | Privacy-aware Live camera membership | Corvette extension to `web/src/pages/Live.tsx` |
 
 ---
 

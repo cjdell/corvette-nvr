@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState, type SubmitEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import { followAdmissions, type Admissions } from './admissions';
 import { watch } from './player';
 
 const icons = {
@@ -62,15 +63,12 @@ function Login({ refresh }: { refresh: () => void }) {
 }
 
 type Account = { username: string; role: string };
-type Dashboard = Account & { ids: string[]; favorites: string[] };
-type Config = { cameras: Record<string, {enabled: boolean}> };
+type Dashboard = Account & { favorites: string[] };
 async function dashboard(): Promise<Dashboard | null> {
   if (!await read<boolean>('/session')) return null;
   const account = await read<Account>('/api/profile');
-  const config = await read<Config>('/api/config');
   const favorites = await read<string[]>('/api/favorites');
-  const ids = Object.keys(config.cameras).filter(id => config.cameras[id].enabled).sort();
-  return { ...account, ids, favorites };
+  return { ...account, favorites };
 }
 
 interface TileProps {
@@ -105,23 +103,30 @@ function pageSize() {
   if (hints.connection?.saveData || navigator.hardwareConcurrency <= 2) return 1;
   return matchMedia('(max-width: 720px)').matches ? 2 : 4;
 }
-function Live({ data, signOut }: {data: Dashboard; signOut: () => void}) {
+function Live({ data, signOut, expired }: {data: Dashboard; signOut: () => void; expired: () => void}) {
   const [favorites, setFavorites] = useState(data.favorites);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [filtered, setFiltered] = useState(false);
-  const [focus, setFocus] = useState('');
+  const [cameras, setCameras] = useState<Admissions>();
+  const [selected, setSelected] = useState<{id: string; generation: number}>();
+  useEffect(() => followAdmissions(data.username, next => {
+    setCameras(next);
+    setSelected(old => old && next?.[old.id] === old.generation ? old : undefined);
+  }, expired), [data.username, expired]);
+  const focus = selected?.id;
+  const ids = Object.keys(cameras ?? {}).sort();
   const [offset, setOffset] = useState(0);
   const [size, setSize] = useState(pageSize);
-  const group = filtered ? data.ids.filter(id => favorites.includes(id)) : data.ids;
+  const group = filtered ? ids.filter(id => favorites.includes(id)) : ids;
   const start = offset < group.length ? offset : 0;
   const visible = focus ? [focus] : group.slice(start, start + size);
   function select(starred: boolean) {
-    setFocus(''); setFiltered(starred); setOffset(0);
+    setSelected(undefined); setFiltered(starred); setOffset(0);
   }
   useEffect(() => {
     const resize = () => { setSize(pageSize()); setOffset(0); };
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setFocus(''); };
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') setSelected(undefined); };
     window.addEventListener('resize', resize);
     window.addEventListener('keydown', key);
     return () => { window.removeEventListener('resize', resize); window.removeEventListener('keydown', key); };
@@ -133,7 +138,7 @@ function Live({ data, signOut }: {data: Dashboard; signOut: () => void}) {
       const result = await request('/api/favorites', { username: data.username, cameras });
       if (!result.ok) throw Error();
       setFavorites(cameras);
-      if (filtered) setFocus('');
+      if (filtered) setSelected(undefined);
     } catch { setError('Could not save favorites. Try again.'); }
     finally { setSaving(false); }
   }
@@ -143,16 +148,17 @@ function Live({ data, signOut }: {data: Dashboard; signOut: () => void}) {
     <section className="live">
       <div className="toolbar">
         <h1>Live view</h1>
-        {focus ? <button onClick={() => setFocus('')}><Icon name="left"/>Back to grid</button> :
+        {focus ? <button onClick={() => setSelected(undefined)}><Icon name="left"/>Back to grid</button> :
           <nav aria-label="Camera groups">
             <button aria-pressed={!filtered} onClick={() => select(false)}><Icon name="grid"/>All cameras</button>
             <button aria-pressed={filtered} disabled={saving} onClick={() => select(true)}><Icon name="star"/>Favorites</button>
           </nav>}
       </div>
       {error && <p role="alert">{error}</p>}
-      {!visible.length && <p className="empty">{filtered ? 'Star a camera in All cameras to add it here.' : 'No enabled cameras are available for this account.'}</p>}
-      <div className="grid">{visible.map(id => <Tile key={id} id={id} focused={!!focus}
-        favorite={favorites.includes(id)} busy={saving} toggle={() => toggle(id)} focus={() => setFocus(focus ? '' : id)}/>)}</div>
+      {!cameras && <p className="empty" role="status">Checking available cameras…</p>}
+      {cameras && !visible.length && <p className="empty">{filtered ? 'No favorites are available right now.' : 'No enabled cameras are available for this account.'}</p>}
+      <div className="grid">{cameras && visible.map(id => <Tile key={`${id}:${cameras[id]}`} id={id} focused={!!focus}
+        favorite={favorites.includes(id)} busy={saving} toggle={() => toggle(id)} focus={() => setSelected(focus ? undefined : {id, generation: cameras[id]})}/>)}</div>
       {!focus && group.length > size && <div className="pager">
         <button aria-label="Previous cameras" disabled={!start} onClick={() => setOffset(start - size)}><Icon name="left"/></button>
         {start+1}–{start+visible.length} of {group.length}
@@ -171,17 +177,7 @@ function App() {
     catch { setFailure('Cannot reach the recorder.'); }
   }
   useEffect(() => { void refresh(); }, []);
-  useEffect(() => {
-    if (!data) return;
-    let disposed = false;
-    async function verify() {
-      const current = await dashboard().catch(() => null);
-      if (!disposed && current?.username !== data?.username) setData(current);
-    }
-    const timer = setInterval(verify, 15000);
-    window.addEventListener('pageshow', verify);
-    return () => { disposed = true; clearInterval(timer); window.removeEventListener('pageshow', verify); };
-  }, [data]);
+  const expired = useCallback(() => setData(null), []);
   async function signOut() {
     setData(undefined);
     try {
@@ -192,7 +188,7 @@ function App() {
   }
   if (failure) return <div className="empty" role="alert">{failure}<button onClick={refresh}>Retry</button></div>;
   if (data === undefined) return <div className="empty">Connecting…</div>;
-  return data ? <Live key={data.username} data={data} signOut={signOut}/> : <Login refresh={refresh}/>;
+  return data ? <Live key={data.username} data={data} signOut={signOut} expired={expired}/> : <Login refresh={refresh}/>;
 }
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => {});
 createRoot(document.getElementById('app')!).render(<App/>);

@@ -79,24 +79,42 @@ async fn browser_fixture() {
     bootstrap(&path, PASSWORD, true);
     provision(&path, Some("guest"), VIEWER, true);
     let server = client.start(&path).await;
-    let mut cameras = Vec::new();
-    for camera in [door, yard] {
-        cameras.push(rtsp::open(&camera, &rtsp::h264()).await.into_inner());
-    }
-    let cert = STANDARD.encode(fs::read(dir.join("chain.pem")).expect("certificate"));
-    println!("BROWSER https://{} {cert}", client.addr);
-    let mut done = tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()));
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    for n in 0_u16..120 {
-        tokio::select! {
-            _ = &mut done => break,
-            _ = tick.tick() => {
-                let frame = rtsp::AVC[usize::from(n % 2)].1;
-                for camera in &mut cameras {
-                    rtsp::send_units(camera, &[(n.into(), frame, true)], n+1).await;
+    // Independent tasks allow a held source to disconnect and later reconnect.
+    async fn stream(camera: TcpListener) {
+        use tokio::io::AsyncWriteExt;
+        loop {
+            // A hold may outlast the handshake helper's four-second accept deadline.
+            let mut socket = rtsp::negotiate(
+                camera.accept().await.expect("accept").0,
+                &rtsp::h264(),
+                false,
+            )
+            .await
+            .into_inner();
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            for n in 0_u16..240 {
+                tick.tick().await;
+                let nal = STANDARD
+                    .decode(rtsp::AVC[usize::from(n % 2)].1)
+                    .expect("frame");
+                let mut packet = Vec::new();
+                rtsp::append_rtp(&mut packet, n + 1, u32::from(n) * 45000, true, &nal);
+                if socket.write_all(&packet).await.is_err() {
+                    break;
                 }
             }
         }
+    }
+    let tasks = [door, yard].map(|camera| tokio::spawn(stream(camera)));
+    let cert = STANDARD.encode(fs::read(dir.join("chain.pem")).expect("certificate"));
+    println!("BROWSER https://{} {cert}", client.addr);
+    tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+        .await
+        .expect("stdin task")
+        .expect("stdin");
+    for task in tasks {
+        task.abort();
+        assert!(task.await.expect_err("still serving").is_cancelled());
     }
     server.stop(Signal::TERM, true).await;
 }

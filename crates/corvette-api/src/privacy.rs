@@ -19,6 +19,7 @@ pub struct Lease {
 }
 
 struct State {
+    generation: u64,
     admission: Admission,
     lease: Option<Lease>,
 }
@@ -71,6 +72,7 @@ impl Privacy {
             configured,
             marker,
             state: watch::channel(State {
+                generation: 0,
                 admission: Admission::Private,
                 lease: None,
             })
@@ -93,12 +95,21 @@ impl Privacy {
                 old.revoked.cancel();
             }
             state.admission = admission;
-            state.lease = (admission == Admission::Ready).then(|| Lease {
-                revoked: CancellationToken::new(),
-                _active: self.active.subscribe(),
+            state.lease = (admission == Admission::Ready).then(|| {
+                state.generation += 1;
+                Lease {
+                    revoked: CancellationToken::new(),
+                    _active: self.active.subscribe(),
+                }
             });
             true
         });
+    }
+
+    /// Identify a particular admission without retaining a lease while sending JSON.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        let state = self.state.borrow();
+        state.lease.as_ref().map(|_| state.generation)
     }
 
     pub(crate) fn private(&self) -> bool {
