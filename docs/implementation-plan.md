@@ -345,7 +345,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 - [#131](https://github.com/luizbon/corvette-nvr/pull/131) addresses
   [#130](https://github.com/luizbon/corvette-nvr/issues/130) (REQ-INT-006):
   retain numbered switch IDs in validation and TLS subscriptions. The PR tracks
-  gates and merge status. Real-device validation remains separate in #129.
+  [gates](https://github.com/luizbon/corvette-nvr/pull/131#issuecomment-7785339402)
+  passed; merged `faafec5`. Real-device validation remains separate in #129.
+- [#133](https://github.com/luizbon/corvette-nvr/pull/133) addresses #132
+  (REQ-STR-002, REQ-UI-009) and #128 (REQ-SEC-006). Check forward-only
+  catch-up, silent-stream replacement, unaffected tiles and logout during
+  refresh. See the PR for exact-head gates, merge status and alpha.3 field checks.
 
 ## After M2
 

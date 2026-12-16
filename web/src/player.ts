@@ -8,6 +8,13 @@ export function contentType(init: ArrayBuffer) {
   return `video/mp4; codecs="${video}${header.includes('mp4a') ? ',mp4a.40.2' : ''}"`;
 }
 
+// Stay within the newest range. Seeking to the oldest retained frame on each
+// append replays the same second indefinitely once the decoder falls behind.
+export function catchUp(position: number, start: number, end: number) {
+  if (end - position > 6) return Math.max(start, end - 2);
+  if (position < start) return start;
+}
+
 // Serialize append/remove operations; never accumulate an unbounded queue for a stalled decoder.
 function consumer(video: HTMLVideoElement, source: MediaSource, failed: () => void) {
   const pending: ArrayBuffer[] = [];
@@ -19,7 +26,8 @@ function consumer(video: HTMLVideoElement, source: MediaSource, failed: () => vo
       const spans = buffer.buffered;
       if (spans.length) {
         const last = spans.length - 1;
-        if (!started || spans.end(last) - video.currentTime > 6) video.currentTime = spans.start(last);
+        const target = catchUp(video.currentTime, spans.start(last), spans.end(last));
+        if (target !== undefined) video.currentTime = target;
         if (!started) {
           started = true;
           void video.play().catch(failed);
@@ -71,15 +79,36 @@ function mse(video: HTMLVideoElement, path: string, retry: () => void, fallback:
   };
 }
 
+// Three four-second fragment intervals allow for keyframe spacing and jitter.
+// Socket traffic, repeated playing events and backward jumps are not progress.
+function monitor(video: HTMLVideoElement, retry: () => void) {
+  let highWater = 0;
+  const deadline = () => window.setTimeout(retry, 12000);
+  let timer = deadline();
+  video.ontimeupdate = () => {
+    if (video.paused || video.seeking || video.currentTime <= highWater) return;
+    highWater = video.currentTime;
+    clearTimeout(timer);
+    timer = deadline();
+  };
+  return () => {
+    clearTimeout(timer);
+    video.ontimeupdate = null;
+  };
+}
+
 export function watch(video: HTMLVideoElement, id: string, status: (s: string) => void) {
   const path = `/api/live/${encodeURIComponent(id)}`;
   let closed = false;
   let generation = 0;
   let timer: number | undefined;
+  let stopMonitor: (() => void) | undefined;
   let detach: (() => void) | undefined;
   const hls = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
   function reset() {
     generation++;
+    stopMonitor?.();
+    stopMonitor = undefined;
     detach?.();
     detach = undefined;
     video.onplaying = video.onwaiting = video.onerror = null;
@@ -95,6 +124,7 @@ export function watch(video: HTMLVideoElement, id: string, status: (s: string) =
       status('Reconnecting');
       timer = window.setTimeout(() => start(native), 2000);
     }
+    stopMonitor = monitor(video, retry);
     status('Connecting');
     video.onplaying = () => status('Live');
     video.onwaiting = () => status('Buffering');

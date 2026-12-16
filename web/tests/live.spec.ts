@@ -68,6 +68,7 @@ for (const mobile of [false, true]) {
     const browser = await launch(fixture.pin, mobile);
     try {
       const page = await browser.newPage();
+      await page.clock.install();
       const errors: string[] = [];
       page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
       page.on('pageerror', err => errors.push(err.message));
@@ -130,6 +131,10 @@ for (const mobile of [false, true]) {
         await playing(page, 1);
         await onlyStream('door');
       }
+      // Hold an authenticated refresh across sign-out, then run past both
+      // the admission poll and player retry deadlines without a reload.
+      const pending = await pauseSnapshot(page);
+      const attempts = opened.length;
       const requests: string[] = [];
       page.on('request', req => {
         const path = new URL(req.url()).pathname;
@@ -138,6 +143,9 @@ for (const mobile of [false, true]) {
       await page.getByRole('button', { name: 'Sign out' }).click();
       await expect(page.getByLabel('Username')).toBeVisible();
       await expect.poll(() => streams.size).toBe(0);
+      await pending.evaluate(resume => resume());
+      await page.clock.runFor(15000);
+      expect(opened).toHaveLength(attempts);
       expect(requests).toEqual(['POST /api/logout']);
       await page.reload();
       await expect(page.getByLabel('Username')).toBeVisible();
@@ -227,3 +235,46 @@ for (const mobile of [false, true]) {
     }
   });
 }
+
+// @REQ-STR-002 @REQ-UI-009
+test('Live catches up forward and replaces only a silent socket', async () => {
+  test.setTimeout(90000);
+  const fixture = await start();
+  const browser = await launch(fixture.pin, false);
+  try {
+    const page = await browser.newPage();
+    let silent = false;
+    let connections = 0;
+    await page.routeWebSocket('**/door/mse', socket => {
+      const server = socket.connectToServer();
+      const first = ++connections === 1;
+      server.onMessage(data => { if (!first || !silent) socket.send(data); });
+    });
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await playing(page, 2);
+    const door = page.locator('video').first();
+    const yard = page.locator('video').last();
+    const intact = await yard.getAttribute('src');
+    const initial = await door.getAttribute('src');
+    // Accumulate a real contiguous buffer, with older frames still retained.
+    await expect.poll(() => door.evaluate((v: HTMLVideoElement) => v.currentTime - v.buffered.start(0))).toBeGreaterThan(1);
+    const paused = await door.evaluate((v: HTMLVideoElement) => { v.pause(); return v.currentTime; });
+    await expect.poll(() => door.evaluate((v: HTMLVideoElement) => v.currentTime), {timeout:10000}).not.toBe(paused);
+    expect(await door.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(paused);
+    await door.evaluate((v: HTMLVideoElement) => v.play());
+    expect(await door.getAttribute('src')).toBe(initial);
+    silent = true;
+    await expect.poll(() => connections, {timeout:22000}).toBe(2);
+    await playing(page, 2);
+    const fresh = await door.evaluate((v: HTMLVideoElement) => v.currentTime);
+    await expect.poll(() => door.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(fresh + 1);
+    await expect(page.locator('.badge').first()).toHaveText('Live');
+    expect(await door.getAttribute('src')).not.toBe(initial);
+    expect(await yard.getAttribute('src')).toBe(intact);
+    expect(connections).toBe(2);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
