@@ -97,6 +97,10 @@ impl PacketBus {
         self.add_queue(capacity, policy, Tracks::Published)
     }
 
+    pub fn subscribe_decode(&self) -> Result<PacketSubscription, MediaError> {
+        self.add_queue(4, BackpressurePolicy::DropOldest, Tracks::VideoOnly)
+    }
+
     pub fn subscribe_video(&self, capacity: usize) -> Result<PacketSubscription, MediaError> {
         self.add_queue(
             capacity,
@@ -235,18 +239,30 @@ impl PacketSubscription {
     /// Attempts to receive the next packet without awaiting.
     #[must_use]
     pub fn try_recv(&self) -> Option<Arc<EncodedPacket>> {
-        self.inner
+        self.pop_with_loss().map(|(packet, _)| packet)
+    }
+
+    fn pop_with_loss(&self) -> Option<(Arc<EncodedPacket>, u64)> {
+        let mut queue = self
+            .inner
             .queue
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let packet = queue.pop_front()?;
+        Some((packet, self.dropped_count()))
     }
 
     /// Awaits the next packet, returning `None` if the subscription was disconnected.
     pub async fn recv(&self) -> Option<Arc<EncodedPacket>> {
+        self.recv_with_loss().await.map(|(packet, _)| packet)
+    }
+
+    /// Sample loss under the same lock as the dequeue, so a concurrent eviction
+    /// after this packet cannot conceal a reference gap before the next one.
+    pub async fn recv_with_loss(&self) -> Option<(Arc<EncodedPacket>, u64)> {
         loop {
-            if let Some(pkt) = self.try_recv() {
-                return Some(pkt);
+            if let Some(item) = self.pop_with_loss() {
+                return Some(item);
             }
             if self.inner.closed.load(Ordering::Acquire) {
                 return None;

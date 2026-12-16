@@ -139,12 +139,23 @@ impl Supervisor {
 
     /// Launches one isolated task per camera, restarts faults with backoff, and flushes on shutdown.
     pub async fn run_cameras(&self, cameras: Vec<CameraId>) -> SupervisorSummary {
+        self.run_with_auxiliary(cameras, std::iter::empty()).await
+    }
+
+    /// Run additional independently retried inputs under the same cancellation
+    /// and drain deadline. Count physical cameras once, not once per source.
+    pub async fn run_with_auxiliary(
+        &self,
+        cameras: Vec<CameraId>,
+        auxiliary: impl Iterator<Item = (CameraId, Arc<dyn CameraWorker>)>,
+    ) -> SupervisorSummary {
         let cameras_started = cameras.len();
         let mut join_set = JoinSet::new();
-
-        for cam in cameras {
+        let primary = cameras
+            .into_iter()
+            .map(|cam| (cam, Arc::clone(&self.worker)));
+        for (cam, worker) in primary.chain(auxiliary) {
             let cancel = self.root_cancel.child_token();
-            let worker = Arc::clone(&self.worker);
             let config = self.config;
             join_set.spawn(async move { run_camera_loop(cam, cancel, worker, config).await });
         }

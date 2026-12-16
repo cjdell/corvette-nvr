@@ -77,7 +77,7 @@ fn partial_token(name: &std::ffi::OsStr) -> Option<&str> {
     valid_token(token).then_some(token)
 }
 
-fn parse_name(camera: &CameraId, name: &str) -> Option<NewRecordingSegment> {
+pub(crate) fn parse_name(camera: &CameraId, name: &str) -> Option<NewRecordingSegment> {
     let stem = name.strip_prefix("cv1_")?.strip_suffix(".mp4")?;
     let mut fields = stem.splitn(4, '_');
     let start = fields.next()?.parse().ok()?;

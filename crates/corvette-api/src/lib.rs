@@ -7,7 +7,7 @@ mod privacy;
 pub use privacy::{Lease, Privacy};
 mod rest;
 pub mod restream;
-pub use catalog::{Catalog, HealthFeed};
+pub use catalog::{Catalog, DecodeStats, HealthFeed};
 mod identity;
 mod limits;
 mod live;

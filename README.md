@@ -55,7 +55,7 @@ cargo run --release --bin corvette-nvr -- serve config.yml
 Use a trusted network: this version records video over plain RTSP/TCP, not
 RTSPS. Use H.264 or H.265 without reordered frames. No external media process is
 required. Recording needs one distinct `record` URL per enabled camera and
-positive continuous retention. Detect-only streams stay idle. This example starts
+positive continuous retention. Detect-only streams stay idle by default. This example starts
 no web listener or analytics.
 
 `storage` is optional; the example shows the defaults. Use a directory beneath
@@ -64,6 +64,51 @@ seconds per segment. An exclusive writer stores fMP4 files per camera and a
 shared `index.sqlite` there. Unprotected footage expires by policy; on Unix,
 free space below 256 MiB also triggers emergency cleanup towards 512 MiB free.
 Stop with Ctrl-C or SIGTERM on Unix. A timed-out or failed flush exits nonzero.
+
+## Optional CPU decoding
+
+Set `decode: true` on an enabled camera and assign `detect` to exactly one
+RTSP URL. Prefer a low-resolution, low-FPS substream on small CPUs. Example
+using a shared input:
+
+```yaml
+cameras:
+  driveway:
+    decode: true
+    record: {enabled: true, continuous_days: 3}
+    streams:
+      - url: 'rtsp://camera:${CORVETTE_CAMERA_PASSWORD}@192.168.1.20:554/stream1'
+        roles: [record, detect]
+```
+
+For independent connections, move `detect` to a second entry with its own URL.
+For decode only, omit recording and use `[detect]`. That role alone grants no
+live video. Camera privacy holds stop both inputs. Disabled decoding (also the
+Frigate import default) starts no decoder and needs no `detect` input.
+
+The CPU worker reads progressive, non-reordered 8-bit H.264/H.265 pictures
+up to 4096×2304 and emits tightly packed visible luma. It tries every frame;
+`detect_fps`, motion detection, hardware acceleration and inference are not
+implemented here. The live pipeline counts frames and discards the pixels.
+Recording always uses compressed packets. A four-packet decode queue evicts the
+oldest on overload. Loss, a format change or a decode error resets references;
+output waits for the next keyframe. With HTTPS, `/api/stats` reports per-camera
+`decoded_frames`, `decode_dropped` (queue evictions) and `decode_errors` for
+the latest decode session. A private camera reports zeroes. These counters are
+not object detection results or a health check of a separate recording source.
+
+For offline tests on Unix, `corvette_storage::replay::Replay::open` takes a
+trusted recordings root and one relative native `camera/cv1_….mp4` name. It
+opens a bounded regular file without following symlinks, checks the native
+one-fragment layout and advances by recorded media timestamps on each
+`next_frame()` call. It has no production sinks, network endpoint or UI.
+
+`rust_h264` 0.6.1 and `rust_h265` 0.4.1 (both MIT OR Apache-2.0) compile into
+the binary. Neither requires an external player, driver or AVX2 build flag.
+AVC has runtime SIMD dispatch; HEVC uses portable Rust. This is source-level
+compatibility, not a performance result on a legacy x86 host. Retain license
+notices in distributions and review any applicable codec patent obligations
+separately from software licensing.
 
 ## Optional loopback HTTPS
 

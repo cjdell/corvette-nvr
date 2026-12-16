@@ -26,7 +26,15 @@ fn stream_fps(frames: u64, pts_us: i64) -> f64 {
         / std::time::Duration::from_micros(pts_us.unsigned_abs()).as_secs_f64()
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct DecodeStats {
+    pub frames: u64,
+    pub errors: u64,
+    pub dropped: u64,
+}
+
 struct Camera {
+    decode: Option<watch::Sender<DecodeStats>>,
     enabled: bool,
     record: bool,
     snapshots: bool,
@@ -51,7 +59,14 @@ impl Camera {
         let status = self.status();
         let sample = self.health.borrow();
         let current = sample.as_ref().filter(|_| status != StreamStatus::Private);
+        let decode = self
+            .decode
+            .as_ref()
+            .filter(|_| status != StreamStatus::Private)
+            .map(|d| *d.borrow())
+            .unwrap_or_default();
         json!({
+            "decoded_frames":decode.frames, "decode_errors":decode.errors, "decode_dropped":decode.dropped,
             "status": status,
             "packets_received": current.map_or(0, |s| s.health.packets_received),
             "packets_dropped": current.map_or(0, |s| s.health.packets_dropped),
@@ -65,6 +80,7 @@ impl Camera {
 /// A writer for one authorized camera. Overwrite the last sample, never queue video.
 #[derive(Clone)]
 pub struct HealthFeed {
+    pub decode: Option<watch::Sender<DecodeStats>>,
     health: watch::Sender<Option<Sample>>,
     pub live: Feed,
 }
@@ -119,9 +135,11 @@ impl Catalog {
         }
         let (tx, _) = watch::channel(None);
         let live = Feed::default();
+        let decode = cam.decode.then(|| watch::channel(DecodeStats::default()).0);
         self.cameras.insert(
             cam.id.to_string(),
             Arc::new(Camera {
+                decode: decode.clone(),
                 enabled: cam.enabled,
                 record: cam.record.enabled,
                 snapshots: cam.snapshots.enabled,
@@ -131,7 +149,11 @@ impl Catalog {
                 privacy,
             }),
         );
-        Some(HealthFeed { health: tx, live })
+        Some(HealthFeed {
+            health: tx,
+            live,
+            decode,
+        })
     }
 
     pub fn attach_recordings(&mut self, index: Arc<StorageDb>) {

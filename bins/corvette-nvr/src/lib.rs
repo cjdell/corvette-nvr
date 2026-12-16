@@ -347,18 +347,17 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         },
         None => None,
     };
-    let cameras = worker.ids();
     let hooks = worker.hooks();
-    let supervisor = Supervisor::new(
-        SupervisorConfig {
-            backoff,
-            shutdown_timeout: Duration::from_secs(5),
-            max_restarts: None,
-        },
-        cancel,
-        Arc::new(worker),
-        hooks,
-    );
+    let (primary, secondary) = worker.split();
+    let cameras = primary.ids();
+    let extra = secondary.ids();
+    let detect: Arc<dyn corvette_runtime::CameraWorker> = Arc::new(secondary);
+    let policy = SupervisorConfig {
+        backoff,
+        shutdown_timeout: Duration::from_secs(5),
+        max_restarts: None,
+    };
+    let supervisor = Supervisor::new(policy, cancel, Arc::new(primary), hooks);
 
     let summary = rt.block_on(async move {
         let mut listeners = tokio::task::JoinSet::new();
@@ -382,7 +381,9 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         if let Some(listener) = https {
             listeners.spawn(listener.serve());
         }
-        Ok::<_, std::io::Error>(supervisor.run_cameras(cameras).await)
+        let auxiliary = extra.into_iter().map(|id| (id, detect.clone()));
+        let summary = supervisor.run_with_auxiliary(cameras, auxiliary).await;
+        Ok::<_, std::io::Error>(summary)
     });
 
     rt.shutdown_background();

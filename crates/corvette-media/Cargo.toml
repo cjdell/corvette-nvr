@@ -9,6 +9,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+rust_h264.workspace = true
+rust_h265.workspace = true
 base64 = { workspace = true }
 bytes = { workspace = true }
 corvette-domain = { workspace = true }

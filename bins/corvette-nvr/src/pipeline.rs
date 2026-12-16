@@ -1,5 +1,6 @@
 //! Application wiring: one recorder subscription per effective recording source.
 use crate::recording::{Archive, Recording};
+use corvette_api::DecodeStats;
 use corvette_api::restream::{Mounts, Publisher};
 use corvette_config::{CorvetteConfig, EffectiveCameraConfig};
 use corvette_domain::{CameraId, StreamRole};
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 struct Input {
     privacy: Arc<corvette_api::Privacy>,
     config: RtspIngestConfig,
+    decode: Option<watch::Sender<DecodeStats>>,
     audio: bool,
     capacity: usize,
     recording: Option<Recording>,
@@ -31,6 +34,7 @@ pub(crate) struct Cameras {
     pub(crate) mounts: Arc<Mounts>,
     pub(crate) catalog: Arc<corvette_api::Catalog>,
     inputs: BTreeMap<CameraId, Option<Input>>,
+    secondary: Workers,
 }
 
 fn source(
@@ -52,20 +56,48 @@ fn source(
     if sources.any(|s| s.url != input.url) {
         return Err("record and live require a shared RTSP source");
     }
-    let endpoint = validate_rtsp_endpoint(&input.url).map_err(|_| "invalid recording endpoint")?;
-    if endpoint.scheme() != "rtsp" {
-        return Err("recording requires RTSP; TLS transport is unavailable");
-    }
-    Ok(Some(RtspIngestConfig {
-        camera_id: cam.id.clone(),
-        role: if record {
+    endpoint(
+        cam,
+        input,
+        if record {
             StreamRole::Record
         } else {
             StreamRole::Live
         },
+    )
+    .map(Some)
+}
+
+fn detect(cam: &EffectiveCameraConfig) -> Result<Option<RtspIngestConfig>, &'static str> {
+    if !cam.decode {
+        return Ok(None);
+    }
+    let mut candidates = cam
+        .streams
+        .iter()
+        .filter(|s| s.roles.contains(&StreamRole::Detect));
+    let input = candidates.next().ok_or("decode requires a detect input")?;
+    if candidates.any(|s| s.url != input.url) {
+        return Err("decode requires one detect source");
+    }
+    endpoint(cam, input, StreamRole::Detect).map(Some)
+}
+
+fn endpoint(
+    cam: &EffectiveCameraConfig,
+    input: &corvette_config::StreamInputConfig,
+    role: StreamRole,
+) -> Result<RtspIngestConfig, &'static str> {
+    let endpoint = validate_rtsp_endpoint(&input.url).map_err(|_| "invalid recording endpoint")?;
+    if endpoint.scheme() != "rtsp" {
+        return Err("recording requires RTSP; TLS transport is unavailable");
+    }
+    Ok(RtspIngestConfig {
+        camera_id: cam.id.clone(),
+        role,
         url: input.url.clone(),
         max_payload_bytes: MAX_PACKET_PAYLOAD_BYTES,
-    }))
+    })
 }
 
 impl Cameras {
@@ -92,7 +124,8 @@ impl Cameras {
                 if publisher.is_some() && plan.is_none() {
                     return Err("restream requires a live or active recording source");
                 }
-                plans.push((plan, cam, feed, publisher, privacy));
+                let detection = detect(&cam)?;
+                plans.push((plan, cam, feed, publisher, privacy, detection));
             }
         }
         // Resolve every source before touching the filesystem. An idle NVR needs no archive.
@@ -106,7 +139,31 @@ impl Cameras {
             catalog.attach_recordings(store.db.clone());
         }
         let mut inputs = BTreeMap::new();
-        for (plan, cam, feed, publisher, privacy) in plans {
+        let mut secondary = BTreeMap::new();
+        for (plan, cam, feed, publisher, privacy, detection) in plans {
+            let mut decode = detection.as_ref().map(|_| {
+                feed.as_ref()
+                    .and_then(|f| f.decode.clone())
+                    .unwrap_or_else(|| watch::channel(DecodeStats::default()).0)
+            });
+            if let (Some(main), Some(config)) = (&plan, &detection)
+                && main.url != config.url
+            {
+                secondary.insert(
+                    cam.id.clone(),
+                    Some(Input {
+                        privacy: privacy.clone(),
+                        config: config.clone(),
+                        audio: false,
+                        capacity: cfg.storage.queue_packets,
+                        recording: None,
+                        publisher: None,
+                        feed: None,
+                        decode: decode.take(),
+                    }),
+                );
+            }
+            let plan = plan.or(detection);
             let input = if let Some(config) = plan {
                 let recording = archive
                     .as_ref()
@@ -122,6 +179,7 @@ impl Cameras {
                     .transpose()
                     .map_err(|_| "cannot recover recording index")?;
                 Some(Input {
+                    decode,
                     privacy,
                     audio: cam
                         .streams
@@ -140,13 +198,14 @@ impl Cameras {
         }
         Ok(Self {
             inputs,
+            secondary: Workers(secondary),
             mounts: Arc::new(mounts),
             catalog: Arc::new(catalog),
         })
     }
 
-    pub(crate) fn ids(&self) -> Vec<CameraId> {
-        self.inputs.keys().cloned().collect()
+    pub(crate) fn split(self) -> (Workers, Workers) {
+        (Workers(self.inputs), self.secondary)
     }
 
     pub(crate) fn hooks(&self) -> Vec<Arc<dyn FlushHook>> {
@@ -159,18 +218,24 @@ impl Cameras {
     }
 }
 
-impl CameraWorker for Cameras {
+pub(crate) struct Workers(BTreeMap<CameraId, Option<Input>>);
+impl Workers {
+    pub(crate) fn ids(&self) -> Vec<CameraId> {
+        self.0.keys().cloned().collect()
+    }
+}
+impl CameraWorker for Workers {
     fn run(
         &self,
         id: CameraId,
         cancel: CancellationToken,
     ) -> BoxFuture<'static, Result<(), RuntimeError>> {
-        let input = self.inputs.get(&id).cloned().flatten();
+        let input = self.0.get(&id).cloned().flatten();
         Box::pin(async move {
             if let Some(input) = input {
                 input.run(cancel).await
             } else {
-                // No consumer for a detect-only or zero-retention stream in M1.
+                // No enabled consumer for this camera.
                 cancel.cancelled().await;
                 Ok(())
             }
@@ -233,7 +298,13 @@ impl Input {
             .subscribe_video(self.capacity)
             .map_err(|_| stream_error())?;
         let mut relay = JoinSet::new();
-        if let Some(feed) = &self.feed {
+        if let Some(stats) = &self.decode {
+            let detect = bus.subscribe_decode().map_err(|_| stream_error())?;
+            relay.spawn(decode_loop(detect, stats.clone()));
+        }
+        if let Some(feed) = &self.feed
+            && self.config.role != StreamRole::Detect
+        {
             let live = bus.subscribe_live(self.audio).map_err(|_| stream_error())?;
             relay.spawn(feed.live.clone().relay(live));
         }
@@ -254,8 +325,8 @@ impl Input {
         if let Some(publisher) = &self.publisher {
             publisher.set_source(None);
         }
+        relay.shutdown().await;
         if let Some(feed) = &self.feed {
-            relay.shutdown().await;
             feed.disconnect();
         }
         // Stop the producer before draining; DESCRIBE/SETUP may still be pending.
@@ -339,6 +410,39 @@ impl Input {
     }
 }
 
+/// Only this subscriber waits for the CPU pool. A decoder failure invalidates
+/// its own references, never the recording subscription or the RTSP session.
+async fn decode_loop(sub: PacketSubscription, stats: watch::Sender<DecodeStats>) {
+    use corvette_media::decode::CpuDecoder;
+    let mut decoder = CpuDecoder::default();
+    let mut sample = DecodeStats::default();
+    stats.send_replace(sample);
+    while let Some((packet, dropped)) = sub.recv_with_loss().await {
+        if dropped != sample.dropped {
+            decoder = CpuDecoder::default();
+            sample.dropped = dropped;
+        }
+        let result = tokio::task::spawn_blocking(move || {
+            let frame = decoder.push(&packet);
+            (decoder, frame)
+        })
+        .await;
+        match result {
+            Ok((state, Ok(frame))) => {
+                decoder = state;
+                if frame.is_some() {
+                    sample.frames += 1;
+                }
+            }
+            _ => {
+                decoder = CpuDecoder::default();
+                sample.errors += 1;
+            }
+        }
+        stats.send_replace(sample);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -363,7 +467,7 @@ mod tests {
             let cameras = Cameras::prepare(&config(policy), dir.path()).expect("idle");
             assert!(cameras.hooks().is_empty());
             assert!(cameras.inputs.values().all(Option::is_none));
-            assert_eq!(cameras.ids().len(), 1);
+            assert_eq!(cameras.inputs.len(), 1);
         }
         let mut cfg = config("enabled: true, continuous_days: 1");
         let streams = &mut cfg.cameras.get_mut("door").expect("door").streams;
@@ -466,5 +570,56 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_secs(10));
         assert!(!file.exists());
         assert!(db.list_segments_for_camera(&id).expect("reaped").is_empty());
+    }
+
+    // @REQ-ING-003
+    #[test]
+    fn decode_only_accepts_one_explicit_source() {
+        let mut cfg = config("enabled: false, continuous_days: 0");
+        let id = CameraId::new("door").expect("id");
+        let mut cam = cfg.effective_camera_state(&id).expect("cam");
+        cam.decode = true;
+        assert!(detect(&cam).is_err());
+        cam.streams[0].roles.push(StreamRole::Detect);
+        cam.streams.push(cam.streams[0].clone());
+        assert!(detect(&cam).expect("duplicate").is_some());
+        cam.streams[1].url =
+            corvette_security::RedactedUrl::parse("rtsp://192.0.2.2/video").expect("second");
+        assert!(detect(&cam).is_err());
+        cfg.cameras.get_mut("door").expect("door").streams = cam.streams;
+        assert!(
+            detect(&cfg.effective_camera_state(&id).expect("cam"))
+                .expect("disabled")
+                .is_none()
+        );
+    }
+
+    // @REQ-ING-003 @REQ-SEC-009
+    #[tokio::test]
+    async fn overrun_and_decode_errors_are_reported_separately() {
+        let id = CameraId::new("cam").expect("id");
+        let bus = PacketBus::new(id.clone());
+        let sub = bus.subscribe_decode().expect("queue");
+        for pts_us in 0..6 {
+            bus.publish(Arc::new(EncodedPacket {
+                camera_id: id.clone(),
+                role: StreamRole::Detect,
+                codec: MediaCodec::H264,
+                video: None,
+                pts_us,
+                dts_us: pts_us,
+                is_keyframe: true,
+                payload: vec![1].into(),
+            }));
+        }
+        let (tx, mut stats) = watch::channel(DecodeStats::default());
+        let task = tokio::spawn(decode_loop(sub, tx));
+        tokio::time::timeout(Duration::from_secs(1), stats.wait_for(|s| s.errors == 4))
+            .await
+            .expect("decode deadline")
+            .expect("metrics");
+        assert_eq!(stats.borrow().dropped, 2);
+        assert_eq!(stats.borrow().frames, 0);
+        task.abort();
     }
 }

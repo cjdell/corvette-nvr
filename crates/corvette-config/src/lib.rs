@@ -296,6 +296,9 @@ pub struct CameraConfig {
     /// Independent operator hold; an API clear cannot override this.
     #[serde(default)]
     pub privacy_hold: bool,
+    /// Opt into software decoding of the detect role.
+    #[serde(default)]
+    pub decode: bool,
     /// Native Corvette stream inputs.
     #[serde(default)]
     pub streams: Vec<StreamInputConfig>,
@@ -369,6 +372,8 @@ pub struct EffectiveCameraConfig {
     pub enabled: bool,
     /// Configured hold, independent of the mutable administrator hold.
     pub privacy_hold: bool,
+    /// Software decode enabled explicitly.
+    pub decode: bool,
     /// Effective stream inputs.
     pub streams: Vec<StreamInputConfig>,
     /// Effective detection FPS.
@@ -413,6 +418,7 @@ impl CorvetteConfig {
             id: id.clone(),
             enabled: override_cfg.and_then(|o| o.enabled).unwrap_or(cam.enabled),
             privacy_hold: cam.privacy_hold,
+            decode: cam.decode,
             streams: cam.streams.clone(),
             detect_fps: override_cfg.and_then(|o| o.detect_fps).unwrap_or(base_fps),
             eco_keyframe_idle: override_cfg

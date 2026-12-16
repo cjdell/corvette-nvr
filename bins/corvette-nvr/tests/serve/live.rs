@@ -303,3 +303,79 @@ async fn optional_aac_uses_one_rtsp_session_without_entering_the_video_recorder(
 
 #[path = "privacy.rs"]
 mod privacy;
+
+// @REQ-ING-003 @REQ-ING-006 @REQ-STR-001
+#[tokio::test]
+async fn cpu_decode_requires_opt_in_and_is_independent_of_recording() {
+    timeout(Duration::from_secs(15), async {
+        for mode in ["detect", "record,detect", "record"] {
+            decode_source(mode).await;
+        }
+    })
+    .await
+    .expect("decode deadline");
+}
+
+async fn decode_source(roles: &str) {
+    let root = tempfile::tempdir().expect("root");
+    let main = listener().await;
+    let sub = listener().await;
+    let path = root.path().join("config.yml");
+    let client = fixture(root.path(), |port| {
+        let mut cfg = config(port, main.local_addr().expect("main"), "")
+            .replace("detect_fps: 7", "decode: true")
+            .replace("[record]", &format!("[{roles}]"));
+        if roles == "detect" {
+            cfg = cfg.replace("continuous_days: 1", "continuous_days: 0");
+        }
+        if roles == "record" {
+            cfg = cfg.replace(
+                "}]",
+                &format!(
+                    "}}, {{url: 'rtsp://{}/sub/', roles: [detect]}}]",
+                    sub.local_addr().expect("sub")
+                ),
+            );
+        }
+        cfg
+    })
+    .await;
+    bootstrap(&path, PASSWORD, true);
+    let server = client.start(&path).await;
+    let cookie = client.session().await;
+    let mut rest = client.rest().await;
+    let mut active = rtsp::camera(&main, rtsp::h264(), &rtsp::AVC[..2]).await;
+    let secondary = if roles == "record" {
+        Some(rtsp::camera(&sub, rtsp::H265.into(), rtsp::HEVC).await)
+    } else {
+        None
+    };
+    loop {
+        let stats = rest.get("stats", &cookie, 200).await;
+        let door = &stats["cameras"]["door"];
+        if door["decoded_frames"] == 2 {
+            assert_eq!(door["status"], "online");
+            assert_eq!(door["decode_errors"], 0);
+            break;
+        }
+        sleep(Duration::from_millis(15)).await;
+    }
+    drop(secondary);
+    rtsp::send_units(&mut active, &rtsp::AVC[2..6], 3).await;
+    if roles != "detect" {
+        recorded(&root.path().join("recordings"), "door", 1).await;
+    } else {
+        assert!(!root.path().join("recordings").exists());
+        rest.get(INDEX, &cookie, 503).await;
+    }
+    assert!(
+        timeout(Duration::from_millis(70), main.accept())
+            .await
+            .is_err()
+    );
+    rest.call("PUT", "door/privacy", &cookie, 204).await;
+    let stats = rest.get("stats", &cookie, 200).await;
+    assert_eq!(stats["cameras"]["door"]["decoded_frames"], 0);
+    assert_eq!(stats["cameras"]["door"]["status"], "private");
+    server.stop(Signal::TERM, true).await;
+}

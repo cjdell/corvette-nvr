@@ -27,10 +27,20 @@ async fn receive_format(
     format: String,
     units: &'static [(u32, &'static str, bool)],
 ) -> Vec<Arc<EncodedPacket>> {
+    receive_with_gap(bus, format, units, units.len()).await
+}
+
+async fn receive_with_gap(
+    bus: &PacketBus,
+    format: String,
+    units: &'static [(u32, &'static str, bool)],
+    gap: usize,
+) -> Vec<Arc<EncodedPacket>> {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind camera");
     let url = format!("rtsp://{}/video/", listener.local_addr().expect("address"));
     let server = tokio::spawn(async move {
-        drop(rtsp::camera(&listener, format, units).await);
+        let mut socket = rtsp::camera(&listener, format, &units[..gap]).await;
+        rtsp::send_units(&mut socket, &units[gap..], gap as u16 + 2).await;
     });
     // Inject the described session rather than relaxing the NVR's loopback policy.
     let session = Session::describe(url.parse().expect("URL"), SessionOptions::default())
@@ -117,6 +127,7 @@ async fn real_rtsp_rotates_and_reconfigures_despite_stalled_subscribers() {
                 .expect("viewer")
         })
         .collect();
+    let decoder = bus.subscribe_decode().expect("decode");
     let stalled = bus
         .subscribe(1, BackpressurePolicy::DisconnectSlow)
         .expect("stalled");
@@ -127,6 +138,14 @@ async fn real_rtsp_rotates_and_reconfigures_despite_stalled_subscribers() {
         .await
         .expect("camera timeout");
     assert!(stalled.is_closed());
+    // The actual analytics queue is never read while recording. Its eviction
+    // counter must be sampled together with the first surviving access unit.
+    let (next, lost) = tokio::time::timeout(Duration::from_secs(1), decoder.recv_with_loss())
+        .await
+        .expect("bounded queue")
+        .expect("decode packet");
+    assert_eq!(lost, 4);
+    assert!(Arc::ptr_eq(&next, &packets[4]));
     for viewer in viewers {
         assert_eq!(viewer.dropped_count(), packets.len() as u64 - 1);
         let newest = viewer.try_recv().expect("latest only");
@@ -228,4 +247,145 @@ async fn hevc_session_provides_decoder_config_and_rejects_missing_parameters() {
             .any(|b| b == desc.extradata)
     );
     fs::remove_dir_all(root).expect("clean up segments");
+}
+
+// @REQ-ING-003 @REQ-TRK-005 @REQ-SEC-009
+#[tokio::test]
+async fn cpu_planes_and_virtual_replay_match_wrapping_camera_clock() {
+    use corvette_media::decode::CpuDecoder;
+    use corvette_storage::replay::Replay;
+    let id = CameraId::new("pixels").expect("id");
+    let bus = PacketBus::new(id.clone());
+    for (format, units, dims) in [
+        (rtsp::h264(), rtsp::AVC, (32, 32)),
+        (rtsp::H265.into(), rtsp::HEVC, (64, 48)),
+    ] {
+        let packets = receive_format(&bus, format, units).await;
+        if packets[0].codec == MediaCodec::H265 {
+            let mut wrong = (*packets[0]).clone();
+            let data = &mut Arc::make_mut(wrong.video.as_mut().expect("HEVC"))
+                .descriptor
+                .extradata;
+            let mut raw = data.to_vec();
+            raw[28] = 78; // prefix SEI instead of VPS
+            *data = raw.into();
+            assert!(CpuDecoder::default().push(&wrong).is_err());
+        }
+        let (root, mut recorder) = new_recorder(&packets[0]);
+        let mut decoder = CpuDecoder::default();
+        assert!(decoder.push(&packets[1]).expect("wait for sync").is_none());
+        let mut expected = Vec::new();
+        for (i, p) in packets.iter().enumerate() {
+            let f = decoder.push(p).expect("decode").expect("frame");
+            let (w, h) = if i >= 6 { (64, 32) } else { dims };
+            assert_eq!((f.stride, f.height), (w, h));
+            assert_eq!(f.y, vec![16; w * h]);
+            assert_eq!(f.pts_us, i as i64 * 500_000);
+            assert_eq!(f.camera_id, id);
+            assert_eq!(
+                f.start_unix_us,
+                p.video.as_ref().expect("clock").start_unix_us
+            );
+            if i < 2 {
+                expected.push((f.pts_us, f.y));
+                recorder.push_packet(p).expect("record");
+            }
+        }
+        let segment = recorder.flush().expect("flush").expect("clip");
+        let path = std::path::Path::new(&segment.relative_path);
+        for _ in 0..2 {
+            let mut replay = Replay::open(&root, path).expect("open");
+            for (pts, y) in &expected {
+                let f = replay.next_frame().expect("decode").expect("replay frame");
+                assert_eq!(f.camera_id.as_str(), "replay");
+                assert_eq!((f.pts_us, &f.y), (*pts, y));
+                assert_eq!(f.start_unix_us, 0);
+            }
+            assert!(replay.next_frame().expect("end").is_none());
+        }
+        assert!(Replay::open(&root, &root.join(path)).is_err());
+        assert!(Replay::open(&root, std::path::Path::new("../outside.mp4")).is_err());
+        let file = root.join(path);
+        let mut bytes = fs::read(&file).expect("read");
+        bytes.pop();
+        fs::write(&file, bytes).expect("truncate");
+        assert!(Replay::open(&root, path).is_err());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+}
+
+// Synthetic testsrc2, libx264 baseline, coded 32x32, visible 30x18. Golden
+// SHA-256 from independent ffmpeg extractplanes=y, not the adapter under test.
+// @REQ-ING-003
+#[tokio::test]
+async fn visible_pixels_exclude_macroblock_padding() {
+    use sha2::{Digest, Sha256};
+    const FORMAT: &str = "H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z0LACtkJeojARAAAAwAEAAADABA8SJkg,aMuDyyA=";
+    const UNITS: &[(u32, &str, bool)] = &[
+        (
+            0,
+            "ZYiEXxCIqAMCELeAhRswAHrUGGAA8L04vIZS8NSd/+AGgDnAzQKrUHvCYk5KV1Bv/sAsvGXMSPh/I//BagxCR9mPs5hL/sFjbpTtglmf+67hqGEQvz8PV66nDH5HlJPV7AfRok3DxBv39QOOz6uDd/98CAAEAgAIAg6BgADYQDgAN8bmlIQfDjleY4kwFfS/rGSNuIA5W//0cAriCRMI0gA3Fwo01jW8zMwNVKwrXsEPpm6gTqkZ/etg2qiyXNxvdiYCPsLlTg0gACBqyDiAIBmXDFoK5CWa25TP//BQGihsK6tQfgAQS0NUvYR+stQ9jgimrGyPV4FM0wlIcgqD1esDfIJ0Qfpv/3zhDE1CW6g6gL1Z4mJCvd/+2NVvuCGLyE96Dq02lD2ScVzv++GAAIDwwAHQgACQFEducgF9+IoY3/zAdJkE432AmUxSYgN0Wv99h74Zxb6kit90yg4taB1UTxEJCEchhjCvJEYM0NFtU62f/u5MyCBHJ9T3+gAfCH4aPYBIg5IEiD+IAAgANEAAKAACAfIQMtxirgdAy3ClXCAADhgADXCBDPcDgAHDAAGuBxDPcw4//DRTwABAd93/vDAAIgDAAHQgAXAg0WFglVw8LBSrggQVggAIIKuDhBWA4AQQVcg=",
+            true,
+        ),
+        (
+            1,
+            "QZo4T+Ni4AijQYiWVqJ/Xluq8grauPCWzXSv0vhAAHQKLVCCRDAASIiEKrFnsNGsw00W8qU236Lba7GqqUoAAh5B8ji3KgV/7P+tql6MipzL6z4qpsSA",
+            true,
+        ),
+    ];
+    let bus = PacketBus::new(CameraId::new("crop").expect("camera"));
+    let mut decoder = corvette_media::decode::CpuDecoder::default();
+    let frames = receive_format(&bus, FORMAT.into(), UNITS).await;
+    for (packet, expected) in frames.iter().zip([
+        "ef7d6cbf03985c72919a4618ab396c2e79e3bb6404e55ce9ed48ef70d9eb509b",
+        "703ee1c6be4a6db9612500c2b3f14a2cad06bdec30378a9c1fed7c1537210000",
+    ]) {
+        let f = decoder.push(packet).expect("decode").expect("frame");
+        assert_eq!((f.stride, f.height, f.y.len()), (30, 18, 540));
+        assert_eq!(format!("{:x}", Sha256::digest(&f.y)), expected);
+    }
+}
+
+// @REQ-ING-003 @REQ-SEC-009
+#[tokio::test]
+async fn corrupt_input_clears_decode_references_until_a_new_keyframe() {
+    use corvette_media::decode::CpuDecoder;
+    let bus = PacketBus::new(CameraId::new("reset").expect("id"));
+    let packets = receive(&bus).await;
+    let mut decoder = CpuDecoder::default();
+    let first = decoder.push(&packets[0]).expect("decode").expect("frame");
+    let mut bad = (*packets[0]).clone();
+    let mut bytes = bad.payload.to_vec();
+    bytes.push(1);
+    bad.payload = bytes.into();
+    assert!(decoder.push(&bad).is_err());
+    assert!(decoder.push(&packets[1]).expect("after loss").is_none());
+    let restored = decoder.push(&packets[2]).expect("decode").expect("frame");
+    assert!(!Arc::ptr_eq(&first.generation, &restored.generation));
+    assert!(decoder.push(&packets[7]).expect("changed format").is_none());
+    for width in [31, 4097] {
+        let mut wrong = (*packets[0]).clone();
+        Arc::make_mut(wrong.video.as_mut().expect("video"))
+            .descriptor
+            .dimensions = Some(VideoDimensions { width, height: 32 });
+        assert!(decoder.push(&wrong).is_err());
+    }
+}
+
+// @REQ-ING-003
+#[tokio::test]
+async fn lost_rtp_packet_without_format_change_starts_new_generation() {
+    let bus = PacketBus::new(CameraId::new("loss").expect("camera"));
+    let packets = receive_with_gap(&bus, rtsp::h264(), rtsp::AVC, 3).await;
+    let mut decoder = corvette_media::decode::CpuDecoder::default();
+    let mut frames = packets
+        .iter()
+        .map(|p| decoder.push(p).expect("decode"))
+        .collect::<Vec<_>>();
+    let first = frames[2].take().expect("before loss");
+    assert!(frames[3].is_none());
+    let next = frames[4].take().expect("resumed");
+    assert!(!Arc::ptr_eq(&first.generation, &next.generation));
+    assert_eq!(first.start_unix_us, next.start_unix_us);
+    assert_eq!(next.pts_us, 2_000_000);
 }

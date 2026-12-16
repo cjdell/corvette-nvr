@@ -1,5 +1,6 @@
 //! Zero-copy encoded packet bus, probing, pure-Rust fMP4 muxing, RTSP/file ingest, and watchdog.
 
+pub mod decode;
 pub mod fmp4;
 pub mod ingest;
 pub mod live;
