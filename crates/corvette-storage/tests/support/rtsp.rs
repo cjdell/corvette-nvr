@@ -61,6 +61,10 @@ pub async fn open_tracks(
         .expect("camera connection deadline")
         .expect("accept camera connection");
     assert_eq!(peer.ip(), listener.local_addr().expect("address").ip());
+    negotiate(socket, format, audio).await
+}
+
+pub async fn negotiate(socket: TcpStream, format: &str, audio: bool) -> BufReader<TcpStream> {
     let mut io = BufReader::new(socket);
     let mut sdp = format!(
         "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=test\r\nt=0 0\r\na=control:*\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {format}\r\na=control:track1\r\n"

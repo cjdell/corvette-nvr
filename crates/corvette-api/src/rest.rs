@@ -38,8 +38,17 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
             "/api/stats",
             get(|_: Query<NoParams>, Extension(view): View| async move { Json(view.stats()) }),
         )
+        .route("/api/live-view", get(live_view))
         .route("/api/events", get(events))
         .route("/api/{camera}/recordings", get(recordings))
+}
+
+async fn live_view(
+    _: Query<NoParams>,
+    Extension(view): View,
+    Extension(profile): Extension<crate::auth::Profile>,
+) -> Json<Value> {
+    Json(json!({"username":profile.username,"cameras":view.live_view()}))
 }
 
 async fn version(_: Query<NoParams>, headers: HeaderMap) -> Response {

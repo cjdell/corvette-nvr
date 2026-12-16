@@ -260,6 +260,14 @@ does not expose the loopback listener to other devices.
   user and authorized IDs. The group is shared across that account's sessions
   **in memory** until `serve` restarts. No password, camera list or video is
   written to web storage or the service worker cache.
+- **Privacy changes** remove held cameras from both groups and exit their
+  focus without forgetting favorites. Clearing the last hold restores an
+  eligible camera in sorted order without stealing focus. A visible dashboard
+  checks `GET /api/live-view` one second after each reply (three-second timeout).
+  Hidden, disconnected or unverified views stop playback until refreshed.
+  An ordinary camera outage does not remove its tile. Server-side media
+  revocation is immediate and does not depend on dashboard polling. This uses
+  Corvette holds, not the physical camera switch (Home Assistant: #117).
 - Select a tile to focus it; use **Back to grid** or Escape to return. The
   focused tile keeps its connection and permits audio when present. Other
   streams close. The grid opens at most four tiles, two on narrow screens or

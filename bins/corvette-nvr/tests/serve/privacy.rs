@@ -9,7 +9,7 @@ async fn no_attempt(camera: &TcpListener, wait: Duration) {
     );
 }
 
-// @REQ-ING-006
+// @REQ-ING-006 @REQ-UI-009
 #[tokio::test]
 async fn private_during_backoff_and_restart() {
     let root = tempfile::tempdir().expect("root");
@@ -34,7 +34,12 @@ async fn private_during_backoff_and_restart() {
             .expect("normal first attempt"),
     );
     sleep(Duration::from_millis(100)).await;
+    api.get("live-view", "", 401).await;
+    let snapshot = json!({"username":"guest","cameras":{"door":1}});
+    assert_eq!(api.get("live-view", &viewer, 200).await, snapshot);
     api.call("PUT", HOLD, &admin, 204).await;
+    let empty = json!({"username":"guest","cameras":{}});
+    assert_eq!(api.get("live-view", &viewer, 200).await, empty);
     api.call("DELETE", HOLD, &viewer, 403).await;
     api.call("PUT", "yard/privacy", &admin, 204).await;
     let stats = api.get("stats", &viewer, 200).await;
@@ -65,6 +70,10 @@ async fn private_during_backoff_and_restart() {
     let mut api = client.rest().await;
     api.call("DELETE", HOLD, &admin, 204).await;
     assert_eq!(
+        api.get("live-view", &admin, 200).await["cameras"],
+        json!({})
+    );
+    assert_eq!(
         api.get("stats", &admin, 200).await["cameras"]["door"]["status"],
         "private"
     );
@@ -72,7 +81,7 @@ async fn private_during_backoff_and_restart() {
     server.stop(Signal::TERM, true).await;
 }
 
-// @REQ-ING-006 @REQ-STR-005 @REQ-STR-002
+// @REQ-UI-009 @REQ-ING-006 @REQ-STR-005 @REQ-STR-002
 #[tokio::test]
 async fn hold_revokes_media_and_resumes_one_fresh_session() {
     timeout(Duration::from_secs(15), exercise_hold())
@@ -157,6 +166,10 @@ async fn exercise_hold() {
     api.call("DELETE", HOLD, &admin, 204).await;
     let mut fresh = rtsp::open(&door, &rtsp::h264()).await.into_inner();
     api.call("DELETE", HOLD, &admin, 204).await;
+    assert_eq!(
+        api.get("live-view", &admin, 200).await["cameras"],
+        json!({"door":2,"yard":1})
+    );
     api.get("live/door/1.m4s", &admin, 404).await;
     api.get("live/door/init-1.mp4", &admin, 404).await;
     let mut v = client

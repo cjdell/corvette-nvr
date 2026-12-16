@@ -82,6 +82,16 @@ Planning snapshot: 2026-12-16, after `0da7f36` (#121). The [GitHub backlog](http
   [tested head, gate evidence and merge record](https://github.com/luizbon/corvette-nvr/pull/122) ·
   [CI](https://github.com/luizbon/corvette-nvr/pull/122/checks).
 
+PR 16 merged `1f05bbe` ([gate results](https://github.com/luizbon/corvette-nvr/pull/122#issuecomment-7767106780), [post-merge CI](https://github.com/luizbon/corvette-nvr/actions/runs/49773239285)).
+
+**PR 16a — [#124: Privacy-aware Live](https://github.com/luizbon/corvette-nvr/pull/124)**
+
+- [#123](https://github.com/luizbon/corvette-nvr/issues/123) (`REQ-UI-009`):
+  [HTTPS admission tests](../bins/corvette-nvr/tests/serve/privacy.rs) and
+  [desktop/mobile browser tests](../web/tests/live.spec.ts). Local holds only;
+  #117 tracks Home Assistant. [Gate evidence and merge status](https://github.com/luizbon/corvette-nvr/pull/124),
+  [CI](https://github.com/luizbon/corvette-nvr/pull/124/checks).
+
 ## M1: delivery order
 
 **PR 1 — [#104: RTSP frame metadata](https://github.com/luizbon/corvette-nvr/pull/104)**
