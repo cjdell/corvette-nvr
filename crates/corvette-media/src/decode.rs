@@ -172,11 +172,12 @@ fn hevc(data: &[u8]) -> Option<Box<Hevc>> {
     let (1, 3, 3) = (header[0], header[21] & 3, header[22]) else {
         return None;
     };
-    for tag in [32, 33, 34] {
-        arrays = arrays.strip_prefix(&[0x80 | tag, 0, 1])?;
+    use rust_h265::NalUnitType::{Pps, Sps, Vps};
+    for (header, expected) in [(0xa0, Vps), (0xa1, Sps), (0xa2, Pps)] {
+        arrays = arrays.strip_prefix(&[header, 0, 1])?;
         let len = arrays.try_get_u16().ok()?;
         let unit = rust_h265::parse_nal(arrays.split_off(..usize::from(len))?)?;
-        if unit.nal_unit_type != rust_h265::NalUnitType::from(tag) {
+        if unit.nal_unit_type != expected {
             return None;
         }
         decoder.decode_nal(&unit).ok()?;
