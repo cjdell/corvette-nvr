@@ -381,3 +381,11 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 - **M8:** Isolate detector plugins behind the IPC contract before vendor adapters. Keep HomeKit and Frigate+ opt-in and independently testable.
 
 For each PR, link the issue and its [acceptance criteria](requirements/README.md), tag tests that actually assert the behaviour, and run focused tests plus `just preflight`. Record reproducible evidence before closing an issue. Keep this plan separate from the machine-parsed requirements and GitHub sync inputs.
+
+## HA companion delivery track (M3, P0)
+
+[Planning PR #150](https://github.com/luizbon/corvette-nvr/pull/150) tracks
+checks and merge status for #149. [Native contract and ordered test plan](home-assistant.md)
+cover #148 (REQ-INT-007, HA component), #89 (REQ-INT-001, NVR transport) and
+#129 (field validation of REQ-INT-006). This adds one requirement after the
+baseline snapshot; it does not ship the integration or complete those issues.

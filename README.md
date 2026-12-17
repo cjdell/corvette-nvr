@@ -358,6 +358,11 @@ storage problem.
 
 ## Read-only Home Assistant privacy
 
+The [planned Home Assistant companion](docs/home-assistant.md) will own optional
+entity mappings and expose Corvette events to HA automations. It is not yet
+shipped. The manual publisher below is an alternative, not a second publisher
+for the same key.
+
 ### MQTT-only privacy (preferred for the pilot)
 
 Use `mqtt_privacy` **instead of** `ha_privacy`. Configuring both is an error.
