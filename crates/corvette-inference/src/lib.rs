@@ -1,4 +1,6 @@
-//! Bounded crop planning and dispatch. No detector, model or frame allocation.
+//! Bounded crop planning, dispatch and model output decoding. No model runtime.
+mod decode;
+pub use decode::{Decoder, Detection, Output};
 mod batch;
 pub use batch::{BatchPolicy, Batches, Input};
 use corvette_tracking::{Rect, valid_size};

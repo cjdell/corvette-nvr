@@ -477,6 +477,7 @@ dependencies = [
  "corvette-domain",
  "corvette-tracking",
  "futures-util",
+ "serde_json",
  "tokio",
 ]
 
