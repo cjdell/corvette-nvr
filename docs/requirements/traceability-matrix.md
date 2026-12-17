@@ -1,6 +1,6 @@
 # Corvette NVR — Requirements Traceability Matrix
 
-This matrix maps all **15 Epics** and **89 Requirements** in `docs/requirements/` across **9 Milestones (`M0`–`M8`)** and upstream Frigate `v0.18.4` references.
+This matrix maps all **15 Epics** and **90 Requirements** in `docs/requirements/` across **9 Milestones (`M0`–`M8`)** and upstream Frigate `v0.18.4` references.
 
 ## Milestones
 
@@ -18,7 +18,7 @@ This matrix maps all **15 Epics** and **89 Requirements** in `docs/requirements/
 
 ---
 
-## Complete Requirements Matrix (89 Requirements)
+## Complete Requirements Matrix (90 Requirements)
 
 | Req ID | Epic | Milestone | Priority | Title | Upstream Frigate Reference |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -102,6 +102,7 @@ This matrix maps all **15 Epics** and **89 Requirements** in `docs/requirements/
 | `REQ-INT-004` | `EPIC-14` | `M8` | `P3` | Native HomeKit Accessory Protocol (HAP) Bridge | `docs/docs/integrations/homekit.md` |
 | `REQ-INT-005` | `EPIC-14` | `M8` | `P3` | Optional Frigate+ Cloud Integration Client | `frigate/plus.py` & `api/plus_util.py` |
 | `REQ-INT-006` | `EPIC-14` | `M3` | `P1` | Read-Only Home Assistant Camera Privacy Binding | Corvette Home Assistant privacy binding |
+| `REQ-INT-007` | `EPIC-14` | `M3` | `P0` | Separate Corvette Home Assistant integration | Corvette HA companion |
 | `REQ-UI-001` | `EPIC-15` | `M4` | `P1` | Hardware & Pipeline Telemetry + Prometheus `/api/metrics` | `frigate/stats/` |
 | `REQ-UI-002` | `EPIC-15` | `M4` | `P1` | Redacted Log Viewer, Live Message Inspector & System Notices | `frigate/notices/` & `web/src/pages/Logs.tsx` |
 | `REQ-UI-003` | `EPIC-15` | `M1` | `P0` | Embedded React/TypeScript PWA (`rust-embed`) & Live Dashboard | `web/src/pages/Live.tsx` |
