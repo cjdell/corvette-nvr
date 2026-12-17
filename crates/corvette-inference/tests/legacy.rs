@@ -180,3 +180,74 @@ fn int8_track_requests_crops_and_interframes_until_expiry_and_cooldown() {
     assert!(feedback.decode(5_399_999, false));
     assert!(!feedback.decode(5_400_000, false));
 }
+
+// @REQ-TRK-003 @REQ-DET-001
+#[test]
+fn quiet_marker_only_rechecked_on_deadline_or_motion() {
+    use corvette_inference::Feedback;
+    use corvette_tracking::{Filter, Rect, Schedule, Tracker};
+    let mut model = Legacy::load(Path::new("fixtures"), MARKER).expect("load");
+    let filter = Filter::new(0.0..=1., 0.2..=2., 0.7).expect("bounds");
+    let policy =
+        serde_json::from_str(r#"{"threshold":2,"interval":3,"max_frames":5}"#).expect("policy");
+    let mut tracker =
+        Tracker::configured(4, 0, filter, Default::default(), Some(policy)).expect("tracker");
+    let image = marker(1, 4);
+    for _ in 0..2 {
+        tracker.tick(model.infer(&image).expect("marker"));
+    }
+    assert!(tracker.active()[0].became_stationary());
+    let mut feedback = Feedback {
+        schedule: Schedule::new(true, 5),
+        tracker: Some(tracker),
+    };
+    let target = Rect {
+        left: 1,
+        right: 2,
+        top: 4,
+        bottom: 5,
+    };
+    let far = Rect {
+        left: 7,
+        right: 7,
+        top: 7,
+        bottom: 7,
+    };
+    let touch = Rect {
+        left: 2,
+        right: 2,
+        top: 4,
+        bottom: 4,
+    };
+    for motion in [&[][..], &[far]] {
+        assert_eq!(feedback.regions((8, 8), (8, 8), motion), motion);
+        let t = feedback.tracker.as_mut().expect("tracker");
+        assert!(t.tick(&[]).is_empty());
+        assert!(!t.active()[0].became_stationary());
+    }
+    for (motion, present) in [(&[][..], true), (&[touch][..], false)] {
+        let crops = feedback.regions((8, 8), (8, 8), motion);
+        assert_eq!(crops, [target]);
+        // Copy only the requested pixels to their original positions on a blank
+        // model canvas (preserves full-frame coordinates without interpolation).
+        let mut canvas = [0; 192];
+        if present {
+            for r in crops {
+                for y in r.top..=r.bottom {
+                    let row = (y * 8 + r.left) * 3..(y * 8 + r.right + 1) * 3;
+                    canvas[row.clone()].copy_from_slice(&image[row]);
+                }
+            }
+        }
+        let t = feedback.tracker.as_mut().expect("tracker");
+        let gone = t.tick(model.infer(&canvas).expect("crop"));
+        if present {
+            assert!(gone.is_empty());
+            assert_eq!(t.active()[0].id(), 1);
+            assert!(!t.active()[0].became_stationary());
+        } else {
+            assert_eq!(gone[0].id(), 1);
+            assert!(t.active().is_empty());
+        }
+    }
+}

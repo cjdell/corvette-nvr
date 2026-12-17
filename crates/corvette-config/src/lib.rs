@@ -451,6 +451,9 @@ pub struct CameraConfig {
     pub motion: corvette_tracking::Motion,
     #[serde(default)]
     pub masks: corvette_tracking::Masks,
+    #[serde(default)]
+    pub zones: corvette_tracking::Zones,
+    pub stationary: Option<corvette_tracking::Stationary>,
     /// Native Corvette stream inputs.
     #[serde(default)]
     pub streams: Vec<StreamInputConfig>,
@@ -528,6 +531,8 @@ pub struct EffectiveCameraConfig {
     pub decode: bool,
     pub motion: corvette_tracking::Motion,
     pub masks: corvette_tracking::Masks,
+    pub zones: corvette_tracking::Zones,
+    pub stationary: Option<corvette_tracking::Stationary>,
     /// Effective stream inputs.
     pub streams: Vec<StreamInputConfig>,
     /// Effective detection FPS.
@@ -575,6 +580,8 @@ impl CorvetteConfig {
             decode: cam.decode,
             motion: cam.motion,
             masks: cam.masks.clone(),
+            zones: cam.zones.clone(),
+            stationary: cam.stationary,
             streams: cam.streams.clone(),
             detect_fps: override_cfg.and_then(|o| o.detect_fps).unwrap_or(base_fps),
             eco_keyframe_idle: override_cfg

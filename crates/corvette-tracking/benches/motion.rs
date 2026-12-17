@@ -48,5 +48,38 @@ fn tracking(c: &mut Criterion) {
         })
     });
 }
-criterion_group!(benches, motion, tracking);
+#[allow(clippy::expect_used)]
+fn zone(c: &mut Criterion) {
+    let road = serde_json::from_str(
+        r#"{"road":{"points":[[0.25,0],[0.75,0],[1,1],[0,1]],"metres":[9,12]}}"#,
+    )
+    .expect("road");
+    let mut t = Tracker::configured(
+        1,
+        0,
+        Filter::new(0.0..=1., 0.0..=2., 0.5).expect("filter"),
+        road,
+        None,
+    )
+    .expect("tracker");
+    let car = Detection {
+        bbox: BoundingBox::new(0.25, 0., 0.5, 0.5).expect("car"),
+        label: "car",
+        class_id: 1,
+        confidence: 1.,
+    };
+    let mut pts = 0;
+    t.tick_at(pts, &[car]);
+    c.bench_function("tracking/one-calibrated-zone", |b| {
+        b.iter(|| {
+            pts += 200_000;
+            t.tick_at(pts, black_box(&[car]));
+            assert_eq!(
+                black_box(t.visits(&t.active()[0]).next().expect("road").1.kmh),
+                Some(0.)
+            );
+        })
+    });
+}
+criterion_group!(benches, motion, tracking, zone);
 criterion_main!(benches);
