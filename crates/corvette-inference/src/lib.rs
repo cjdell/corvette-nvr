@@ -1,7 +1,9 @@
-//! Bounded crop planning, dispatch and model output decoding. No model runtime.
+//! Bounded crop planning, dispatch and model output decoding. Optional offline CPU inference.
 mod decode;
 pub use decode::{Decoder, Detection, Output};
 mod batch;
+#[cfg(unix)]
+pub mod legacy;
 pub use batch::{BatchPolicy, Batches, Input};
 use corvette_tracking::{Rect, valid_size};
 

@@ -1,0 +1,112 @@
+#![cfg(unix)]
+#![allow(clippy::expect_used)]
+use corvette_domain::BoundingBox;
+use corvette_inference::legacy::{Legacy, MARKER, Model, ModelError};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path};
+
+fn rejected(root: &Path, spec: Model<'_>, expected: ModelError) {
+    assert_eq!(Legacy::load(root, spec).err(), Some(expected));
+}
+
+// @REQ-DET-003
+#[test]
+fn file_must_be_local_regular_bounded_and_pinned() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let name = root.join(MARKER.file);
+    rejected(root, MARKER, ModelError::File);
+    fs::write(
+        root.join("other"),
+        include_bytes!("../fixtures/marker.tflite"),
+    )?;
+    std::os::unix::fs::symlink("other", &name)?;
+    rejected(root, MARKER, ModelError::File);
+    fs::remove_file(&name)?;
+    fs::rename(root.join("other"), &name)?;
+    for file in [
+        "./marker.tflite",
+        "../marker.tflite",
+        name.to_str().expect("path"),
+    ] {
+        rejected(root, Model { file, ..MARKER }, ModelError::File);
+    }
+    let file = fs::File::create(name)?;
+    file.set_len(16_777_216)?;
+    rejected(root, MARKER, ModelError::Digest);
+    file.set_len(16_777_217)?;
+    rejected(root, MARKER, ModelError::Size);
+    Ok(())
+}
+
+// @REQ-DET-003
+#[test]
+fn invalid_dimensions_are_rejected_before_building_a_plan() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let original = include_bytes!("../fixtures/marker.tflite");
+    // Only the input shape vector's length and i32 dimensions are changed.
+    let header = [4_i32, 1, 8, 8, 3].map(i32::to_le_bytes).concat();
+    let start = original
+        .windows(header.len())
+        .position(|w| w == header)
+        .expect("input");
+    for (index, value, expected) in [
+        (0, 3_i32, ModelError::Shape),
+        (1, 2, ModelError::Shape),
+        (2, -1, ModelError::Shape),
+        (3, 1025, ModelError::Shape),
+        (4, 1, ModelError::Channels),
+    ] {
+        let mut data = *original;
+        let offset = start + index * 4;
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        fs::write(root.join(MARKER.file), data)?;
+        let hash = format!("{:x}", Sha256::digest(data));
+        rejected(
+            root,
+            Model {
+                sha256: &hash,
+                ..MARKER
+            },
+            expected,
+        );
+    }
+    rejected(
+        Path::new("fixtures"),
+        Model {
+            labels: &["a", "b"],
+            ..MARKER
+        },
+        ModelError::Output,
+    );
+    Ok(())
+}
+
+// @REQ-DET-003
+#[test]
+fn int8_matches_litert_reference_across_frames() {
+    let mut model = Legacy::load(Path::new("fixtures"), MARKER).expect("load");
+    for length in [0, 191, 193] {
+        assert_eq!(model.infer(&vec![0; length]), Err(ModelError::Length));
+    }
+    for (x, y) in [(1, 4), (6, 0), (0, 6)] {
+        let mut image = [0; 192];
+        for row in y..y + 2 {
+            for col in x..x + 2 {
+                image[(row * 8 + col) * 3] = 64;
+            }
+        }
+        let found = model.infer(&image).expect("run");
+        let unit = |n: usize| n as f32 / 8.;
+        let expected =
+            BoundingBox::new(unit(x), unit(y), unit(x + 2), unit(y + 2)).expect("reference");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].bbox, expected);
+        assert_eq!(
+            (found[0].class_id, found[0].label, found[0].confidence),
+            (0, "marker", 1.)
+        );
+        assert!(model.infer(&[0; 192]).expect("blank").is_empty());
+    }
+}

@@ -9,8 +9,7 @@ use bytes::Bytes;
 use corvette_domain::CameraId;
 use corvette_media::{
     EncodedPacket, FragmentSample, MediaCodec, VideoDimensions, VideoStream, build_init_segment,
-    build_media_fragment,
-    fmp4::{sample_duration, ticks},
+    fmp4::{media_fragment_header, sample_duration, ticks},
 };
 
 use crate::{NewRecordingSegment, StorageError, segment_file};
@@ -217,7 +216,7 @@ impl SegmentRecorder {
             return Ok(None);
         };
         if self.published.is_none() {
-            let frag = build_media_fragment(
+            let header = media_fragment_header(
                 self.sequence_number,
                 1,
                 ticks(self.start_us, self.cfg.timescale),
@@ -238,7 +237,11 @@ impl SegmentRecorder {
                 end,
                 |file| {
                     file.write_all(&self.init_segment)?;
-                    file.write_all(&frag)
+                    file.write_all(&header)?;
+                    for sample in &self.samples {
+                        file.write_all(&sample.payload)?;
+                    }
+                    Ok(())
                 },
             )?);
         }
