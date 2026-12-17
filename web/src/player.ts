@@ -121,13 +121,14 @@ export function watch(video: HTMLVideoElement, id: string, status: (s: string) =
     function retry() {
       if (closed || current !== generation) return;
       reset();
-      status('Reconnecting');
+      status('Stream down');
       timer = window.setTimeout(() => start(native), 2000);
     }
     stopMonitor = monitor(video, retry);
-    status('Connecting');
-    video.onplaying = () => status('Live');
-    video.onwaiting = () => status('Buffering');
+    // Keep the failure visible until a replacement actually plays.
+    let playing = false;
+    video.onplaying = () => { playing = true; status('Live'); };
+    video.onwaiting = () => { if (playing) status('Buffering'); };
     video.onerror = retry;
     if (native) {
       video.src = `${path}/index.m3u8`;
@@ -136,6 +137,7 @@ export function watch(video: HTMLVideoElement, id: string, status: (s: string) =
       detach = mse(video, path, retry, () => { reset(); start(true); });
     }
   }
+  status('Connecting');
   start(!window.MediaSource);
   return () => { closed = true; clearTimeout(timer); reset(); };
 }

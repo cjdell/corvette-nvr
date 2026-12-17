@@ -293,6 +293,12 @@ PR 12 isolates the #19 reload and weight-lifecycle requirement from general conf
   Chrome regression. See the PR for exact-head gates, merge status and field
   results. Includes the maintenance push trigger from #136, not M2 features.
 
+- [#146](https://github.com/luizbon/corvette-nvr/pull/146) tracks [#145](https://github.com/luizbon/corvette-nvr/issues/145),
+  v0.1.2 backport of the #144 player fix only (REQ-STR-002, REQ-UI-003).
+  Test persistent Stream down feedback, automatic recovery and retry teardown.
+  See the PR for exact gates, merge status and field checks. No MQTT, M2 or
+  camera inventory changes; #129 tracks the separate Home Assistant rollout.
+
 ## After M1
 
 - **M2:** Build CPU decode and deterministic replay first. Add Eco scheduling, luma motion, masks and zones, then crop batching, detector backends, tracking, lifecycle events and snapshots. Feed events into pre-capture and retention. Replay the same clip on legacy and accelerated paths; compare events and confirm recording continuity. Add performance and untrusted-input tests throughout.
