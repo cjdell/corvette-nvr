@@ -5,6 +5,8 @@ mod catalog;
 mod favorites;
 mod home;
 pub use home::HomeAssistant;
+mod mqtt;
+pub use mqtt::MqttSource;
 mod privacy;
 pub use privacy::{Lease, Privacy};
 mod rest;
@@ -122,3 +124,27 @@ async fn connection(tcp: TcpStream, acceptor: TlsAcceptor, app: Router) {
         http.serve_connection_with_upgrades(TokioIo::new(tls), TowerToHyperService::new(app));
     let _ = timeout(Duration::from_secs(30), request).await;
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+fn test_tls(name: &str) -> (tokio_rustls::TlsAcceptor, String) {
+    use tokio_rustls::rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer};
+    let pair = rcgen::generate_simple_self_signed(vec![name.into()]).expect("cert");
+    let key = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
+    let server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![pair.cert.der().clone()], key.into())
+        .expect("identity");
+    (
+        tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+        pair.cert.pem(),
+    )
+}
+
+#[cfg(test)]
+const TEST_CAMERAS: &str = "https: {port: 9443, certificate: chain.pem, private_key: key.pem}
+cameras:
+  door: {streams: [{url: rtsp://camera.example.org/door, roles: [live]}]}
+  yard: {streams: [{url: rtsp://camera.example.org/yard, roles: [live]}]}";

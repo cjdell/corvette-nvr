@@ -358,7 +358,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 - [#139](https://github.com/luizbon/corvette-nvr/pull/139) tracks #134
   (REQ-ING-006): separate lease progress from real filesystem latency in
   privacy policy tests. See the PR for fault probes, gates and merge status.
-  No runtime change or release.
+  No runtime change or release. Merged `e1526a3`.
+- [#141](https://github.com/luizbon/corvette-nvr/pull/141) tracks #140
+  (REQ-INT-006, REQ-ING-006, REQ-UI-009): MQTT-only privacy authority,
+  post-subscription freshness, expiry, revocation and Live restoration.
+  See the PR for gates, merge status and alpha.4 validation. #129 still
+  needs actual publisher and device evidence; #89 covers broader MQTT work.
 
 ## After M2
 

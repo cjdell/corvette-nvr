@@ -358,6 +358,55 @@ storage problem.
 
 ## Read-only Home Assistant privacy
 
+### MQTT-only privacy (preferred for the pilot)
+
+Use `mqtt_privacy` **instead of** `ha_privacy`. Configuring both is an error.
+No Home Assistant token, WebSocket, command topic, discovery or fallback is
+used. Omit both to disable external privacy. This does not discover cameras;
+keep unverified feeds excluded. Restart after changing the private YAML.
+
+```yaml
+mqtt_privacy:
+  ip: 192.168.1.25
+  port: 8883
+  ca: broker-ca.pem
+  username: '${CORVETTE_MQTT_USER}'
+  password: '${CORVETTE_MQTT_PASSWORD}'
+  bindings:
+    door: {key: t7q1}
+    yard: {key: h6d4, auto_resume: true}
+```
+
+- Use an MQTT 5 broker on a private IPv4 address, a certificate with that
+  **IP SAN**, and a PEM trust anchor under the config directory. Use a
+  dedicated account (username ≤128 bytes, password 16–8192 bytes). Grant
+  it read/subscribe access only to the exact topics below. Only the trusted
+  publisher may write them. Deny anonymous access and wildcard grants.
+  Test ACLs separately: a successful SUBACK alone does not prove delivery.
+- Map 1–64 configured cameras to unique opaque keys matching
+  `[a-z0-9][a-z0-9_-]{0,63}`. Verify physical switch identity and polarity
+  first. On `corvette/privacy/v1/<key>` publish non-retained QoS 0 JSON
+  `{"observed_ms":1797460000123,"state":"on"}`. States are `on` (private),
+  `off` (eligible to resume) and `unavailable` (unknown). No extra fields.
+  The packet limit is 16 KiB. Do not use Frigate or command topics.
+- Publish on changes and every 5 s **from a verified observation**. The
+  strictly increasing UTC Unix millisecond timestamp is when the switch was
+  observed, never the time cached state was republished. Synchronize clocks.
+  If the source cannot confirm state, send `unavailable` or let it expire.
+  A timer reading an unchanged HA cache is not proof of camera freshness.
+- Startup, loss of connection, bad reports and 10 s without a valid observation
+  hold affected cameras as `privacy_unknown`. An exact duplicate cannot renew
+  a grant. A clean subscription requires an observation newer than SUBACK;
+  retained or future reports cannot authorize capture. An erroneous future
+  timestamp blocks that mapping until surpassed. Check clocks before restarting.
+  One TLS session sends only CONNECT, SUBSCRIBE and PINGREQ. The broker must
+  support clean start with assigned client ID and non-retained subscriptions.
+- Default `auto_resume: false` requires local approval after a fresh `off`;
+  unchanged fresh reports preserve approval until a gap or hold. No external
+  report can override local or configuration holds. See approval API below.
+
+### Direct WebSocket (existing installations only)
+
 Optional, off by default. Only the administrator controlling the private YAML
 can bind cameras. Restart to change bindings. Example for two existing camera IDs:
 

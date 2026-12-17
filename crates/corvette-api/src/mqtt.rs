@@ -1,0 +1,260 @@
+//! MQTT 5 privacy subscriber. The only outbound packets are CONNECT, SUBSCRIBE and PINGREQ.
+use crate::{
+    HealthFeed, Privacy,
+    home::{INTERVAL, connector, retry_policy},
+    privacy::External,
+};
+use corvette_config::{MqttBinding, MqttPrivacy};
+use futures_util::{SinkExt, StreamExt};
+use rumqttc::v5::mqttbytes::{
+    QoS,
+    v5::{
+        Codec, Connect, ConnectProperties, ConnectReturnCode, Filter, Login, Packet, PingReq,
+        Publish, RetainForwardRule, Subscribe, SubscribeReasonCode,
+    },
+};
+use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    net::TcpStream,
+    time::{Instant, sleep_until, timeout, timeout_at},
+};
+use tokio_rustls::{TlsConnector, client::TlsStream, rustls::pki_types::ServerName};
+use tokio_util::codec::Framed;
+
+type Socket = Framed<TlsStream<TcpStream>, Codec>;
+const MAX_PACKET: u32 = 16384;
+const TTL: Duration = Duration::from_secs(10);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Observation {
+    observed_ms: u64,
+    state: State,
+}
+#[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    On,
+    Off,
+    Unavailable,
+}
+
+struct Binding {
+    privacy: Arc<Privacy>,
+    feed: Option<HealthFeed>,
+    auto_resume: bool,
+    floor: u64,
+    active: Option<(State, Instant)>,
+}
+
+impl Binding {
+    fn hold(&mut self, now: u64) {
+        self.floor = self.floor.max(now);
+        self.active = None;
+        self.privacy.external(External::Unknown, self.feed.as_ref());
+    }
+
+    fn receive(&mut self, packet: &Publish, now: u64) {
+        if packet.retain || packet.dup {
+            return self.hold(now);
+        }
+        let Ok(report) = serde_json::from_slice::<Observation>(&packet.payload) else {
+            return self.hold(now);
+        };
+        let stamp = report.observed_ms;
+        if stamp == self.floor && self.active.is_some_and(|(state, _)| state == report.state) {
+            return;
+        }
+        let age = Duration::from_millis(now.saturating_sub(stamp));
+        if stamp <= self.floor || stamp > now || age >= TTL {
+            // Never admit a previously rejected future observation on replay.
+            return self.hold(now.max(stamp));
+        }
+        let value = match report.state {
+            State::Unavailable => return self.hold(now),
+            State::On => External::On,
+            State::Off if self.auto_resume => External::Clear,
+            State::Off => External::Pending,
+        };
+        // A new physical observation of unchanged OFF renews the deadline, not
+        // the pending-approval decision. A gap invalidates that approval.
+        if !self.active.is_some_and(|(state, _)| state == report.state) {
+            self.privacy.external(value, self.feed.as_ref());
+        }
+        self.floor = stamp;
+        self.active = Some((report.state, Instant::now() + (TTL - age)));
+    }
+}
+
+fn wall_ms() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis()
+        .try_into()
+        .ok()
+}
+
+fn codec() -> Codec {
+    Codec {
+        max_incoming_size: Some(MAX_PACKET),
+        max_outgoing_size: Some(MAX_PACKET),
+    }
+}
+
+pub struct MqttSource {
+    config: MqttPrivacy,
+    tls: TlsConnector,
+    bindings: BTreeMap<String, Binding>,
+    backoff: corvette_runtime::BackoffPolicy,
+}
+impl MqttSource {
+    pub fn new(config: MqttPrivacy, base: &Path) -> Result<Self, &'static str> {
+        let tls = connector(base, &config.ca).ok_or("invalid privacy authority certificate")?;
+        Ok(Self {
+            config,
+            tls,
+            bindings: BTreeMap::new(),
+            backoff: retry_policy()?,
+        })
+    }
+
+    pub fn bind(&mut self, binding: &MqttBinding, privacy: Arc<Privacy>, feed: Option<HealthFeed>) {
+        let topic = format!("corvette/privacy/v1/{}", binding.key.expose_secret());
+        self.bindings.insert(
+            topic,
+            Binding {
+                privacy,
+                feed,
+                auto_resume: binding.auto_resume,
+                floor: 0,
+                active: None,
+            },
+        );
+    }
+
+    async fn connect(&self) -> Option<Socket> {
+        let c = &self.config;
+        let tcp = TcpStream::connect((c.ip, c.port.get())).await.ok()?;
+        let tls = self
+            .tls
+            .connect(ServerName::IpAddress(c.ip.into()), tcp)
+            .await
+            .ok()?;
+        let mut socket = Framed::new(tls, codec());
+        let mut props = ConnectProperties::new();
+        props.max_packet_size = Some(MAX_PACKET);
+        // Empty ID requests a unique broker-assigned ID, with zero session expiry.
+        let connect = Connect {
+            client_id: String::new(),
+            keep_alive: 10,
+            clean_start: true,
+            properties: Some(props),
+        };
+        let login = Login::new(c.username.expose_secret(), c.password.expose_secret());
+        socket
+            .send(Packet::Connect(connect, None, Some(login)))
+            .await
+            .ok()?;
+        let Packet::ConnAck(ack) = socket.next().await?.ok()? else {
+            return None;
+        };
+        (ack.code == ConnectReturnCode::Success && !ack.session_present).then_some(socket)
+    }
+
+    async fn subscribe(&self) -> Option<Socket> {
+        self.bindings.first_key_value()?;
+        let mut socket = self.connect().await?;
+        let filters = self.bindings.keys().map(|topic| Filter {
+            path: topic.clone(),
+            qos: QoS::AtMostOnce,
+            nolocal: true,
+            preserve_retain: true,
+            retain_forward_rule: RetainForwardRule::Never,
+        });
+        let mut request = Subscribe::new_many(filters, None);
+        request.pkid = 1;
+        socket.send(Packet::Subscribe(request)).await.ok()?;
+        let Packet::SubAck(ack) = socket.next().await?.ok()? else {
+            return None;
+        };
+        let expected = vec![SubscribeReasonCode::Success(QoS::AtMostOnce); self.bindings.len()];
+        (ack.pkid == 1 && ack.return_codes == expected).then_some(socket)
+    }
+
+    fn revoke(&mut self, now: u64) {
+        for binding in self.bindings.values_mut() {
+            binding.hold(now);
+        }
+    }
+
+    fn deadline(&self, ping: Instant) -> Instant {
+        self.bindings
+            .values()
+            .filter_map(|b| b.active.map(|(_, expiry)| expiry))
+            .fold(ping, Instant::min)
+    }
+
+    fn expire(&mut self, now: u64) {
+        for b in self.bindings.values_mut() {
+            if b.active.is_some_and(|(_, expiry)| expiry <= Instant::now()) {
+                b.hold(now);
+            }
+        }
+    }
+
+    async fn session(&mut self, attempt: &mut u32) -> Option<()> {
+        let mut socket = timeout(INTERVAL, self.subscribe()).await.ok()??;
+        self.revoke(wall_ms()?);
+        let mut ping = Instant::now() + INTERVAL;
+        let mut waiting = false;
+        loop {
+            tokio::select! {
+                biased;
+                _=sleep_until(self.deadline(ping))=>{
+                    self.expire(wall_ms()?);
+                    if Instant::now()>=ping {
+                        if waiting {return None;}
+                        ping=Instant::now()+INTERVAL;
+                        timeout_at(self.deadline(ping),socket.send(Packet::PingReq(PingReq))).await.ok()?.ok()?;
+                        waiting=true;
+                    }
+                }
+                frame=socket.next()=>match frame?.ok()? {
+                    Packet::PingResp(_) if waiting=>{waiting=false;*attempt=0;}
+                    Packet::Publish(packet) if packet.qos==QoS::AtMostOnce=>{
+                        let key=std::str::from_utf8(&packet.topic).ok()?;
+                        self.bindings.get_mut(key)?.receive(&packet,wall_ms()?);
+                    }
+                    _=>return None,
+                }
+            }
+        }
+    }
+
+    async fn run_once(&mut self, attempt: &mut u32) {
+        self.session(attempt).await;
+        self.revoke(0);
+    }
+
+    pub async fn serve(mut self) -> ! {
+        let mut attempt = 0;
+        loop {
+            self.run_once(&mut attempt).await;
+            crate::home::retry_after_loss(self.backoff, &mut attempt).await;
+        }
+    }
+}
+impl Drop for MqttSource {
+    fn drop(&mut self) {
+        self.revoke(0);
+    }
+}
+#[cfg(test)]
+mod tests;

@@ -32,7 +32,7 @@ struct Input {
 }
 
 pub(crate) struct Cameras {
-    pub(crate) home: Option<corvette_api::HomeAssistant>,
+    pub(crate) authority: Option<Authority>,
     pub(crate) mounts: Arc<Mounts>,
     pub(crate) catalog: Arc<corvette_api::Catalog>,
     inputs: BTreeMap<CameraId, Option<Input>>,
@@ -102,6 +102,20 @@ fn endpoint(
     })
 }
 
+pub(crate) enum Authority {
+    Direct(corvette_api::HomeAssistant),
+    Broker(corvette_api::MqttSource),
+}
+
+impl Authority {
+    pub(crate) async fn serve(self) -> ! {
+        match self {
+            Self::Direct(client) => client.serve().await,
+            Self::Broker(client) => client.serve().await,
+        }
+    }
+}
+
 impl Cameras {
     pub(crate) fn prepare(
         cfg: &CorvetteConfig,
@@ -110,30 +124,45 @@ impl Cameras {
     ) -> Result<Self, &'static str> {
         let mut catalog = corvette_api::Catalog::default();
         let mut mounts = Mounts::default();
-        let mut home = cfg
-            .ha_privacy
-            .clone()
-            .map(|ha| corvette_api::HomeAssistant::new(ha, base))
-            .transpose()?;
+        let mut authority = match (&cfg.ha_privacy, &cfg.mqtt_privacy) {
+            (Some(ha), None) => Some(Authority::Direct(corvette_api::HomeAssistant::new(
+                ha.clone(),
+                base,
+            )?)),
+            (None, Some(mqtt)) => Some(Authority::Broker(corvette_api::MqttSource::new(
+                mqtt.clone(),
+                base,
+            )?)),
+            (None, None) => None,
+            _ => return Err("conflicting camera privacy sources"),
+        };
         let mut plans = Vec::new();
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;
             let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
             let bound = cfg.ha_privacy.as_ref().and_then(|ha| ha.bindings.get(&id));
+            let topic = cfg.mqtt_privacy.as_ref().and_then(|c| c.bindings.get(&id));
             let privacy = corvette_api::Privacy::load_policy(
                 base,
                 &id,
                 cam.enabled,
                 cam.privacy_hold,
-                bound.is_some(),
+                bound.is_some() || topic.is_some(),
             )
             .map_err(|_| "cannot load camera privacy policy")?;
             let feed = cfg
                 .https
                 .as_ref()
                 .and_then(|https| catalog.register(https, &cam, privacy.clone()));
-            if let (Some(client), Some(binding)) = (&mut home, bound) {
-                client.bind(binding, privacy.clone(), feed.clone());
+            match (&mut authority, bound, topic) {
+                (Some(Authority::Direct(client)), Some(binding), None) => {
+                    client.bind(binding, privacy.clone(), feed.clone())
+                }
+                (Some(Authority::Broker(client)), None, Some(binding)) => {
+                    client.bind(binding, privacy.clone(), feed.clone())
+                }
+                (_, None, None) => (),
+                _ => return Err("unbound camera privacy policy"),
             }
             if cam.enabled {
                 let publisher = cfg
@@ -221,7 +250,7 @@ impl Cameras {
             inputs.insert(cam.id, input);
         }
         Ok(Self {
-            home,
+            authority,
             inputs,
             secondary: Workers(secondary),
             mounts: Arc::new(mounts),
@@ -475,12 +504,19 @@ cameras:
   token: 'fake-test-credential'
   bindings: {door: {entity: switch.door_privacy_mode}}
 ";
-        for bound in [true, false] {
-            let cfg =
-                CorvetteConfig::from_yaml_str(&format!("{base}{}", if bound { ha } else { "" }))
-                    .expect("cfg");
+        let mqtt = "mqtt_privacy:
+  ip: 10.2.1.1
+  port: 8883
+  ca: ha.pem
+  username: reader
+  password: fake-test-credential
+  bindings: {door: {key: opaque_1}}
+";
+        for source in [ha, mqtt, ""] {
+            let bound = !source.is_empty();
+            let cfg = CorvetteConfig::from_yaml_str(&format!("{base}{source}")).expect("cfg");
             let cameras = prepare(&cfg, root.path()).expect("prepared offline");
-            assert_eq!(cameras.home.is_some(), bound);
+            assert_eq!(cameras.authority.is_some(), bound);
             let input = cameras.inputs[&CameraId::new("door").expect("door")]
                 .as_ref()
                 .expect("input");

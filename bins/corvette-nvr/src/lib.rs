@@ -348,7 +348,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
         },
         None => None,
     };
-    let home = worker.home.take();
+    let authority = worker.authority.take();
     let hooks = worker.hooks();
     let (primary, secondary) = worker.split();
     let cameras = primary.ids();
@@ -377,7 +377,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
                 sig.cancel();
             });
         }
-        if let Some(client) = home {
+        if let Some(client) = authority {
             listeners.spawn(client.serve());
         }
         if let Some(listener) = restream {
