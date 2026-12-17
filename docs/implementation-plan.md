@@ -350,7 +350,10 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 - [#133](https://github.com/luizbon/corvette-nvr/pull/133) addresses #132
   (REQ-STR-002, REQ-UI-009) and #128 (REQ-SEC-006). Check forward-only
   catch-up, silent-stream replacement, unaffected tiles and logout during
-  refresh. See the PR for exact-head gates, merge status and alpha.3 field checks.
+  refresh. Merged `9af7582`; [gates and alpha.3 field checks](https://github.com/luizbon/corvette-nvr/pull/133#issuecomment-7786283202).
+- [#136](https://github.com/luizbon/corvette-nvr/pull/136) tracks #135:
+  post-merge CI for stable backports. See the PR for gate evidence and merge
+  status. This prepares a player-only patch, not promotion of the M2 preview.
 
 ## After M2
 
