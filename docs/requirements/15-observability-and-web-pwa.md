@@ -136,6 +136,7 @@
 - **Security Constraints:** Only fresh, server-authorized admissions permit playback. Never infer privacy from a stream failure or change camera settings. Never restore a stale frame, bypass another hold or reveal ungranted identifiers.
 
 ### Behavioural Acceptance Criteria
-- **Given** a private camera or unknown bound privacy state, **When** Live opens or state changes, **Then** remove the tile from All and Favorites without reload, exit its focus, clear frames and retries, reflow the grid and preserve the saved favorite even when the group becomes empty.
+- **Given** a held camera, unknown strict authority or advisory private hint, **When** Live opens or state changes, **Then** remove the tile from All and Favorites without reload, exit its focus, clear frames and retries, reflow the grid and preserve the saved favorite even when the group becomes empty.
 - **Given** a fresh authorized snapshot after every hold clears, **When** an enabled, granted camera returns, **Then** restore it once in the correct sorted group with a new player without stealing focus. Offline alone is not private.
 - **Given** multiple clients, delayed replies, reconnects or rapid toggles, **When** Live refreshes or returns to the foreground, **Then** ignore obsolete snapshots, preserve unaffected playback and stop all subscriptions on logout. Verify synthetic desktop and mobile sources.
+- **Given** an eligible camera without a private hint, **When** playback fails, **Then** retain its tile with “Stream down” during automatic retries and return to Live on playback without a page reload. Never label transport loss as privacy.

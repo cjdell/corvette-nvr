@@ -365,6 +365,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   See the PR for gates, merge status and alpha.4 validation. #129 still
   needs actual publisher and device evidence; #89 covers broader MQTT work.
 
+- [#144](https://github.com/luizbon/corvette-nvr/pull/144) tracks #143
+  (REQ-INT-006, REQ-ING-006, REQ-UI-009). The pilot uses origin enforcement,
+  optional MQTT visibility hints and a Stream down badge. Strict mode stays
+  available but #142 is not a pilot prerequisite. See the PR for gates, merge
+  status and alpha.5 validation. #129 tracks real HA automation and enrollment.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

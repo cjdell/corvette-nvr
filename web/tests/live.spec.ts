@@ -265,6 +265,8 @@ test('Live catches up forward and replaces only a silent socket', async () => {
     await door.evaluate((v: HTMLVideoElement) => v.play());
     expect(await door.getAttribute('src')).toBe(initial);
     silent = true;
+    await expect(page.locator('.badge').first()).toHaveText('Stream down', {timeout:22000});
+    await expect(page.locator('article strong')).toHaveText(['door', 'yard']);
     await expect.poll(() => connections, {timeout:22000}).toBe(2);
     await playing(page, 2);
     const fresh = await door.evaluate((v: HTMLVideoElement) => v.currentTime);

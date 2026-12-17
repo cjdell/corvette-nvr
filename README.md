@@ -373,7 +373,7 @@ mqtt_privacy:
   username: '${CORVETTE_MQTT_USER}'
   password: '${CORVETTE_MQTT_PASSWORD}'
   bindings:
-    door: {key: t7q1}
+    door: {key: t7q1, advisory: true}
     yard: {key: h6d4, auto_resume: true}
 ```
 
@@ -385,7 +385,52 @@ mqtt_privacy:
   Test ACLs separately: a successful SUBACK alone does not prove delivery.
 - Map 1–64 configured cameras to unique opaque keys matching
   `[a-z0-9][a-z0-9_-]{0,63}`. Verify physical switch identity and polarity
-  first. On `corvette/privacy/v1/<key>` publish non-retained QoS 0 JSON
+  first. Choose one of the following modes **per binding**. Keep the two
+  namespaces separate, including in publisher ACLs.
+
+#### Origin-controlled streaming (pilot)
+
+Set `advisory: true` as for `door`. The camera or upstream relay must stop
+sending video when privacy is enabled. This is **not an access control**:
+recording, analytics, RTSP retries, restreaming and direct authorized media
+requests continue even if the switch says private. Local/configured holds,
+disabled cameras and account grants still apply. Do not set `auto_resume: true`.
+
+On `corvette/visibility/v1/<key>` publish non-retained QoS 0 plain text
+`on` (hide in Live and Favorites), `off` (show), or `unavailable` (show).
+Send on HA changes and every 30 s. Cached state is fine for this display
+hint only. Map all non-on/off states to `unavailable`. No camera polling or
+observation timestamp is required. For example, with a dedicated authorized
+publisher, a Home Assistant automation can use:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: switch.example_privacy
+  - trigger: time_pattern
+    seconds: "/30"
+actions:
+  - action: mqtt.publish
+    data:
+      topic: corvette/visibility/v1/t7q1
+      qos: 0
+      retain: false
+      payload: >-
+        {% set value = states('switch.example_privacy') %}
+        {{ value if value in ['on', 'off'] else 'unavailable' }}
+```
+
+At startup, on malformed, retained or duplicate-flagged input, after 90 s
+of silence or on broker loss, show the eligible tile. With no binding at all,
+just configure the camera normally. A stream failure displays **Stream down**
+while playback retries, not a privacy decision. No reload is needed.
+
+#### Strict authorization (existing default)
+
+Omitting `advisory` or setting it to `false` keeps the original policy, as
+for `yard`. Do not use the automation above for strict authorization.
+
+- On `corvette/privacy/v1/<key>` publish non-retained QoS 0 JSON
   `{"observed_ms":1797460000123,"state":"on"}`. States are `on` (private),
   `off` (eligible to resume) and `unavailable` (unknown). No extra fields.
   The packet limit is 16 KiB. Do not use Frigate or command topics.
