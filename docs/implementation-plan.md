@@ -377,6 +377,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   preflight, CRAP, mutation and dedup results, merge status and alpha.6 field
   evidence. Keep both open pending detector/track integration and authenticated
   mask commands per the [M2 plan](m2-implementation-plan.md).
+- [PR 18 / #153](https://github.com/luizbon/corvette-nvr/pull/153) tracks
+  #54 (REQ-DET-004): bounded tensor decoders, class-aware NMS and custom
+  labels through full-frame mask fixtures. See the PR for exact-head checks,
+  deduplication review and merge record. Keep #54 open for model integration,
+  tracking and MQTT per the [M2 plan](m2-implementation-plan.md). No runtime
+  change to deploy; field validation follows with CPU inference.
 
 ## After M2
 

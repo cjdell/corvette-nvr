@@ -128,15 +128,17 @@ pub struct BoundingBox {
 impl BoundingBox {
     /// Constructs a validated normalised [`BoundingBox`].
     pub fn new(left: f32, top: f32, right: f32, bottom: f32) -> Result<Self, DomainError> {
+        Self::checked([left, top, right, bottom])
+            .map_err(|message| DomainError::InvalidBoundingBox(message.to_owned()))
+    }
+
+    /// Same strict validation without allocating an error on malformed detector rows.
+    pub fn checked([left, top, right, bottom]: [f32; 4]) -> Result<Self, &'static str> {
         if !all_unit_finite([left, top, right, bottom]) {
-            return Err(DomainError::InvalidBoundingBox(
-                "coordinates must be finite and within [0.0, 1.0]".to_owned(),
-            ));
+            return Err("coordinates must be finite and within [0.0, 1.0]");
         }
         if left >= right || top >= bottom {
-            return Err(DomainError::InvalidBoundingBox(
-                "left must be < right and top must be < bottom".to_owned(),
-            ));
+            return Err("left must be < right and top must be < bottom");
         }
         Ok(Self {
             left,
@@ -161,7 +163,22 @@ impl BoundingBox {
     /// Normalised box area in `[0.0, 1.0]`.
     #[must_use]
     pub fn area(&self) -> f32 {
-        self.width() * self.height()
+        self.precise_area() as f32
+    }
+
+    // Multiply after widening so two tiny positive spans cannot underflow to zero.
+    fn precise_area(&self) -> f64 {
+        f64::from(self.width()) * f64::from(self.height())
+    }
+
+    /// Intersection over union for class-aware suppression and track association.
+    #[must_use]
+    pub fn iou(&self, other: &Self) -> f32 {
+        let w = (self.right.min(other.right) - self.left.max(other.left)).max(0.0);
+        let h = (self.bottom.min(other.bottom) - self.top.max(other.top)).max(0.0);
+        let intersection = f64::from(w) * f64::from(h);
+        let union = self.precise_area() + other.precise_area() - intersection;
+        (intersection / union) as f32
     }
 
     /// Width-to-height aspect ratio.
