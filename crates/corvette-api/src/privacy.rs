@@ -237,56 +237,82 @@ mod policy_tests {
     use super::*;
     use tokio::time::{Duration, timeout};
 
-    // @REQ-ING-006
-    #[tokio::test]
-    async fn hold_waits_for_last_lease_then_clear_respects_config_and_disabled() {
-        timeout(Duration::from_secs(3), exercise_lease())
-            .await
-            .expect("policy change deadline");
+    // spawn_blocking keeps Tokio's paused clock stationary during real fsyncs.
+    // Log wall time separately so a slow write isn't confused with a stuck lease.
+    async fn stage<T>(name: &str, task: impl Future<Output = T>) -> T {
+        let start = std::time::Instant::now();
+        eprintln!("privacy: starting {name}");
+        let result = timeout(Duration::from_secs(3), task).await;
+        eprintln!("privacy: {name} wall time {:?}", start.elapsed());
+        result.expect(name)
     }
 
-    async fn exercise_lease() {
+    // @REQ-ING-006
+    #[tokio::test(start_paused = true)]
+    async fn hold_waits_for_last_lease_then_clear_respects_config_and_disabled() {
         let dir = tempfile::tempdir().expect("root");
         let id = CameraId::new("door").expect("id");
         let load = |enabled, configured| {
             Privacy::load(dir.path(), &id, enabled, configured).expect("policy")
         };
         let gate = load(true, false);
-        let session = gate.admitted().await;
+        let session = stage("initial admission", gate.admitted()).await;
+        let reader = session.clone();
         let old = session.revoked.clone();
-        let change = gate.set(true, || ());
+        let purged = std::cell::Cell::new(false);
+        let change = gate.set(true, || purged.set(true));
         tokio::pin!(change);
-        tokio::select! {
-            _ = &mut change => panic!("active lease"),
-            () = old.cancelled() => (),
-        }
+        assert!(futures_util::poll!(&mut change).is_pending());
+        assert!(old.is_cancelled());
         assert!(gate.acquire().is_none());
         drop(session);
-        change.await.expect("hold");
+
+        // Once persistence finishes, virtual time can advance. The remaining
+        // reader must still prevent both purge and acknowledgement.
+        eprintln!("privacy: persisting hold with one reader");
+        assert!(
+            timeout(Duration::from_millis(1), &mut change)
+                .await
+                .is_err()
+        );
+        assert!(load(true, false).acquire().is_none());
+        assert!(!purged.get());
+        drop(reader);
+        stage("drain after last reader", change)
+            .await
+            .expect("hold");
+        assert!(purged.get());
         for (enabled, configured) in [(true, true), (false, false)] {
             let gate = load(enabled, configured);
             assert!(gate.status().is_some());
-            gate.set(false, || panic!("purge on clear"))
-                .await
-                .expect("clear");
+            stage(
+                "clear under policy",
+                gate.set(false, || panic!("purge on clear")),
+            )
+            .await
+            .expect("clear");
             assert_eq!(gate.status().is_some(), configured);
             assert!(gate.acquire().is_none());
-            gate.set(true, || ()).await.expect("hold again");
+            stage("restore hold", gate.set(true, || ()))
+                .await
+                .expect("hold again");
         }
-        gate.set(false, || ()).await.expect("resume");
+        stage("resume", gate.set(false, || ()))
+            .await
+            .expect("resume");
         let active = gate.acquire().expect("unheld");
-        gate.set(false, || ()).await.expect("duplicate");
+        stage("duplicate clear", gate.set(false, || ()))
+            .await
+            .expect("duplicate");
         assert!(old.is_cancelled());
         assert!(!active.revoked.is_cancelled());
         assert!(!load(true, false).status().is_some());
     }
 
     // @REQ-ING-006
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn invalid_marker_fails_closed_and_never_removes_a_file() {
-        timeout(Duration::from_secs(3), exercise_errors())
-            .await
-            .expect("policy change deadline");
+        stage("invalid marker and finalization", exercise_errors()).await;
     }
 
     async fn exercise_errors() {
