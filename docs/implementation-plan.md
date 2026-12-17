@@ -353,7 +353,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   refresh. Merged `9af7582`; [gates and alpha.3 field checks](https://github.com/luizbon/corvette-nvr/pull/133#issuecomment-7786283202).
 - [#136](https://github.com/luizbon/corvette-nvr/pull/136) tracks #135:
   post-merge CI for stable backports. See the PR for gate evidence and merge
-  status. This prepares a player-only patch, not promotion of the M2 preview.
+  status. Merged `af07b5c`; [#138](https://github.com/luizbon/corvette-nvr/pull/138)
+  backported #133 to v0.1.1, closing #137 on the stable line ([field results](https://github.com/luizbon/corvette-nvr/issues/137#issuecomment-7792417291)).
+- [#139](https://github.com/luizbon/corvette-nvr/pull/139) tracks #134
+  (REQ-ING-006): separate lease progress from real filesystem latency in
+  privacy policy tests. See the PR for fault probes, gates and merge status.
+  No runtime change or release.
 
 ## After M2
 
