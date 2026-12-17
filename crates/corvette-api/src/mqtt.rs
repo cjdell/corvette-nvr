@@ -108,6 +108,34 @@ fn codec() -> Codec {
     }
 }
 
+struct Heartbeat {
+    next: Instant,
+    waiting: bool,
+}
+
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            next: Instant::now() + INTERVAL,
+            waiting: false,
+        }
+    }
+
+    // An observation expiry can wake us earlier than the next broker ping.
+    fn due(&mut self) -> Option<bool> {
+        let now = Instant::now();
+        if now < self.next {
+            return Some(false);
+        }
+        if self.waiting {
+            return None;
+        }
+        self.next = now + INTERVAL;
+        self.waiting = true;
+        Some(true)
+    }
+}
+
 pub struct MqttSource {
     config: MqttPrivacy,
     tls: TlsConnector,
@@ -212,30 +240,42 @@ impl MqttSource {
     async fn session(&mut self, attempt: &mut u32) -> Option<()> {
         let mut socket = timeout(INTERVAL, self.subscribe()).await.ok()??;
         self.revoke(wall_ms()?);
-        let mut ping = Instant::now() + INTERVAL;
-        let mut waiting = false;
+        let mut heartbeat = Heartbeat::new();
         loop {
             tokio::select! {
                 biased;
-                _=sleep_until(self.deadline(ping))=>{
+                _ = sleep_until(self.deadline(heartbeat.next)) => {
                     self.expire(wall_ms()?);
-                    if Instant::now()>=ping {
-                        if waiting {return None;}
-                        ping=Instant::now()+INTERVAL;
-                        timeout_at(self.deadline(ping),socket.send(Packet::PingReq(PingReq))).await.ok()?.ok()?;
-                        waiting=true;
+                    if heartbeat.due()? {
+                        let send = socket.send(Packet::PingReq(PingReq));
+                        timeout_at(self.deadline(heartbeat.next), send).await.ok()?.ok()?;
                     }
                 }
-                frame=socket.next()=>match frame?.ok()? {
-                    Packet::PingResp(_) if waiting=>{waiting=false;*attempt=0;}
-                    Packet::Publish(packet) if packet.qos==QoS::AtMostOnce=>{
-                        let key=std::str::from_utf8(&packet.topic).ok()?;
-                        self.bindings.get_mut(key)?.receive(&packet,wall_ms()?);
-                    }
-                    _=>return None,
+                frame = socket.next() => {
+                    self.dispatch(frame?.ok()?, &mut heartbeat, attempt)?;
                 }
             }
         }
+    }
+
+    fn dispatch(
+        &mut self,
+        frame: Packet,
+        heartbeat: &mut Heartbeat,
+        attempt: &mut u32,
+    ) -> Option<()> {
+        match frame {
+            Packet::PingResp(_) if heartbeat.waiting => {
+                heartbeat.waiting = false;
+                *attempt = 0;
+            }
+            Packet::Publish(packet) if packet.qos == QoS::AtMostOnce => {
+                let key = std::str::from_utf8(&packet.topic).ok()?;
+                self.bindings.get_mut(key)?.receive(&packet, wall_ms()?);
+            }
+            _ => return None,
+        }
+        Some(())
     }
 
     async fn run_once(&mut self, attempt: &mut u32) {

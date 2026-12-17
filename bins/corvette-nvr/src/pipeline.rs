@@ -108,6 +108,21 @@ pub(crate) enum Authority {
 }
 
 impl Authority {
+    fn configured(cfg: &CorvetteConfig, base: &Path) -> Result<Option<Self>, &'static str> {
+        Ok(match (&cfg.ha_privacy, &cfg.mqtt_privacy) {
+            (Some(ha), None) => Some(Authority::Direct(corvette_api::HomeAssistant::new(
+                ha.clone(),
+                base,
+            )?)),
+            (None, Some(mqtt)) => Some(Authority::Broker(corvette_api::MqttSource::new(
+                mqtt.clone(),
+                base,
+            )?)),
+            (None, None) => None,
+            _ => return Err("conflicting camera privacy sources"),
+        })
+    }
+
     pub(crate) async fn serve(self) -> ! {
         match self {
             Self::Direct(client) => client.serve().await,
@@ -124,18 +139,7 @@ impl Cameras {
     ) -> Result<Self, &'static str> {
         let mut catalog = corvette_api::Catalog::default();
         let mut mounts = Mounts::default();
-        let mut authority = match (&cfg.ha_privacy, &cfg.mqtt_privacy) {
-            (Some(ha), None) => Some(Authority::Direct(corvette_api::HomeAssistant::new(
-                ha.clone(),
-                base,
-            )?)),
-            (None, Some(mqtt)) => Some(Authority::Broker(corvette_api::MqttSource::new(
-                mqtt.clone(),
-                base,
-            )?)),
-            (None, None) => None,
-            _ => return Err("conflicting camera privacy sources"),
-        };
+        let mut authority = Authority::configured(cfg, base)?;
         let mut plans = Vec::new();
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;

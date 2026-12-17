@@ -111,7 +111,7 @@ async fn source_age_drives_independent_expiry_and_approval() {
 
 // @REQ-INT-006
 #[tokio::test(start_paused = true)]
-async fn duplicates_never_extend_a_grant_and_invalid_data_revokes_it() {
+async fn duplicates_never_extend_a_grant_or_turn_conflicting_data_into_authority() {
     let Fixture {
         mut source, gate, ..
     } = fixture().await;
@@ -140,19 +140,27 @@ async fn duplicates_never_extend_a_grant_and_invalid_data_revokes_it() {
     assert_eq!(gate.status(), Some(Private));
     b.receive(&report(23_000, "off"), 23_002);
     assert_eq!(gate.status(), Some(PrivacyUnknown));
-    for (i, mode) in ["retain", "dup", "unknown", "malformed", "unavailable"]
+}
+
+// @REQ-INT-006
+#[tokio::test(start_paused = true)]
+async fn invalid_data_revokes_admission_and_blocks_old_reports() {
+    let Fixture {
+        mut source, gate, ..
+    } = fixture().await;
+    let b = source.bindings.get_mut(TOPIC).expect("binding");
+    for (i, state) in ["off", "off", "unknown", "malformed", "unavailable"]
         .iter()
         .enumerate()
     {
         let now = 24_000 + i as u64 * 10;
         b.receive(&report(now, "off"), now);
         let lease = gate.acquire().expect("new lease");
-        let mut bad = report(now + 1, "off");
-        match *mode {
-            "retain" => bad.retain = true,
-            "dup" => bad.dup = true,
-            "malformed" => bad.payload = "{invalid".into(),
-            _ => bad = report(now + 1, mode),
+        let mut bad = report(now + 1, state);
+        bad.retain = i == 0;
+        bad.dup = i == 1;
+        if *state == "malformed" {
+            bad.payload = "{invalid".into();
         }
         b.receive(&bad, now + 2);
         assert!(lease.revoked.is_cancelled());
@@ -181,20 +189,24 @@ async fn handshake(listener: &TcpListener, tls: &TlsAcceptor, session_present: b
     .await
     .expect("CONNACK");
     if !session_present {
-        let Some(Ok(Packet::Subscribe(req))) = peer.next().await else {
-            panic!("expected MQTT SUBSCRIBE")
-        };
-        assert_eq!(req.pkid, 1);
-        assert_eq!(req.filters.len(), 2);
-        for (f, path) in req.filters.iter().zip([TOPIC, "corvette/privacy/v1/b"]) {
-            assert_eq!(f.path, path);
-            assert!(f.nolocal && f.preserve_retain);
-            assert_eq!(f.retain_forward_rule, RetainForwardRule::Never);
-            assert_eq!(f.qos, QoS::AtMostOnce);
-        }
+        check_filters(&mut peer).await;
     }
     peer
 }
+async fn check_filters(peer: &mut Broker) {
+    let Some(Ok(Packet::Subscribe(req))) = peer.next().await else {
+        panic!("expected MQTT SUBSCRIBE")
+    };
+    assert_eq!(req.pkid, 1);
+    assert_eq!(req.filters.len(), 2);
+    for (f, path) in req.filters.iter().zip([TOPIC, "corvette/privacy/v1/b"]) {
+        assert_eq!(f.path, path);
+        assert!(f.nolocal && f.preserve_retain);
+        assert_eq!(f.retain_forward_rule, RetainForwardRule::Never);
+        assert_eq!(f.qos, QoS::AtMostOnce);
+    }
+}
+
 async fn ack(peer: &mut Broker, pkid: u16, code: SubscribeReasonCode) {
     peer.send(Packet::SubAck(SubAck {
         pkid,
@@ -301,4 +313,36 @@ async fn retry_delay_is_bounded_and_grows_after_failures() {
         crate::home::retry_after_loss(policy, &mut attempt).await;
         assert_eq!(start.elapsed(), Duration::from_secs(delay));
     }
+}
+
+// @REQ-INT-006
+#[tokio::test(start_paused = true)]
+async fn only_solicited_pong_resets_retry_and_missing_pong_ends_session() {
+    use rumqttc::v5::mqttbytes::v5::PingResp;
+    let Fixture { mut source, .. } = fixture().await;
+    let mut attempt = 4;
+    let mut beat = Heartbeat::new();
+    let pong = || Packet::PingResp(PingResp);
+    assert_eq!(source.dispatch(pong(), &mut beat, &mut attempt), None);
+    assert_eq!(attempt, 4);
+    assert_eq!(beat.due(), Some(false));
+    advance(INTERVAL).await;
+    assert_eq!(beat.due(), Some(true));
+    assert_eq!(source.dispatch(pong(), &mut beat, &mut attempt), Some(()));
+    assert_eq!(attempt, 0);
+    assert_eq!(beat.due(), Some(false));
+    advance(INTERVAL).await;
+    assert_eq!(beat.due(), Some(true));
+    let mut message = report(wall_ms().expect("clock"), "off");
+    assert_eq!(
+        source.dispatch(Packet::Publish(message.clone()), &mut beat, &mut attempt),
+        Some(())
+    );
+    message.qos = QoS::AtLeastOnce;
+    assert_eq!(
+        source.dispatch(Packet::Publish(message), &mut beat, &mut attempt),
+        None
+    );
+    advance(INTERVAL).await;
+    assert_eq!(beat.due(), None);
 }
