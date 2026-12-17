@@ -13,9 +13,10 @@ allow = [
     "Zlib",
 ]
 
-# Rustls/AWS-LC transport: reviewed permissive ISC notices. Require a new review
+# Rustls/AWS-LC transport and optional ONNX dynamic loader: reviewed permissive ISC notices. Require a new review
 # on version changes rather than admitting ISC for unrelated dependencies.
 exceptions = [
+    { crate = "libloading@0.9.1", allow = ["ISC"] },
     { crate = "aws-lc-rs@1.20.0", allow = ["ISC"] },
     { crate = "aws-lc-sys@0.48.0", allow = ["ISC"] },
     { crate = "rustls-webpki@0.103.17", allow = ["ISC"] },

@@ -5,3 +5,4 @@ exclude_re = [
   "log_worker_exit",
 ]
 timeout_multiplier = 3.0
+all_features = true

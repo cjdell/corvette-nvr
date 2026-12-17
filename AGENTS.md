@@ -51,6 +51,9 @@ planned crates and features; check the code before assuming they exist.
 Preflight uses stable Rust with rustfmt, Clippy and `llvm-tools-preview`, plus
 `just`, Python 3, `cargo-nextest`, `cargo-deny` and `cargo-llvm-cov`. See
 `.github/workflows/ci.yml` for CI setup and `justfile` for exact commands.
+Before all-feature checks (including mutation), set `ORT_DYLIB_PATH` as in
+[developer setup](README.md#quickstart-developer-commands). Only the test setup
+downloads a pinned CPU library; the tests and NVR must not fetch models or runtimes.
 
 ## Uncle Bob mode (UB-mode)
 

@@ -4,6 +4,12 @@ pub use decode::{Decoder, Detection, Output};
 mod batch;
 #[cfg(unix)]
 pub mod legacy;
+#[cfg(unix)]
+mod model;
+#[cfg(unix)]
+pub use model::{DetectorBackend, Model, ModelError};
+#[cfg(all(unix, feature = "onnx"))]
+pub mod onnx;
 pub use batch::{BatchPolicy, Batches, Input};
 use corvette_tracking::{Rect, valid_size};
 
