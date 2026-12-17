@@ -2,6 +2,7 @@
 use corvette_api::DecodeStats;
 use corvette_config::EffectiveCameraConfig;
 use corvette_domain::HardwareTier;
+use corvette_inference::Feedback;
 use corvette_media::{
     PacketSubscription,
     decode::{CpuDecoder, Luma},
@@ -39,7 +40,10 @@ impl Plan {
     fn session(&self) -> Session {
         Session {
             decoder: CpuDecoder::default(),
-            schedule: Schedule::new(self.eco, self.fps),
+            feedback: Feedback {
+                schedule: Schedule::new(self.eco, self.fps),
+                tracker: None,
+            },
             previous: None,
             detector: Detector::default().with_masks(self.masks.clone()),
         }
@@ -54,11 +58,7 @@ impl Plan {
                 state = self.session();
                 stats.dropped = dropped;
             }
-            // Active-track feedback attaches here when association is available.
-            if !state
-                .schedule
-                .decode(packet.pts_us, packet.is_keyframe, false)
-            {
+            if !state.feedback.decode(packet.pts_us, packet.is_keyframe) {
                 stats.skipped += 1;
                 self.stats.send_replace(stats);
                 continue;
@@ -93,13 +93,13 @@ impl Plan {
 
 struct Session {
     decoder: CpuDecoder,
-    schedule: Schedule,
+    feedback: Feedback,
     previous: Option<Luma>,
     detector: Detector,
 }
 impl Session {
     fn observe(&mut self, frame: Luma, policy: Motion, stats: &mut DecodeStats) {
-        if !self.schedule.sample(frame.pts_us) {
+        if !self.feedback.schedule.sample(frame.pts_us) {
             return;
         }
         stats.samples += 1;
@@ -108,14 +108,15 @@ impl Session {
             && let Some(boxes) =
                 self.detector
                     .compare(&prev.y, &frame.y, frame.stride, frame.height, policy)
-            && !boxes.is_empty()
         {
-            self.schedule.motion(frame.pts_us);
-            stats.motion += 1;
-            // Square model preview. Association will supply active tracks here.
-            stats.regions +=
-                corvette_inference::regions((frame.stride, frame.height), (1, 1), boxes, &[]).len()
-                    as u64;
+            if !boxes.is_empty() {
+                self.feedback.schedule.motion(frame.pts_us);
+                stats.motion += 1;
+            }
+            stats.regions += self
+                .feedback
+                .regions((frame.stride, frame.height), (1, 1), boxes)
+                .len() as u64;
         }
         self.previous = Some(frame);
     }
@@ -180,8 +181,8 @@ pub(crate) fn diagnostic(out: &mut impl std::io::Write) {
 mod tests {
     #![allow(clippy::expect_used)]
     use super::{
-        Arc, CpuDecoder, DecodeStats, Detector, HardwareTier, Luma, Motion, Plan, Schedule,
-        Semaphore, Session, watch,
+        Arc, CpuDecoder, DecodeStats, Detector, Feedback, HardwareTier, Luma, Motion, Plan,
+        Schedule, Semaphore, Session, watch,
     };
     use corvette_config::CorvetteConfig;
     use corvette_domain::CameraId;
@@ -206,10 +207,10 @@ mod tests {
                 Arc::new(Semaphore::new(1)),
             );
             let mut session = plan.session();
-            assert_eq!(session.schedule.decode(0, false, false), !eco);
-            assert!(session.schedule.sample(0));
-            assert!(!session.schedule.sample(499_999));
-            assert!(session.schedule.sample(500_000));
+            assert_eq!(session.feedback.decode(0, false), !eco);
+            assert!(session.feedback.schedule.sample(0));
+            assert!(!session.feedback.schedule.sample(499_999));
+            assert!(session.feedback.schedule.sample(500_000));
         }
     }
 
@@ -218,7 +219,10 @@ mod tests {
     fn first_frame_after_gap_is_a_fresh_reference() {
         let mut session = Session {
             decoder: CpuDecoder::default(),
-            schedule: Schedule::new(true, 5),
+            feedback: Feedback {
+                schedule: Schedule::new(true, 5),
+                tracker: None,
+            },
             previous: None,
             detector: Detector::default(),
         };
@@ -249,6 +253,6 @@ mod tests {
         assert_eq!(stats.samples, 4);
         assert_eq!(stats.motion, 1);
         assert_eq!(stats.regions, 1);
-        assert!(session.schedule.decode(600_001, false, false));
+        assert!(session.feedback.decode(600_001, false));
     }
 }

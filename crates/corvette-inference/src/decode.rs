@@ -1,20 +1,12 @@
 mod tensor;
 use super::{Size, valid_size};
 use corvette_domain::BoundingBox;
+pub use corvette_tracking::Detection;
 pub use tensor::Output;
 #[cfg(unix)]
 pub(crate) use tensor::{MAX_ROWS, score_channels};
 
-const LIMIT: usize = 256;
-
-/// Model-input coordinates. Undo crop padding before applying camera masks.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct Detection<'a> {
-    pub bbox: BoundingBox,
-    pub class_id: usize,
-    pub label: &'a str,
-    pub confidence: f32,
-}
+use corvette_tracking::MAX_DETECTIONS as LIMIT;
 
 /// One reusable workspace per worker. Labels borrow the loaded class table.
 pub struct Decoder<'a> {

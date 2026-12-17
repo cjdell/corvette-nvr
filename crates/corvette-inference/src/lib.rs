@@ -11,19 +11,71 @@ pub use model::{DetectorBackend, Model, ModelError};
 #[cfg(all(unix, feature = "onnx"))]
 pub mod onnx;
 pub use batch::{BatchPolicy, Batches, Input};
-use corvette_tracking::{Rect, valid_size};
+use corvette_tracking::{MAX_DETECTIONS, Rect, Schedule, Tracker, valid_size};
 
 type Size = (usize, usize);
+
+/// Feedback for one stream generation. Motion-only sessions have no tracker.
+/// Tick the tracker once per detector result (including empty frames) before
+/// planning the next frame. Tentative objects also need another look.
+pub struct Feedback {
+    pub schedule: Schedule,
+    pub tracker: Option<Tracker>,
+}
+impl Feedback {
+    pub fn decode(&mut self, pts: i64, keyframe: bool) -> bool {
+        let demand = self
+            .tracker
+            .as_ref()
+            .is_some_and(|t| !t.active().is_empty());
+        self.schedule.decode(pts, keyframe, demand)
+    }
+    pub fn regions(&self, frame: Size, model: Size, motion: &[Rect]) -> Vec<Rect> {
+        let tracks = self.tracker.iter().flat_map(Tracker::active).map(|track| {
+            let [l, t, r, b] = track.bbox().edges();
+            let (left, right) = pixels(l, r, frame.0);
+            let (top, bottom) = pixels(t, b, frame.1);
+            Rect {
+                left,
+                right,
+                top,
+                bottom,
+            }
+        });
+        plan(frame, model, motion, tracks)
+    }
+}
+// Half-open normalised extent to inclusive pixels, rounded outwards.
+fn pixels(start: f32, end: f32, size: usize) -> (usize, usize) {
+    let scale = |x| f64::from(x) * size as f64;
+    (
+        scale(start).floor() as usize,
+        scale(end).ceil() as usize - 1,
+    )
+}
 
 /// Inclusive pixel rectangles. Shift edge crops inward; when the required
 /// extent exceeds the source, leave any letterboxing to model preprocessing.
 /// Bound each input independently so noisy motion cannot displace tracks.
 pub fn regions(frame: Size, model: Size, motion: &[Rect], tracks: &[Rect]) -> Vec<Rect> {
+    plan(frame, model, motion, tracks.iter().copied())
+}
+fn plan(
+    frame: Size,
+    model: Size,
+    motion: &[Rect],
+    tracks: impl Iterator<Item = Rect>,
+) -> Vec<Rect> {
     if !valid_size(frame) || !valid_size(model) {
         return Vec::new();
     }
     let mut groups: Vec<(Rect, Rect)> = Vec::new();
-    for &rect in motion.iter().take(256).chain(tracks.iter().take(256)) {
+    for rect in motion
+        .iter()
+        .copied()
+        .take(256)
+        .chain(tracks.take(MAX_DETECTIONS))
+    {
         let Some(mut raw) = clip(rect, frame) else {
             continue;
         };
