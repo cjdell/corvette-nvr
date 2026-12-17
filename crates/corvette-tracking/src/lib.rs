@@ -3,6 +3,11 @@
 mod tracks;
 pub use tracks::{Detection, Filter, MAX_DETECTIONS, Track, Tracker};
 mod difference;
+mod polygon;
+mod zones;
+pub use zones::{Visit, Zones};
+mod stationary;
+pub use stationary::Stationary;
 mod masks;
 pub use masks::Masks;
 mod schedule;
@@ -162,4 +167,16 @@ impl Detector {
             self.pending.push(i as u32);
         }
     }
+}
+
+/// Both zone admission and stationary classification require consecutive
+/// observations. Saturation must not re-emit a transition at u16::MAX.
+fn advance_streak(
+    count: &mut u16,
+    threshold: std::num::NonZeroU16,
+    was_ready: bool,
+) -> (bool, bool) {
+    *count = count.saturating_add(1);
+    let ready = *count >= threshold.get();
+    (ready, ready && !was_ready)
 }

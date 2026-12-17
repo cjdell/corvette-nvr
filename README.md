@@ -136,6 +136,39 @@ label and the box's bottom-centre anchor; it does not affect motion. Object
 filtering is a library contract until detector output is connected. Native
 YAML only: no Frigate mask import, remote toggles or HA dependency here.
 
+The **offline tracker** accepts optional native camera `zones` and `stationary`
+settings. These do not enable a detector, alerts or recording in `serve`.
+
+```yaml
+zones:
+  front_walkway:
+    points: [[0.25, 0], [0.75, 0], [1, 1], [0, 1]]
+    objects: [person]
+    inertia: 3
+    metres: [3, 12]
+stationary: {threshold: 50, interval: 25, max_frames: 100}
+```
+
+Use up to 32 named simple polygons with the same coordinate and naming
+rules as masks. Omit redundant straight-line corners. `objects` selects up
+to 64 exact labels (empty or omitted means all). The measured bottom centre
+must remain inside for `inertia` consecutive confirmed observations (default
+1). The left and upper scanline edges count; the opposite edges do not,
+except the image floor. Exit or a missed check resets admission. For speed,
+mark the four corners of a rectangular ground patch **in perimeter order**.
+`metres` gives the physical lengths of the first two edges (0.001–10000 m).
+A perspective transform maps successive in-zone anchors to that plane;
+`tick_at` uses increasing media timestamps in microseconds to estimate km/h.
+No assumed FPS, camera calibration or speed estimate across gaps.
+
+`stationary` is opt-in. All frame counts are 1–65535 detection samples.
+After `threshold` confirmed boxes with at least 80% overlap (IoU) with the
+first, request a crop every `interval` samples or immediately on overlapping
+motion. Pending zone admission continues sampling. Tick even empty plans;
+quiet skips preserve state without repeated entry events. A negative check
+retries under the track's disappearance grace, but `max_frames` bounds time
+since last verification and forces a check if shorter than `interval`.
+
 Motion boxes are clipped and padded to square preview regions. Overlapping
 regions merge. The crop library also accepts active track boxes and non-square
 model sizes, with letterboxing left to preprocessing if a frame is too narrow.

@@ -200,3 +200,185 @@ fn deserialization_cannot_bypass_geometry_validation() {
         );
     }
 }
+
+fn configured(zones: &str, stationary: &str) -> Tracker {
+    let filter = Filter::new(0.0..=1., 0.0..=5., 0.7).expect("bounds");
+    Tracker::configured(
+        4,
+        2,
+        filter,
+        serde_json::from_str(zones).expect("zones"),
+        serde_json::from_str(stationary).expect("policy"),
+    )
+    .expect("tracker")
+}
+// @REQ-MOT-003
+#[test]
+fn only_consecutive_confirmed_bottom_centres_enter_once_per_visit() {
+    let mut t = configured(
+        r#"{"front_walkway":{"points":[[0.125,0.5],[0.25,0.5],[0.25,1],[0.125,1]],"objects":["person"],"inertia":3},"garage":{"points":[[0,0],[1,0],[1,1],[0,1]],"objects":["car"]}}"#,
+        "null",
+    );
+    let inside = person(0.0625, 1.);
+    let edge = person(0.1875, 1.);
+    for (row, entered, in_zone) in [
+        (Some(inside), false, false),
+        (Some(inside), false, false),
+        (Some(edge), false, false),
+        (Some(inside), false, false),
+        (None, false, false),
+        (Some(inside), false, false),
+        (Some(inside), false, false),
+        (Some(inside), true, true),
+        (Some(inside), false, true),
+        (Some(edge), false, false),
+        (Some(inside), false, false),
+        (Some(inside), false, false),
+        (Some(inside), true, true),
+    ] {
+        t.tick(row.as_slice());
+        let track = &t.active()[0];
+        assert_eq!(track.id(), 1);
+        let mut visits = t.visits(track);
+        let (name, v) = visits.next().expect("walk");
+        assert_eq!(name, "front_walkway");
+        assert_eq!((v.entered, v.inside, v.kmh), (entered, in_zone, None));
+        let (_, v) = visits.next().expect("garage");
+        assert!(!v.inside);
+    }
+}
+// @REQ-MOT-003
+#[test]
+fn trapezoid_maps_to_metres_and_uses_media_time() {
+    let mut t = configured(
+        r#"{"road":{"points":[[0.25,0],[0.75,0],[1,1],[0,1]],"metres":[9,12]}}"#,
+        "null",
+    );
+    // At y=.5 the width is .75. Moving .125 covers 1.5 metres.
+    for (pts, x, speed) in [
+        (100, 0.375, None),
+        (250100, 0.5, Some(21.6)),
+        (250100, 0.5, None),
+        (1, 0.375, None),
+        (500001, 0.5, Some(10.8)),
+    ] {
+        t.tick_at(
+            pts,
+            &[Detection {
+                label: "car",
+                ..person(x, 1.)
+            }],
+        );
+        let (_, v) = t.visits(&t.active()[0]).next().expect("road");
+        assert!(v.inside);
+        assert_eq!(
+            v.kmh.map(|x| (x * 1e6).round()),
+            speed.map(|x: f64| (x * 1e6).round())
+        );
+    }
+}
+const PARK: &str = r#"{"threshold":3,"interval":3,"max_frames":4}"#;
+// @REQ-TRK-003
+#[test]
+fn parked_tracks_skip_crops_without_retriggering_and_expire_on_missed_checks() {
+    let mut t = configured("{}", PARK);
+    let car = Detection {
+        label: "car",
+        ..person(0.125, 1.)
+    };
+    for i in 1..=3 {
+        t.tick(&[car]);
+        let a = &t.active()[0];
+        assert_eq!(a.stationary(), i == 3);
+        assert_eq!(a.became_stationary(), i == 3);
+    }
+    for _ in 0..2 {
+        assert!(t.tick(&[]).is_empty());
+        let a = &t.active()[0];
+        assert!(a.stationary());
+        assert!(!a.became_stationary());
+    }
+    t.tick(&[car]);
+    assert!(!t.active()[0].became_stationary());
+    for _ in 0..3 {
+        assert!(t.tick(&[]).is_empty());
+    }
+    assert_eq!(t.tick(&[])[0].id(), 1);
+    assert!(t.tick(&[]).is_empty());
+}
+
+// @REQ-MOT-003 @REQ-TRK-003
+#[test]
+fn stationary_does_not_interrupt_pending_inertia_or_replay_entry_on_quiet_frames() {
+    let mut t = configured(
+        r#"{"lane":{"points":[[0,0],[1,0],[1,1],[0,1]],"metres":[1,1],"inertia":3}}"#,
+        r#"{"threshold":1,"interval":4,"max_frames":2}"#,
+    );
+    let d = person(0.25, 1.);
+    for i in 1..=3 {
+        t.tick_at(i, &[d]);
+        assert!(t.active()[0].stationary());
+        assert_eq!(
+            t.visits(&t.active()[0]).next().expect("lane").1.entered,
+            i == 3
+        );
+        assert_eq!(t.requested(|_| false).count(), usize::from(i != 3));
+    }
+    t.tick_at(4, &[]);
+    let (_, v) = t.visits(&t.active()[0]).next().expect("lane");
+    assert_eq!((v.entered, v.inside, v.kmh), (false, true, None));
+    assert_eq!(t.requested(|_| false).count(), 1);
+    assert_eq!(t.tick_at(5, &[]).len(), 1);
+}
+// @REQ-TRK-003
+#[test]
+fn misses_and_cumulative_drift_break_streak_but_exact_eighty_percent_overlap_counts() {
+    let mut t = configured("{}", PARK);
+    let at = |l: f32| Detection {
+        bbox: BoundingBox::new(l, 0., l + 9. / 32., 0.5).expect("box"),
+        ..person(0., 1.)
+    };
+    let a = at(0.);
+    let b = at(1. / 32.);
+    let c = at(2. / 32.);
+    assert_eq!(a.bbox.iou(&b.bbox), 0.8);
+    t.tick(&[a]);
+    t.tick(&[a]);
+    t.tick(&[]);
+    for (d, parked) in [
+        (a, false),
+        (b, false),
+        (b, true),
+        (c, false),
+        (c, false),
+        (c, true),
+    ] {
+        t.tick(&[d]);
+        assert_eq!(t.active()[0].stationary(), parked);
+        assert_eq!(t.active()[0].id(), 1);
+    }
+}
+// @REQ-MOT-003
+#[test]
+fn speed_accounts_for_perspective_depth() {
+    let mut t = configured(
+        r#"{"road":{"points":[[0.25,0],[0.75,0],[1,1],[0,1]],"metres":[9,12]}}"#,
+        "null",
+    );
+    // Along centre line: y=.25 maps to 4.8 m; y=.5 maps to 8 m.
+    for (i, y) in [0.25, 0.5].into_iter().enumerate() {
+        let d = Detection {
+            bbox: BoundingBox::new(0.25, 0., 0.75, y).expect("box"),
+            ..person(0., 1.)
+        };
+        t.tick_at(i as i64 * 1_000_000, &[d]);
+    }
+    let speed = t
+        .visits(&t.active()[0])
+        .next()
+        .expect("road")
+        .1
+        .kmh
+        .expect("speed");
+    assert!((speed - 11.52).abs() < 1e-8);
+}

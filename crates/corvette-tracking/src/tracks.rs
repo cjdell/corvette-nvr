@@ -1,4 +1,9 @@
 //! Per-camera tracking in normalised full-frame coordinates.
+use super::{
+    Stationary, Zones,
+    stationary::StationaryClassifier,
+    zones::{Visit, Visits},
+};
 use corvette_domain::BoundingBox;
 use std::ops::RangeInclusive;
 
@@ -78,6 +83,8 @@ pub struct Track {
     scores: [f32; 5],
     score: f32,
     confirmed: bool,
+    visits: Visits,
+    still: StationaryClassifier,
 }
 impl Track {
     pub fn id(&self) -> u64 {
@@ -100,6 +107,38 @@ impl Track {
         self.path.iter().take(self.length).copied()
     }
 
+    pub fn stationary(&self) -> bool {
+        self.still.parked
+    }
+    pub fn became_stationary(&self) -> bool {
+        self.still.entered
+    }
+    fn classify(&mut self, d: Detection<'_>, policy: &Policy, pts: Option<i64>) {
+        if self.confirmed {
+            let pending = self.visits.observe(&policy.zones, d, pts);
+            if let Some(config) = policy.stationary {
+                self.still.observe(d.bbox, config, pending);
+                // Do not extrapolate detector jitter across a long sleep.
+                if self.stationary() {
+                    self.x.velocity = 0.;
+                    self.y.velocity = 0.;
+                }
+            }
+        }
+    }
+    fn expired(&mut self, policy: &Policy) -> bool {
+        if self.missed == 0 {
+            return false;
+        }
+        if self.still.skip != 0 {
+            self.missed = 0;
+            self.visits.skip(&policy.zones);
+        } else {
+            self.visits = Visits::default();
+        }
+        self.still.absent() || self.missed > policy.max_disappeared
+    }
+
     fn start(id: u64, d: Detection<'_>, floor: f32) -> Self {
         let (x, y) = d.bbox.bottom_centre();
         let mut t = Self {
@@ -120,6 +159,8 @@ impl Track {
             scores: [0.; 5],
             score: 0.,
             confirmed: false,
+            visits: Visits::default(),
+            still: StationaryClassifier::default(),
         };
         t.observe(d, floor);
         t
@@ -159,11 +200,16 @@ fn median(mut scores: [f32; 5], n: usize) -> f32 {
 
 /// Post-NMS row bound, shared with the decoder and crop planner.
 pub const MAX_DETECTIONS: usize = 256;
+struct Policy {
+    zones: Zones,
+    stationary: Option<Stationary>,
+    max_disappeared: u16,
+}
 /// One tracker per camera and stream generation. All buffers reserved at
 /// construction; no label borrows survive a tick. IDs are local to this instance.
 pub struct Tracker {
     max_active_tracks: usize,
-    max_disappeared: u16,
+    policy: Policy,
     filter: Filter,
     next: u64,
     active: Vec<Track>,
@@ -176,12 +222,31 @@ impl Tracker {
         max_disappeared: u8,
         filter: Filter,
     ) -> Result<Self, &'static str> {
+        Self::configured(
+            max_active_tracks,
+            max_disappeared,
+            filter,
+            Zones::default(),
+            None,
+        )
+    }
+    pub fn configured(
+        max_active_tracks: usize,
+        max_disappeared: u8,
+        filter: Filter,
+        zones: Zones,
+        stationary: Option<Stationary>,
+    ) -> Result<Self, &'static str> {
         if !matches!(max_active_tracks, 1..=MAX_DETECTIONS) {
             return Err("expected 1..=256 tracks");
         }
         Ok(Self {
             max_active_tracks,
-            max_disappeared: max_disappeared.into(),
+            policy: Policy {
+                max_disappeared: max_disappeared.into(),
+                zones,
+                stationary,
+            },
             filter,
             next: 1,
             active: Vec::with_capacity(max_active_tracks),
@@ -192,31 +257,53 @@ impl Tracker {
     pub fn active(&self) -> &[Track] {
         &self.active
     }
+    /// Named zone state for an active or departed track of this tracker.
+    pub fn visits<'a>(&'a self, track: &'a Track) -> impl Iterator<Item = (&'a str, &'a Visit)> {
+        track.visits.named(&self.policy.zones)
+    }
+    /// Call before each sample to wake parked tracks overlapping motion.
+    pub fn requested(
+        &mut self,
+        mut motion: impl FnMut(BoundingBox) -> bool,
+    ) -> impl Iterator<Item = BoundingBox> {
+        self.active.iter_mut().filter_map(move |t| {
+            if t.still.skip != 0 && motion(t.bbox) {
+                t.still.skip = 0;
+            }
+            (t.still.skip == 0).then_some(t.bbox)
+        })
+    }
+    /// As `tick`, with media presentation time in microseconds for speed.
+    pub fn tick_at(&mut self, pts: i64, rows: &[Detection<'_>]) -> &[Track] {
+        self.advance(Some(pts), rows)
+    }
     /// Tick once per detector sample, including empty results. Input in
     /// descending confidence order; only the first 256 rows are considered.
     /// Returns the tracks that went away this tick, including tentative ones.
     pub fn tick(&mut self, rows: &[Detection<'_>]) -> &[Track] {
+        self.advance(None, rows)
+    }
+    fn advance(&mut self, pts: Option<i64>, rows: &[Detection<'_>]) -> &[Track] {
         let mut available = [false; MAX_DETECTIONS];
         let rows = &rows[..rows.len().min(MAX_DETECTIONS)];
-        self.associate(rows, &mut available);
+        self.associate(rows, &mut available, pts);
         self.gone.clear();
-        self.gone.extend(
-            self.active
-                .extract_if(.., |t| t.missed > self.max_disappeared),
-        );
+        self.gone
+            .extend(self.active.extract_if(.., |t| t.expired(&self.policy)));
         for (&d, free) in rows.iter().zip(available) {
             if self.active.len() == self.max_active_tracks {
                 break;
             }
             if free {
-                self.active
-                    .push(Track::start(self.next, d, self.filter.min_score));
+                let mut t = Track::start(self.next, d, self.filter.min_score);
+                t.classify(d, &self.policy, pts);
+                self.active.push(t);
                 self.next += 1;
             }
         }
         &self.gone
     }
-    fn associate(&mut self, rows: &[Detection<'_>], available: &mut [bool]) {
+    fn associate(&mut self, rows: &[Detection<'_>], available: &mut [bool], pts: Option<i64>) {
         self.candidates.clear();
         for t in &mut self.active {
             t.x.predict();
@@ -241,6 +328,7 @@ impl Tracker {
             let t = &mut self.active[i];
             if available[j] && t.missed != 0 {
                 t.observe(rows[j], self.filter.min_score);
+                t.classify(rows[j], &self.policy, pts);
                 available[j] = false;
             }
         }

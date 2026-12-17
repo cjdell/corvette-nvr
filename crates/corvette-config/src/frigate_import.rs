@@ -353,6 +353,8 @@ fn convert_camera(
         decode: false,
         motion: Default::default(),
         masks: Default::default(),
+        zones: Default::default(),
+        stationary: None,
         streams: Vec::new(),
         ffmpeg: raw_cam.ffmpeg,
         detect_fps: raw_cam.detect.and_then(|d| d.fps),

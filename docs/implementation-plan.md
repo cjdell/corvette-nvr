@@ -408,6 +408,14 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   preflight, CRAP, affected mutations, deduplication and merge record. No
   release for this library step: `serve` still runs motion-only analysis.
 
+- [PR 22 / #157](https://github.com/luizbon/corvette-nvr/pull/157) tracks
+  #48 (REQ-MOT-003) and #59 (REQ-TRK-003): [validated camera policies](../crates/corvette-config/tests/zones.rs),
+  [zone inertia, perspective speed, stationary transitions and expiry](../crates/corvette-tracking/tests/tracks.rs)
+  and [INT8 crop checks](../crates/corvette-inference/tests/legacy.rs). See the PR
+  for exact-head preflight, CRAP, affected mutations, deduplication, [CI](https://github.com/luizbon/corvette-nvr/pull/157/checks)
+  and merge record. No release for this offline tracker step. Live dispatch,
+  persisted lifecycle events (#60) and hardware budgets (#20) remain separate.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

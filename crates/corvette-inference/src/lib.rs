@@ -11,6 +11,7 @@ pub use model::{DetectorBackend, Model, ModelError};
 #[cfg(all(unix, feature = "onnx"))]
 pub mod onnx;
 pub use batch::{BatchPolicy, Batches, Input};
+use corvette_domain::BoundingBox;
 use corvette_tracking::{MAX_DETECTIONS, Rect, Schedule, Tracker, valid_size};
 
 type Size = (usize, usize);
@@ -30,9 +31,10 @@ impl Feedback {
             .is_some_and(|t| !t.active().is_empty());
         self.schedule.decode(pts, keyframe, demand)
     }
-    pub fn regions(&self, frame: Size, model: Size, motion: &[Rect]) -> Vec<Rect> {
-        let tracks = self.tracker.iter().flat_map(Tracker::active).map(|track| {
-            let [l, t, r, b] = track.bbox().edges();
+    /// Consume one plan and tick once per sample, even when no crops are due.
+    pub fn regions(&mut self, frame: Size, model: Size, motion: &[Rect]) -> Vec<Rect> {
+        let pixels_for = |bbox: BoundingBox| {
+            let [l, t, r, b] = bbox.edges();
             let (left, right) = pixels(l, r, frame.0);
             let (top, bottom) = pixels(t, b, frame.1);
             Rect {
@@ -41,7 +43,17 @@ impl Feedback {
                 top,
                 bottom,
             }
-        });
+        };
+        let tracks = self
+            .tracker
+            .iter_mut()
+            .flat_map(|tracker| {
+                tracker.requested(|bbox| {
+                    let rect = pixels_for(bbox);
+                    clipped(frame, motion.iter().copied()).any(|m| overlap(rect, m))
+                })
+            })
+            .map(pixels_for);
         plan(frame, model, motion, tracks)
     }
 }
@@ -70,15 +82,7 @@ fn plan(
         return Vec::new();
     }
     let mut groups: Vec<(Rect, Rect)> = Vec::new();
-    for rect in motion
-        .iter()
-        .copied()
-        .take(256)
-        .chain(tracks.take(MAX_DETECTIONS))
-    {
-        let Some(mut raw) = clip(rect, frame) else {
-            continue;
-        };
+    for mut raw in clipped(frame, motion.iter().copied()).chain(clipped(frame, tracks)) {
         let mut crop = pad(raw, frame, model);
         // Enlarging a crop may create another overlap. Merge the original
         // extents, never the previous padding, to avoid progressive inflation.
@@ -90,6 +94,11 @@ fn plan(
     }
     groups.sort_unstable_by_key(|(_, r)| (r.top, r.left));
     groups.into_iter().map(|(_, crop)| crop).collect()
+}
+fn clipped(frame: Size, input: impl Iterator<Item = Rect>) -> impl Iterator<Item = Rect> {
+    input
+        .take(MAX_DETECTIONS)
+        .filter_map(move |r| clip(r, frame))
 }
 fn clip(mut r: Rect, (w, h): Size) -> Option<Rect> {
     r.right = r.right.min(w - 1);
