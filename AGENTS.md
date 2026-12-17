@@ -108,6 +108,22 @@ has passed every gate and GitHub confirms it was merged.
    issues. Sync local `main` before starting the next PR. If blocked, report
    the PR, affected issues and blocker, and stop rather than moving ahead.
 
+### Stable patch backports
+
+Keep new development on `main`. When `main` contains unreleased work, backport
+**only a fix already merged and verified on main** via a separate PR targeting
+`release/X.Y` from the latest verified stable tag on that line. Never merge the
+preview tree into a stable line. Link the original PR and issue, keep the
+regression tests, bump only the patch version and review the entire tag diff.
+
+Apply every PR and release gate above and below, substituting the maintenance
+branch for `main` as base, merge target and post-merge CI ref. Include the
+maintenance push trigger in the first patch if the old tag lacks it. Fetch
+that branch and use `just mutation --base origin/release/X.Y` for preview
+(add `--list`) and execution with reviewed indirect paths. If the stable tag
+predates the selector, run `scripts/mutation.py` from verified main against
+the patch checkout with the same arguments. Sync main again after delivery.
+
 ## Release and real-world validation
 
 Treat publication and real-host testing as part of delivery, **without asking
