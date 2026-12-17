@@ -1,40 +1,12 @@
 //! CPU-only INT8 TFLite. Only reviewed model digests are trusted; tract is not
 //! a sandbox for user-supplied graphs. No network or camera access here.
 #![deny(unsafe_code)]
-use super::{Decoder, Detection, Output};
+use super::Detection;
 use std::{path::Path, sync::Arc};
 use tract_tflite::prelude::*;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ModelError {
-    #[error("model file unavailable or not confined")]
-    File,
-    #[error("model exceeds size limit")]
-    Size,
-    #[error("model digest mismatch")]
-    Digest,
-    #[error("invalid or unsupported TFLite graph")]
-    Graph,
-    #[error("expected one bounded NHWC input with batch one")]
-    Shape,
-    #[error("expected three input channels")]
-    Channels,
-    #[error("expected signed INT8 quantization")]
-    Quantization,
-    #[error("invalid output layout or labels")]
-    Output,
-    #[error("input length does not match the model")]
-    Length,
-    #[error("CPU inference failed")]
-    Run,
-}
-
-/// Trust policy belongs to the caller. Never take a digest from the model directory.
-pub struct Model<'a> {
-    pub file: &'a str,
-    pub sha256: &'a str,
-    pub labels: &'a [&'a str],
-}
+use super::model::{Head, check_head, read, validate_rgb};
+pub use super::{Model, ModelError};
 
 pub const MARKER: Model<'static> = Model {
     file: "marker.tflite",
@@ -46,43 +18,7 @@ pub struct Legacy<'a> {
     plan: Arc<TypedRunnableModel>,
     shape: [usize; 4],
     input_type: DatumType,
-    rows: usize,
-    decoder: Decoder<'a>,
-}
-
-fn read(root: &Path, model: &Model<'_>) -> Result<Vec<u8>, ModelError> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let file = Path::new(model.file);
-    if file.file_name() != Some(file.as_os_str()) {
-        return Err(ModelError::File);
-    }
-    corvette_security::confine_relative_path(root, file).map_err(|_| ModelError::File)?;
-    let flags = OFlags::RDONLY
-        .union(OFlags::CLOEXEC)
-        .union(OFlags::NOFOLLOW);
-    let base =
-        open(root, flags.union(OFlags::DIRECTORY), Mode::empty()).map_err(|_| ModelError::File)?;
-    let fd = openat(base, file, flags.union(OFlags::NONBLOCK), Mode::empty())
-        .map_err(|_| ModelError::File)?;
-    let source = std::fs::File::from(fd);
-    if !source.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(ModelError::File);
-    }
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    source
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ModelError::File)?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(ModelError::Size);
-    }
-    if format!("{:x}", Sha256::digest(&bytes)) != model.sha256 {
-        return Err(ModelError::Digest);
-    }
-    Ok(bytes)
+    head: Head<'a>,
 }
 
 fn input_shape(root: tract_tflite::tflite::Model<'_>) -> Result<[usize; 4], ModelError> {
@@ -105,11 +41,7 @@ fn input_shape(root: tract_tflite::tflite::Model<'_>) -> Result<[usize; 4], Mode
         return Err(ModelError::Shape);
     }
     let shape = std::array::from_fn(|i| dims.get(i) as usize);
-    match shape {
-        [1, 1..=1024, 1..=1024, 3] => Ok(shape),
-        [1, 1..=1024, 1..=1024, _] => Err(ModelError::Channels),
-        _ => Err(ModelError::Shape),
-    }
+    validate_rgb(shape)
 }
 
 fn signed(dt: DatumType) -> Result<DatumType, ModelError> {
@@ -132,8 +64,6 @@ impl<'a> Legacy<'a> {
             .proto_model_for_read(&mut bytes.as_slice())
             .map_err(|_| ModelError::Graph)?;
         let shape = input_shape(proto.root())?;
-        let decoder = Decoder::new((shape[2], shape[1]), model.labels, &[], 0.5, 0.5)
-            .map_err(|_| ModelError::Output)?;
         let graph = format
             .model_for_proto_model(&proto)
             .map_err(|_| ModelError::Graph)?;
@@ -144,6 +74,7 @@ impl<'a> Legacy<'a> {
                 .datum_type,
         )?;
         let rows = output_rows(&graph, model.labels.len())?;
+        let head = Head::new(shape, model.labels, rows)?;
         let plan = graph
             .into_optimized()
             .and_then(|g| g.into_runnable())
@@ -152,8 +83,7 @@ impl<'a> Legacy<'a> {
             plan,
             shape,
             input_type,
-            rows,
-            decoder,
+            head,
         })
     }
 
@@ -167,12 +97,7 @@ impl<'a> Legacy<'a> {
             .try_as_plain_ram()
             .and_then(|v| v.as_slice::<f32>())
             .map_err(|_| ModelError::Run)?;
-        self.decoder
-            .decode(Output::YoloV8V9 {
-                rows: self.rows,
-                data,
-            })
-            .map_err(|_| ModelError::Output)
+        self.head.decode(data)
     }
 
     fn execute(&self, rgb: &[i8]) -> TractResult<Tensor> {
@@ -209,12 +134,14 @@ fn head_rows(shape: Option<&[usize]>, classes: usize) -> Result<usize, ModelErro
         Some(&[1, 1, 1, channels]) => (channels, 1),
         _ => return Err(ModelError::Output),
     };
-    if channels != super::decode::score_channels(classes)
-        || !matches!(rows, 1..=super::decode::MAX_ROWS)
-    {
-        return Err(ModelError::Output);
+    check_head(channels, rows, classes)
+}
+
+impl<'a> super::DetectorBackend<'a> for Legacy<'a> {
+    type Sample = i8;
+    fn infer(&mut self, rgb: &[i8]) -> Result<&[Detection<'a>], ModelError> {
+        self.infer(rgb)
     }
-    Ok(rows)
 }
 
 #[cfg(test)]

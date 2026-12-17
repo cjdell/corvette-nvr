@@ -179,6 +179,22 @@ Supply quantized RGB samples in model order. The CPU plan uses `tract-tflite`;
 no external inference service or C++ runtime is required. This is not a sandbox:
 review intermediate tensor sizes and operators before approving a new digest.
 
+**Optional ONNX CPU backend (Unix library only).** Enable the `onnx` feature
+of `corvette-inference` and set `ORT_DYLIB_PATH` to an absolute path to a
+trusted ONNX Runtime 1.31 CPU library before starting the process. Never
+source this setting from the model directory. Initialization (including a
+failure) is cached for the process lifetime. The default binary and legacy
+CPU backend do not load or require this library.
+
+`onnx::Onnx::load` applies the same file and digest policy to self-contained
+graphs. Supply one static FP32 NCHW `[1,3,H,W]` RGB image (1–1024 per axis)
+to `DetectorBackend::infer`; the single FP32 output must be `[1,4+C,N]`
+with 1–32768 rows. `last_latency` measures the native run, excluding NMS.
+This build registers CPU only. Other provider requests log a warning and
+fail unless the caller explicitly allows CPU fallback. No accelerator or
+live camera integration is implied. The [ONNX fixture generator](crates/corvette-inference/fixtures/export_onnx.py)
+exports the same marker with red = 1 and checks exact ONNX reference outputs.
+
 Recording always uses compressed packets. A four-packet decode queue evicts the
 oldest on overload. Loss, a format change or a decode error resets references;
 output waits for the next keyframe. With HTTPS, `/api/stats` reports per-camera
@@ -652,6 +668,13 @@ route or enrichment IPC service.
 ```bash
 # Verify release RSS and continuity: record, add active/stalled viewers, toggle test weights
 just recording-gate
+
+# One-time setup per clean target directory for all-feature checks and mutations:
+# download and verify a pinned CPU wheel, extracting just the shared library.
+# Linux x86_64/aarch64 or Apple Silicon; elsewhere supply a trusted library.
+ORT_DYLIB_PATH=$(python3 scripts/ort-test-runtime.py)
+export ORT_DYLIB_PATH
+cargo test --locked -p corvette-inference --all-features
 
 # Run formatting, strict clippy, unit/integration tests, supply-chain audit, requirements verification, and CRAP <= 30 gate
 just preflight

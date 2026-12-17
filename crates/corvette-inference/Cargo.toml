@@ -19,9 +19,15 @@ futures-util = { workspace = true, features = ["alloc"] }
 tokio.workspace = true
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
+ort = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[features]
+onnx = ["dep:ort", "dep:tracing"]

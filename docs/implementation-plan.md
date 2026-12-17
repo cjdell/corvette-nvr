@@ -392,6 +392,13 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   duplicating the segment payload on flush to preserve the four-camera RSS
   ceiling with the new binary. Keep the byte-for-byte recording gate.
 
+- [PR 20 / #155](https://github.com/luizbon/corvette-nvr/pull/155) tracks
+  #52 (REQ-DET-002): opt-in ONNX CPU sessions, native run latency, explicit
+  fallback policy and reference parity with #53 through #54's shared decoder.
+  See the PR for exact-head preflight, CRAP, affected mutations, deduplication
+  and merge status. Keep #52 open for actual device adapters and hardware
+  evidence in PR 26. No change to the deployed `serve` path or release build.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
