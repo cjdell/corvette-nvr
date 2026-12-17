@@ -3,11 +3,7 @@ use super::*;
 use corvette_domain::CameraId;
 use corvette_media::StreamStatus::{PrivacyUnknown, Private};
 use tokio::net::TcpListener;
-use tokio_rustls::{
-    TlsAcceptor,
-    rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer},
-};
-
+use tokio_rustls::TlsAcceptor;
 const ENTITY: &str = "switch.door_privacy_2";
 const SECRET: &str = "fake-test-credential";
 const BUDGET: Duration = Duration::from_secs(3);
@@ -22,28 +18,21 @@ struct Fixture {
 async fn fixture() -> Fixture {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let root = tempfile::tempdir().expect("dir");
-    let pair = rcgen::generate_simple_self_signed(vec!["ha.example.org".into()]).expect("cert");
-    let key = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
-    let server = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_no_client_auth()
-        .with_single_cert(vec![pair.cert.der().clone()], key.into())
-        .expect("identity");
+    let (tls, pem) = crate::test_tls("ha.example.org");
     let config: HaPrivacy = serde_json::from_value(json!({
         "ip":"127.0.0.1","name":"ha.example.org","port":listener.local_addr().expect("addr").port(),
         "ca":"server.pem","token":SECRET,"bindings":{"door":{"entity":ENTITY,"auto_resume":true}}
     }))
     .expect("config");
     assert!(HomeAssistant::new(config.clone(), root.path()).is_err());
-    std::fs::write(root.path().join("server.pem"), pair.cert.pem()).expect("cert");
+    std::fs::write(root.path().join("server.pem"), pem).expect("cert");
     let id = CameraId::new("door").expect("id");
     let gate = Privacy::load_policy(root.path(), &id, true, false, true).expect("policy");
     let mut home = HomeAssistant::new(config.clone(), root.path()).expect("client");
     home.bind(&config.bindings[&id], gate.clone(), None);
     Fixture {
         listener,
-        tls: TlsAcceptor::from(Arc::new(server)),
+        tls,
         gate,
         home,
     }
@@ -279,13 +268,7 @@ async fn authenticated_snapshot_heartbeat_expiry_and_resync() {
 async fn only_authorized_mapped_tiles_change_and_pending_needs_approval() {
     use axum::http::StatusCode;
     let Fixture { mut home, gate, .. } = fixture().await;
-    let cfg = corvette_config::CorvetteConfig::from_yaml_str(
-        "https: {port: 9443, certificate: chain.pem, private_key: key.pem}
-cameras:
-  door: {streams: [{url: rtsp://camera.example.org/door, roles: [live]}]}
-  yard: {streams: [{url: rtsp://camera.example.org/yard, roles: [live]}]}",
-    )
-    .expect("cfg");
+    let cfg = corvette_config::CorvetteConfig::from_yaml_str(crate::TEST_CAMERAS).expect("config");
     assert!(cfg.ha_privacy.is_none());
     let https = cfg.https.as_ref().expect("https");
     let door = CameraId::new("door").expect("id");

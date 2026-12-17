@@ -26,7 +26,7 @@ use tokio_tungstenite::{
 };
 
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
-const INTERVAL: Duration = Duration::from_secs(5);
+pub(crate) const INTERVAL: Duration = Duration::from_secs(5);
 const LIMIT: usize = 262_144;
 
 pub struct HomeAssistant {
@@ -107,8 +107,8 @@ fn current(stamp: f64, now: f64, snapshot: bool) -> bool {
     stamp > 0.0 && stamp <= now + 5.0 && (snapshot || stamp >= now - 10.0)
 }
 
-fn connector(base: &Path, config: &HaPrivacy) -> Option<TlsConnector> {
-    let pem = crate::identity::read_pem(&base.canonicalize().ok()?, &config.ca)?;
+pub(crate) fn connector(base: &Path, ca: &Path) -> Option<TlsConnector> {
+    let pem = crate::identity::read_pem(&base.canonicalize().ok()?, ca)?;
     let mut trust = RootCertStore::empty();
     trust.add(CertificateDer::from_pem_slice(&pem).ok()?).ok()?;
     let client = ClientConfig::builder_with_provider(Arc::new(
@@ -135,20 +135,26 @@ async fn read(ws: &mut Socket) -> Option<Value> {
     }
 }
 
+pub(crate) fn retry_policy() -> Result<corvette_runtime::BackoffPolicy, &'static str> {
+    corvette_runtime::BackoffPolicy::new(Duration::from_secs(1), Duration::from_secs(30), 2)
+        .map_err(|_| "invalid retry policy")
+}
+
+pub(crate) async fn retry_after_loss(backoff: corvette_runtime::BackoffPolicy, attempt: &mut u32) {
+    tracing::warn!("privacy source unavailable; mapped cameras held");
+    sleep(backoff.delay_for_attempt(*attempt)).await;
+    *attempt = attempt.saturating_add(1);
+}
+
 impl HomeAssistant {
     pub fn new(config: HaPrivacy, base: &Path) -> Result<Self, &'static str> {
-        let tls = connector(base, &config).ok_or("invalid privacy authority certificate")?;
+        let tls = connector(base, &config.ca).ok_or("invalid privacy authority certificate")?;
         Ok(Self {
             config,
             tls,
             targets: Vec::new(),
             sequence: 0,
-            backoff: corvette_runtime::BackoffPolicy::new(
-                Duration::from_secs(1),
-                Duration::from_secs(30),
-                2,
-            )
-            .map_err(|_| "invalid retry policy")?,
+            backoff: retry_policy()?,
         })
     }
 
@@ -275,9 +281,7 @@ impl HomeAssistant {
         loop {
             self.session(&mut attempt).await;
             self.revoke();
-            tracing::warn!("privacy source unavailable; mapped cameras held");
-            sleep(self.backoff.delay_for_attempt(attempt)).await;
-            attempt = attempt.saturating_add(1);
+            crate::home::retry_after_loss(self.backoff, &mut attempt).await;
         }
     }
 }

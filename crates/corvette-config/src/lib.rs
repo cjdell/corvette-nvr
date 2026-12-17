@@ -37,7 +37,7 @@ pub enum ConfigError {
     /// Restreaming requires an explicit camera and separate service credential.
     #[error("restream needs known cameras and passwords of at least 16 bytes")]
     InvalidRestream,
-    #[error("invalid Home Assistant privacy settings")]
+    #[error("invalid or conflicting privacy authority settings")]
     InvalidBinding,
     /// Recording queue or segment duration outside the supported budget.
     #[error("storage requires queue_packets in 1..=128 and segment_seconds in 1..=60")]
@@ -165,34 +165,95 @@ pub struct Switch {
     pub auto_resume: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MqttPrivacy {
+    pub ip: std::net::Ipv4Addr,
+    pub port: std::num::NonZeroU16,
+    pub ca: std::path::PathBuf,
+    pub username: corvette_security::SecretValue,
+    pub password: corvette_security::SecretValue,
+    pub bindings: BTreeMap<CameraId, MqttBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MqttBinding {
+    pub key: corvette_security::SecretValue,
+    #[serde(default)]
+    pub auto_resume: bool,
+}
+
+impl MqttPrivacy {
+    fn validate(&self, cameras: &BTreeMap<String, CameraConfig>) -> Result<(), ConfigError> {
+        if self.username.expose_secret().len() > 128 {
+            return Err(ConfigError::InvalidBinding);
+        }
+        validate_authority(
+            self.ip,
+            &self.ca,
+            &self.password,
+            cameras,
+            &self.bindings,
+            |b| {
+                let key = b.key.expose_secret();
+                CameraId::new(key).ok().map(|_| key)
+            },
+        )
+    }
+}
+
 impl HaPrivacy {
     fn validate(&self, cameras: &BTreeMap<String, CameraConfig>) -> Result<(), ConfigError> {
         use corvette_security::{SsrfPolicy, validate_outbound_host};
-        if !self.ip.is_private()
-            || validate_outbound_host(&self.name, SsrfPolicy::lan_camera()).is_err()
+        if validate_outbound_host(&self.name, SsrfPolicy::lan_camera()).is_err()
             || !self
                 .name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            || self
-                .ca
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            || !(16..=8192).contains(&self.token.expose_secret().len())
-            || !(1..=64).contains(&self.bindings.len())
         {
             return Err(ConfigError::InvalidBinding);
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for (id, binding) in &self.bindings {
-            let entity = binding.entity.expose_secret();
-            if !cameras.contains_key(id.as_str()) || !privacy_switch(entity) || !seen.insert(entity)
-            {
-                return Err(ConfigError::InvalidBinding);
-            }
-        }
-        Ok(())
+        validate_authority(
+            self.ip,
+            &self.ca,
+            &self.token,
+            cameras,
+            &self.bindings,
+            |b| {
+                let entity = b.entity.expose_secret();
+                privacy_switch(entity).then_some(entity)
+            },
+        )
     }
+}
+
+fn validate_authority<B>(
+    ip: std::net::Ipv4Addr,
+    ca: &std::path::Path,
+    credential: &corvette_security::SecretValue,
+    cameras: &BTreeMap<String, CameraConfig>,
+    bindings: &BTreeMap<CameraId, B>,
+    key: impl Fn(&B) -> Option<&str>,
+) -> Result<(), ConfigError> {
+    if !ip.is_private()
+        || ca.as_os_str().is_empty()
+        || ca
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || !(16..=8192).contains(&credential.expose_secret().len())
+        || !(1..=64).contains(&bindings.len())
+    {
+        return Err(ConfigError::InvalidBinding);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (id, binding) in bindings {
+        let name = key(binding).ok_or(ConfigError::InvalidBinding)?;
+        if !cameras.contains_key(id.as_str()) || !seen.insert(name) {
+            return Err(ConfigError::InvalidBinding);
+        }
+    }
+    Ok(())
 }
 
 fn privacy_switch(entity: &str) -> bool {
@@ -217,6 +278,8 @@ fn privacy_switch(entity: &str) -> bool {
 pub struct CorvetteConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ha_privacy: Option<HaPrivacy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mqtt_privacy: Option<MqttPrivacy>,
     #[serde(default)]
     pub face_recognition: FaceRecognitionConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -524,8 +587,11 @@ impl CorvetteConfig {
         {
             return Err(ConfigError::StorageLimits);
         }
-        if let Some(ha) = &self.ha_privacy {
-            ha.validate(&self.cameras)?;
+        match (&self.ha_privacy, &self.mqtt_privacy) {
+            (Some(_), Some(_)) => return Err(ConfigError::InvalidBinding),
+            (Some(ha), None) => ha.validate(&self.cameras)?,
+            (None, Some(mqtt)) => mqtt.validate(&self.cameras)?,
+            _ => (),
         }
         if let Some(service) = &self.restream {
             if service.streams.is_empty() {
@@ -1042,5 +1108,64 @@ fn numbered_privacy_switch_keeps_its_exact_identity() -> Result<(), ConfigError>
         ids,
         ["switch.door_privacy_2", "switch.door_privacy_mode_10"]
     );
+    Ok(())
+}
+
+#[cfg(test)]
+// @REQ-INT-006
+#[test]
+fn mqtt_privacy_is_explicit_confined_and_redacted() -> Result<(), ConfigError> {
+    let yaml = "cameras: {door: {enabled: false}, yard: {enabled: false}}
+mqtt_privacy:
+  ip: 10.2.1.1
+  port: 8883
+  ca: broker.pem
+  username: isolated_reader
+  password: '0123456789abcdef'
+  bindings: {door: {key: opaque_1}, yard: {key: opaque_2, auto_resume: true}}
+";
+    for (from, to) in [
+        ("10.2.1.1", "127.0.0.1"),
+        ("broker.pem", "../outside"),
+        ("broker.pem", "/root"),
+        ("0123456789abcdef", "0123456789abcde"),
+        ("opaque_1", "opaque_2"),
+        ("opaque_1", "wild/+"),
+        ("opaque_1", "#"),
+        ("opaque_1", "wild/#"),
+        ("door: {key", "missing: {key"),
+        ("8883", "0"),
+        ("key: opaque_1", "key: opaque_1, token: wrong"),
+        (
+            "{door: {key: opaque_1}, yard: {key: opaque_2, auto_resume: true}}",
+            "{}",
+        ),
+    ] {
+        assert!(
+            CorvetteConfig::from_yaml_str(&yaml.replace(from, to)).is_err(),
+            "{to}"
+        );
+    }
+    for n in [128, 129] {
+        assert_eq!(
+            CorvetteConfig::from_yaml_str(&yaml.replace("isolated_reader", &"a".repeat(n))).is_ok(),
+            n == 128
+        );
+    }
+    assert!(CorvetteConfig::from_yaml_str(&yaml.replace("broker.pem", "''")).is_err());
+    let both = format!(
+        "{yaml}ha_privacy: {{ip: 10.1.1.2, name: ha.example.org, port: 8123, token: abcdefghijklmnop, ca: ca.pem, bindings: {{door: {{entity: switch.door_privacy}}}}}}"
+    );
+    assert!(CorvetteConfig::from_yaml_str(&both).is_err());
+    let cfg = CorvetteConfig::from_yaml_str(yaml)?;
+    for text in [
+        format!("{cfg:?}"),
+        serde_json::to_string(&cfg).unwrap_or_default(),
+    ] {
+        assert!(text.contains("mqtt_privacy"));
+        for secret in ["isolated_reader", "0123456789abcdef", "opaque_1"] {
+            assert!(!text.contains(secret));
+        }
+    }
     Ok(())
 }
