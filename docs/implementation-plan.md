@@ -285,6 +285,14 @@ For [#19](https://github.com/luizbon/corvette-nvr/issues/19), begin measuring wi
 
 PR 12 isolates the #19 reload and weight-lifecycle requirement from general config diffs (#33), queued enrichment jobs (#73) and face inference/library management (#76). Exercise actual weights separately from deterministic offline CI fixtures. Likewise, publish watchdog status to WebSockets in #90 and verify MQTT delivery when #89 lands.
 
+## Stable patches
+
+- [#138](https://github.com/luizbon/corvette-nvr/pull/138) tracks [#137](https://github.com/luizbon/corvette-nvr/issues/137),
+  the v0.1.1 backport of #133 for #132 (REQ-STR-002). Verify forward-only
+  catch-up, silent socket recovery and cancellation using the player tests and
+  Chrome regression. See the PR for exact-head gates, merge status and field
+  results. Includes the maintenance push trigger from #136, not M2 features.
+
 ## After M1
 
 - **M2:** Build CPU decode and deterministic replay first. Add Eco scheduling, luma motion, masks and zones, then crop batching, detector backends, tracking, lifecycle events and snapshots. Feed events into pre-capture and retention. Replay the same clip on legacy and accelerated paths; compare events and confirm recording continuity. Add performance and untrusted-input tests throughout.
