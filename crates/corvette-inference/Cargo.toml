@@ -1,0 +1,18 @@
+[package]
+name = "corvette-inference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+corvette-domain.workspace = true
+corvette-tracking.workspace = true
+futures-util = { workspace = true, features = ["alloc"] }
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

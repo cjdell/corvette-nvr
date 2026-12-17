@@ -113,6 +113,36 @@ from four-connected groups with at least `contour_area` pixels (positive).
 These are motion measurements, not objects, alerts or triggers for recording.
 Track feedback, inference and hardware video decoding are not wired yet.
 
+Optional native camera `masks` (at the same level as `motion`):
+
+```yaml
+masks:
+  tree:
+    enabled: true
+    friendly_name: Swaying pine
+    points: [[0, 0], [0.25, 0], [0.18, 0.6], [0, 0.6]]
+  bay:
+    object_label: car
+    points: [[0.6, 0.7], [1, 0.7], [1, 1], [0.6, 1]]
+```
+
+Use up to 32 camera-ID-safe names per camera and 3–64 normalised `[x,y]`
+vertices each, clockwise or anticlockwise, starting from the image's top-left
+coordinate system. Masks default to enabled. Without `object_label`, the
+polygon excludes pixel centres **before** illumination and contour checks.
+Enabled motion polygons share one cached byte per visible pixel. They never
+redact images or affect recording. `object_label` instead selects an exact
+label and the box's bottom-centre anchor; it does not affect motion. Object
+filtering is a library contract until detector output is connected. Native
+YAML only: no Frigate mask import, remote toggles or HA dependency here.
+
+Motion boxes are clipped and padded to square preview regions. Overlapping
+regions merge. The crop library also accepts active track boxes and non-square
+model sizes, with letterboxing left to preprocessing if a frame is too narrow.
+The detector queue library uses bounded, nonblocking per-camera inputs. Only
+HighThroughput can group jobs (1–64 crops, 0–1000 ms from first submission);
+other tiers dispatch one immediately. No queue runs until a detector is wired.
+
 `corvette-nvr motion-check` prints scalar and runtime-selected results on a
 synthetic 640×360 pair without reading a config, opening a camera or starting
 the server. Expect one box from (12,8) to (19,15) inclusive on both paths and
@@ -124,8 +154,9 @@ Recording always uses compressed packets. A four-packet decode queue evicts the
 oldest on overload. Loss, a format change or a decode error resets references;
 output waits for the next keyframe. With HTTPS, `/api/stats` reports per-camera
 `decoded_frames`, `decode_dropped` (queue evictions), `decode_errors`,
-`eco_skipped` (intentional skips), `motion_samples` (including the reference)
-and `motion_frames` (samples with at least one accepted contour) for
+`eco_skipped` (intentional skips), `motion_samples` (including the reference),
+`motion_frames` (samples with at least one accepted contour) and
+`detection_regions` (merged crop count, not frames) for
 the latest decode session. A private camera reports zeroes. These counters are
 not object detection results or a health check of a separate recording source.
 

@@ -1,0 +1,64 @@
+//! Bounded crop planning and dispatch. No detector, model or frame allocation.
+mod batch;
+pub use batch::{BatchPolicy, Batches, Input};
+use corvette_tracking::{Rect, valid_size};
+
+type Size = (usize, usize);
+
+/// Inclusive pixel rectangles. Shift edge crops inward; when the required
+/// extent exceeds the source, leave any letterboxing to model preprocessing.
+/// Bound each input independently so noisy motion cannot displace tracks.
+pub fn regions(frame: Size, model: Size, motion: &[Rect], tracks: &[Rect]) -> Vec<Rect> {
+    if !valid_size(frame) || !valid_size(model) {
+        return Vec::new();
+    }
+    let mut groups: Vec<(Rect, Rect)> = Vec::new();
+    for &rect in motion.iter().take(256).chain(tracks.iter().take(256)) {
+        let Some(mut raw) = clip(rect, frame) else {
+            continue;
+        };
+        let mut crop = pad(raw, frame, model);
+        // Enlarging a crop may create another overlap. Merge the original
+        // extents, never the previous padding, to avoid progressive inflation.
+        while let Some(i) = groups.iter().position(|&(_, other)| overlap(crop, other)) {
+            raw = union(raw, groups.swap_remove(i).0);
+            crop = pad(raw, frame, model);
+        }
+        groups.push((raw, crop));
+    }
+    groups.sort_unstable_by_key(|(_, r)| (r.top, r.left));
+    groups.into_iter().map(|(_, crop)| crop).collect()
+}
+fn clip(mut r: Rect, (w, h): Size) -> Option<Rect> {
+    r.right = r.right.min(w - 1);
+    r.bottom = r.bottom.min(h - 1);
+    (r.left <= r.right && r.top <= r.bottom).then_some(r)
+}
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom
+}
+fn union(a: Rect, b: Rect) -> Rect {
+    Rect {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+fn pad(r: Rect, (width, height): Size, (mw, mh): Size) -> Rect {
+    let w = r.right - r.left + 1;
+    let h = r.bottom - r.top + 1;
+    let (left, right) = axis(r.left, w, (h * mw).div_ceil(mh), width);
+    let (top, bottom) = axis(r.top, h, (w * mh).div_ceil(mw), height);
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+fn axis(start: usize, len: usize, wanted: usize, bound: usize) -> (usize, usize) {
+    let size = len.max(wanted).min(bound);
+    let low = start.saturating_sub((size - len) / 2).min(bound - size);
+    (low, low + size - 1)
+}
