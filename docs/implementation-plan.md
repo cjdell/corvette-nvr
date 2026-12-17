@@ -399,6 +399,15 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   and merge status. Keep #52 open for actual device adapters and hardware
   evidence in PR 26. No change to the deployed `serve` path or release build.
 
+- [PR 21 / #156](https://github.com/luizbon/corvette-nvr/pull/156) tracks
+  #57 (REQ-TRK-001) and #58 (REQ-TRK-002): [bounded association, expiry and
+  promotion](../crates/corvette-tracking/tests/tracks.rs). The [INT8 fixture](../crates/corvette-inference/tests/legacy.rs)
+  exercises #36 (REQ-ING-002) and #51 (REQ-DET-001) feedback without a camera.
+  Keep those integrations open for live model dispatch. Partial #20: offline
+  16-track Criterion sample, not a hardware budget. See the PR for exact-head
+  preflight, CRAP, affected mutations, deduplication and merge record. No
+  release for this library step: `serve` still runs motion-only analysis.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

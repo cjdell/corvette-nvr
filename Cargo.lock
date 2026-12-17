@@ -673,6 +673,7 @@ dependencies = [
  "fearless_simd",
  "schemars",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

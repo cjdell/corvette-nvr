@@ -150,6 +150,23 @@ the server. Expect one box from (12,8) to (19,15) inclusive on both paths and
 bytes per processing step, not CPU cores. This is a functional check rather
 than a performance measurement. CI runs the separate Criterion benchmark.
 
+**Tracking library.** Use one `corvette_tracking::Tracker` per camera and
+stream generation, with a fixed class table. Pass up to 256 ranked, masked
+full-frame detections to `tick` per detector sample, including empty results.
+The decoder confidence floor should be lower than the promotion threshold
+so tentative detections reach the tracker. Geometry bounds are inclusive.
+Confirmation requires both the current score and the median of up to five
+observations to reach the floor; it lasts until expiry. Ignore tentative
+tracks for alerts, including those returned by `tick` on disappearance.
+IDs are local to the tracker, not persistent event IDs.
+
+A steady-state Kalman filter predicts each bottom centre. One-to-one greedy
+matching uses class, distance and box overlap; the last 32 smoothed observations
+are available through `path`. `corvette_inference::Feedback` keeps Eco awake
+and includes the last measured boxes in crop planning through short gaps.
+[Fixture test](crates/corvette-inference/tests/legacy.rs) only: `serve` uses
+motion-only feedback until a live model is configured in a later milestone.
+
 **Offline INT8 check (Unix).** `corvette-nvr model-check <directory>` opens only
 `marker.tflite` with its compiled SHA-256. From the workspace root:
 

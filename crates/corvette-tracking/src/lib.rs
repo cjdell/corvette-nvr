@@ -1,4 +1,7 @@
-//! Stateless comparisons with reusable per-stream scratch, plus a media-time Eco policy.
+//! Motion, track association and media-time Eco policy.
+#![deny(unsafe_code)]
+mod tracks;
+pub use tracks::{Detection, Filter, MAX_DETECTIONS, Track, Tracker};
 mod difference;
 mod masks;
 pub use masks::Masks;

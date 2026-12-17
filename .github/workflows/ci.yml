@@ -25,7 +25,7 @@ jobs:
           runtime=$(python3 scripts/ort-test-runtime.py)
           echo "ORT_DYLIB_PATH=$runtime" >> "$GITHUB_ENV"
       - run: just preflight
-      - name: Offline luma benchmark (synthetic 640x360)
+      - name: Offline motion and tracking benchmarks (synthetic)
         run: cargo bench --locked --offline -p corvette-tracking --bench motion -- --quick
       - name: Offline parser contracts (per-process memory and time limits)
         env:

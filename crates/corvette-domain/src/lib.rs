@@ -118,6 +118,7 @@ pub enum Severity {
 
 /// Normalised `[0.0, 1.0]` bounding box in image coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "Corners")]
 pub struct BoundingBox {
     left: f32,
     top: f32,
@@ -125,7 +126,27 @@ pub struct BoundingBox {
     bottom: f32,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct Corners {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+impl TryFrom<Corners> for BoundingBox {
+    type Error = &'static str;
+    fn try_from(c: Corners) -> Result<Self, Self::Error> {
+        Self::checked([c.left, c.top, c.right, c.bottom])
+    }
+}
+
 impl BoundingBox {
+    /// Normalised edges, in constructor order.
+    #[must_use]
+    pub fn edges(self) -> [f32; 4] {
+        [self.left, self.top, self.right, self.bottom]
+    }
+
     /// Constructs a validated normalised [`BoundingBox`].
     pub fn new(left: f32, top: f32, right: f32, bottom: f32) -> Result<Self, DomainError> {
         Self::checked([left, top, right, bottom])

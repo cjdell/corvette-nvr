@@ -83,6 +83,16 @@ fn invalid_dimensions_are_rejected_before_building_a_plan() -> std::io::Result<(
     Ok(())
 }
 
+fn marker(x: usize, y: usize) -> [i8; 192] {
+    let mut image = [0; 192];
+    for row in y..y + 2 {
+        for col in x..x + 2 {
+            image[(row * 8 + col) * 3] = 64;
+        }
+    }
+    image
+}
+
 // @REQ-DET-003
 #[test]
 fn int8_matches_litert_reference_across_frames() {
@@ -91,12 +101,7 @@ fn int8_matches_litert_reference_across_frames() {
         assert_eq!(model.infer(&vec![0; length]), Err(ModelError::Length));
     }
     for (x, y) in [(1, 4), (6, 0), (0, 6)] {
-        let mut image = [0; 192];
-        for row in y..y + 2 {
-            for col in x..x + 2 {
-                image[(row * 8 + col) * 3] = 64;
-            }
-        }
+        let image = marker(x, y);
         let found = model.infer(&image).expect("run");
         let unit = |n: usize| n as f32 / 8.;
         let expected =
@@ -109,4 +114,69 @@ fn int8_matches_litert_reference_across_frames() {
         );
         assert!(model.infer(&[0; 192]).expect("blank").is_empty());
     }
+}
+
+// @REQ-TRK-001 @REQ-ING-002 @REQ-DET-001
+#[test]
+fn int8_track_requests_crops_and_interframes_until_expiry_and_cooldown() {
+    use corvette_inference::Feedback;
+    use corvette_tracking::{Filter, Rect, Schedule, Tracker};
+    let mut model = Legacy::load(Path::new("fixtures"), MARKER).expect("load");
+    let filter = Filter::new(0.0..=1., 0.2..=2., 0.7).expect("bounds");
+    let mut feedback = Feedback {
+        schedule: Schedule::new(true, 5),
+        tracker: Some(Tracker::new(4, 1, filter).expect("tracker")),
+    };
+    assert!(!feedback.decode(0, false));
+    let image = marker(1, 4);
+    let mut tick = |feedback: &mut Feedback, image: &[i8]| {
+        feedback
+            .tracker
+            .as_mut()
+            .expect("tracker")
+            .tick(model.infer(image).expect("run"))
+            .len()
+    };
+    assert_eq!(tick(&mut feedback, &image), 0);
+    assert!(feedback.decode(200_000, false));
+    assert_eq!(
+        feedback.regions((8, 8), (1, 1), &[]),
+        [Rect {
+            left: 1,
+            right: 2,
+            top: 4,
+            bottom: 5
+        }]
+    );
+    assert_eq!(
+        feedback.regions((10, 9), (1, 1), &[]),
+        [Rect {
+            left: 1,
+            right: 3,
+            top: 4,
+            bottom: 6
+        }]
+    );
+    assert!(feedback.regions((0, 0), (1, 1), &[]).is_empty());
+    assert_eq!(tick(&mut feedback, &[0; 192]), 0);
+    assert!(feedback.decode(400_000, false));
+    let overlap = Rect {
+        left: 2,
+        right: 3,
+        top: 5,
+        bottom: 6,
+    };
+    assert_eq!(
+        feedback.regions((8, 8), (1, 1), &[overlap]),
+        [Rect {
+            left: 1,
+            right: 3,
+            top: 4,
+            bottom: 6
+        }]
+    );
+    assert_eq!(tick(&mut feedback, &[0; 192]), 1);
+    assert!(feedback.regions((8, 8), (1, 1), &[]).is_empty());
+    assert!(feedback.decode(5_399_999, false));
+    assert!(!feedback.decode(5_400_000, false));
 }
