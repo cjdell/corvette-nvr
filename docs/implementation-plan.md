@@ -388,7 +388,9 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   decoder. See the linked PR for exact-head gates, merge and alpha.7 evidence.
   Qualify the same binary on a constrained pre-AVX2 target and the low-memory
   pilot host before closing #53. This is an offline detector check, not live
-  camera inference or completion of #54.
+  camera inference or completion of #54. Also follows up #20 and #62: avoid
+  duplicating the segment payload on flush to preserve the four-camera RSS
+  ceiling with the new binary. Keep the byte-for-byte recording gate.
 
 ## After M2
 

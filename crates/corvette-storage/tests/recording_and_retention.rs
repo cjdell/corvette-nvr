@@ -78,6 +78,11 @@ fn records_precapture_gop_direct_fmp4_segments_and_commits_sqlite_wal() {
 
     assert_eq!(completed[0].start_time_s, 100);
     assert_eq!(completed[0].end_time_s, 110);
+    // Last sample starts at 122s and inherits the previous one-second duration.
+    assert_eq!(
+        (completed[2].start_time_s, completed[2].end_time_s),
+        (120, 123)
+    );
 
     let first_bytes = fs::read(rec_root.join(&completed[0].relative_path)).expect("read first");
     let tfdt_idx = first_bytes

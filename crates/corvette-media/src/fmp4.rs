@@ -97,6 +97,30 @@ pub fn build_media_fragment(
     base_decode_time: u64,
     samples: &[FragmentSample],
 ) -> Result<Bytes, MediaError> {
+    fragment(
+        sequence_number,
+        &[single_run(track_id, base_decode_time, samples)?],
+    )
+}
+
+/// `moof` and `mdat` header only. Write each original sample in order after it
+/// to avoid allocating a second segment-sized buffer at recording rotation.
+pub fn media_fragment_header(
+    sequence_number: u32,
+    track_id: u32,
+    base_decode_time: u64,
+    samples: &[FragmentSample],
+) -> Result<Bytes, MediaError> {
+    let run = single_run(track_id, base_decode_time, samples)?;
+    let (header, _) = fragment_header(sequence_number, &[run])?;
+    Ok(header.freeze())
+}
+
+fn single_run(
+    track_id: u32,
+    base_decode_time: u64,
+    samples: &[FragmentSample],
+) -> Result<Run<'_>, MediaError> {
     if track_id == 0 {
         return Err(MediaError::MalformedStream(
             "track_id must be > 0".to_owned(),
@@ -108,14 +132,11 @@ pub fn build_media_fragment(
         ));
     }
 
-    fragment(
-        sequence_number,
-        &[Run {
-            track_id,
-            base_decode_time,
-            samples,
-        }],
-    )
+    Ok(Run {
+        track_id,
+        base_decode_time,
+        samples,
+    })
 }
 
 pub(crate) struct Run<'a> {
@@ -124,9 +145,18 @@ pub(crate) struct Run<'a> {
     pub samples: &'a [FragmentSample],
 }
 
+pub(crate) fn fragment(number: u32, runs: &[Run<'_>]) -> Result<Bytes, MediaError> {
+    let (mut out, length) = fragment_header(number, runs)?;
+    out.reserve(length);
+    for sample in runs.iter().flat_map(|run| run.samples) {
+        out.extend_from_slice(&sample.payload);
+    }
+    Ok(out.freeze())
+}
+
 /// All offsets refer to the beginning of this moof. Save each patch site at
 /// write time rather than searching arbitrary sample fields for a FourCC.
-pub(crate) fn fragment(number: u32, runs: &[Run<'_>]) -> Result<Bytes, MediaError> {
+fn fragment_header(number: u32, runs: &[Run<'_>]) -> Result<(BytesMut, usize), MediaError> {
     let mut out = BytesMut::new();
     let mut patches = Vec::with_capacity(runs.len());
     write_box(&mut out, b"moof", |buf| {
@@ -135,25 +165,28 @@ pub(crate) fn fragment(number: u32, runs: &[Run<'_>]) -> Result<Bytes, MediaErro
             patches.push(write_traf(buf, run));
         }
     });
-    let length: usize = runs
-        .iter()
-        .flat_map(|r| r.samples)
-        .map(|s| s.payload.len())
-        .sum();
-    let total = u32::try_from(length + 8)
-        .map_err(|_| MediaError::MalformedStream("mdat too large".into()))?;
-    out.reserve(total as usize);
-    out.put_u32(total);
-    out.extend_from_slice(b"mdat");
+    let mut length = 0_usize;
     for (run, patch) in runs.iter().zip(patches) {
-        let offset = i32::try_from(out.len())
-            .map_err(|_| MediaError::MalformedStream("offset too large".into()))?;
+        let offset = out
+            .len()
+            .checked_add(8)
+            .and_then(|start| start.checked_add(length))
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| MediaError::MalformedStream("offset too large".into()))?;
         (&mut out[patch..]).put_i32(offset);
         for sample in run.samples {
-            out.extend_from_slice(&sample.payload);
+            length = length
+                .checked_add(sample.payload.len())
+                .ok_or_else(|| MediaError::MalformedStream("payload overflow".into()))?;
         }
     }
-    Ok(out.freeze())
+    let total = u32::try_from(length)
+        .ok()
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| MediaError::MalformedStream("mdat too large".into()))?;
+    out.put_u32(total);
+    out.extend_from_slice(b"mdat");
+    Ok((out, length))
 }
 
 /// Parses top-level ISO-BMFF box FourCCs and byte lengths to validate container framing.
@@ -462,6 +495,10 @@ mod tests {
             frag[trun_idx + 14],
             frag[trun_idx + 15],
         ]) as usize;
+        let prefix = media_fragment_header(1, 1, 90_000, &samples).expect("header");
+        assert_eq!(&prefix[..], &frag[..data_offset]);
+        assert!(media_fragment_header(1, 0, 0, &samples).is_err());
+        assert!(media_fragment_header(1, 1, 0, &[]).is_err());
         assert_eq!(&frag[data_offset..data_offset + 8], b"KEYFRAME");
         assert_eq!(&frag[data_offset + 8..data_offset + 13], b"DELTA");
 
