@@ -179,6 +179,9 @@ pub struct MqttPrivacy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MqttBinding {
+    /// Optional Live visibility hints only. The origin enforces privacy.
+    #[serde(default)]
+    pub advisory: bool,
     pub key: corvette_security::SecretValue,
     #[serde(default)]
     pub auto_resume: bool,
@@ -196,6 +199,9 @@ impl MqttPrivacy {
             cameras,
             &self.bindings,
             |b| {
+                if b.advisory && b.auto_resume {
+                    return None;
+                }
                 let key = b.key.expose_secret();
                 CameraId::new(key).ok().map(|_| key)
             },
@@ -1136,6 +1142,7 @@ mqtt_privacy:
         ("door: {key", "missing: {key"),
         ("8883", "0"),
         ("key: opaque_1", "key: opaque_1, token: wrong"),
+        ("auto_resume: true", "auto_resume: true, advisory: true"),
         (
             "{door: {key: opaque_1}, yard: {key: opaque_2, auto_resume: true}}",
             "{}",

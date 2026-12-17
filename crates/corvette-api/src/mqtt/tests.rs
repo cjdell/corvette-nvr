@@ -346,3 +346,80 @@ async fn only_solicited_pong_resets_retry_and_missing_pong_ends_session() {
     advance(INTERVAL).await;
     assert_eq!(beat.due(), None);
 }
+
+// @REQ-INT-006 @REQ-UI-009 @REQ-ING-006
+#[tokio::test(start_paused = true)]
+async fn advisory_visibility_never_controls_media_or_overrides_local_holds() {
+    let Fixture {
+        mut source,
+        mut catalog,
+        gate,
+        ..
+    } = fixture().await;
+    let dir = tempfile::tempdir().expect("root");
+    let id = corvette_domain::CameraId::new("yard").expect("id");
+    let cfg = corvette_config::CorvetteConfig::from_yaml_str(crate::TEST_CAMERAS).expect("cfg");
+    let origin = Privacy::load(dir.path(), &id, true, false).expect("gate");
+    let feed = catalog.register(
+        cfg.https.as_ref().expect("https"),
+        &cfg.effective_camera_state(&id).expect("camera"),
+        origin.clone(),
+    );
+    let hint: MqttBinding =
+        serde_json::from_value(json!({"key":"screen", "advisory":true})).expect("binding");
+    source.bindings.remove("corvette/privacy/v1/b");
+    source.bind(&hint, origin.clone(), feed);
+    let topic = "corvette/visibility/v1/screen";
+    let send = |source: &mut MqttSource, value: &'static str, retain, dup| {
+        let mut msg = Publish::new(topic, QoS::AtMostOnce, value, None);
+        msg.retain = retain;
+        msg.dup = dup;
+        assert_eq!(
+            source.dispatch(Packet::Publish(msg), &mut Heartbeat::new(), &mut 0),
+            Some(())
+        );
+    };
+    source.revoke(0);
+    assert_eq!(gate.status(), Some(PrivacyUnknown));
+    let lease = origin.acquire().expect("admitted before any report");
+    assert_eq!(catalog.live_view()["yard"], 1);
+    let restricted = catalog.restrict(std::slice::from_ref(&id));
+    let mut generation = 1;
+    for (value, retained, duplicate) in [
+        ("off", false, false),
+        ("unavailable", false, false),
+        ("invalid", false, false),
+        ("on", true, false),
+        ("on", false, true),
+    ] {
+        send(&mut source, "on", false, false);
+        assert!(restricted.live_view().is_empty());
+        assert!(catalog.live(&id).is_ok());
+        assert_eq!(origin.status(), None);
+        send(&mut source, value, retained, duplicate);
+        generation += 1;
+        assert_eq!(catalog.live_view()["yard"], generation);
+        send(&mut source, "off", false, false);
+        assert_eq!(restricted.live_view()["yard"], generation);
+        assert!(!lease.revoked.is_cancelled());
+    }
+    send(&mut source, "on", false, false);
+    advance(Duration::from_secs(60)).await;
+    send(&mut source, "on", false, false);
+    advance(Duration::from_secs(89)).await;
+    source.expire(0);
+    assert!(catalog.live_view().is_empty());
+    advance(Duration::from_secs(1)).await;
+    source.expire(0);
+    assert_eq!(catalog.live_view()["yard"], generation + 1);
+    send(&mut source, "on", false, false);
+    source.revoke(0);
+    assert_eq!(catalog.live_view()["yard"], generation + 2);
+    assert!(!lease.revoked.is_cancelled());
+    drop(lease);
+    origin.set(true, || {}).await.expect("hold");
+    send(&mut source, "off", false, false);
+    assert!(catalog.live_view().is_empty());
+    assert!(catalog.live(&id).is_err());
+    assert_eq!(origin.status(), Some(Private));
+}

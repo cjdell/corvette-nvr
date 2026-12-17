@@ -28,6 +28,7 @@ pub(crate) enum External {
 
 struct State {
     local: bool,
+    hidden: bool,
     external: External,
     draining: bool,
     generation: u64,
@@ -99,6 +100,7 @@ impl Privacy {
             marker,
             state: watch::channel(State {
                 local,
+                hidden: false,
                 external,
                 draining: false,
                 generation: 0,
@@ -137,10 +139,25 @@ impl Privacy {
         });
     }
 
-    /// Identify a particular admission without retaining a lease while sending JSON.
+    /// A display hint never reconciles admission, cancels a lease or purges media.
+    pub(crate) fn hide_tile(&self, hidden: bool) {
+        self.state.send_modify(|state| {
+            if state.hidden && !hidden {
+                // Even an entire hide/show between polls replaces the player.
+                state.generation += 1;
+            }
+            state.hidden = hidden;
+        });
+    }
+
+    /// Live grid identity only. Access to video always requires an actual lease.
     pub(crate) fn generation(&self) -> Option<u64> {
         let state = self.state.borrow();
-        state.lease.as_ref().map(|_| state.generation)
+        state
+            .lease
+            .as_ref()
+            .filter(|_| !state.hidden)
+            .map(|_| state.generation)
     }
 
     pub(crate) fn status(&self) -> Option<corvette_media::StreamStatus> {

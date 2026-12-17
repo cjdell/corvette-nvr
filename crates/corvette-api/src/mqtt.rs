@@ -49,6 +49,7 @@ struct Binding {
     privacy: Arc<Privacy>,
     feed: Option<HealthFeed>,
     auto_resume: bool,
+    advisory: bool,
     floor: u64,
     active: Option<(State, Instant)>,
 }
@@ -57,10 +58,24 @@ impl Binding {
     fn hold(&mut self, now: u64) {
         self.floor = self.floor.max(now);
         self.active = None;
-        self.privacy.external(External::Unknown, self.feed.as_ref());
+        if self.advisory {
+            self.privacy.hide_tile(false);
+        } else {
+            self.privacy.external(External::Unknown, self.feed.as_ref());
+        }
+    }
+
+    // HA may repeat a cached switch value for presentation, never for admission.
+    fn visibility(&mut self, packet: &Publish) {
+        let hidden = !packet.retain && !packet.dup && packet.payload.as_ref() == b"on";
+        self.privacy.hide_tile(hidden);
+        self.active = hidden.then(|| (State::On, Instant::now() + Duration::from_secs(90)));
     }
 
     fn receive(&mut self, packet: &Publish, now: u64) {
+        if self.advisory {
+            return self.visibility(packet);
+        }
         if packet.retain || packet.dup {
             return self.hold(now);
         }
@@ -154,13 +169,19 @@ impl MqttSource {
     }
 
     pub fn bind(&mut self, binding: &MqttBinding, privacy: Arc<Privacy>, feed: Option<HealthFeed>) {
-        let topic = format!("corvette/privacy/v1/{}", binding.key.expose_secret());
+        let namespace = if binding.advisory {
+            "visibility"
+        } else {
+            "privacy"
+        };
+        let topic = format!("corvette/{namespace}/v1/{}", binding.key.expose_secret());
         self.bindings.insert(
             topic,
             Binding {
                 privacy,
                 feed,
                 auto_resume: binding.auto_resume,
+                advisory: binding.advisory,
                 floor: 0,
                 active: None,
             },

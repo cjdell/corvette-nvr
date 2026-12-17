@@ -151,7 +151,7 @@ impl Cameras {
                 &id,
                 cam.enabled,
                 cam.privacy_hold,
-                bound.is_some() || topic.is_some(),
+                bound.is_some() || topic.is_some_and(|binding| !binding.advisory),
             )
             .map_err(|_| "cannot load camera privacy policy")?;
             let feed = cfg
@@ -516,7 +516,8 @@ cameras:
   password: fake-test-credential
   bindings: {door: {key: opaque_1}}
 ";
-        for source in [ha, mqtt, ""] {
+        let display = mqtt.replace("key: opaque_1", "key: opaque_1, advisory: true");
+        for source in [ha, mqtt, "", display.as_str()] {
             let bound = !source.is_empty();
             let cfg = CorvetteConfig::from_yaml_str(&format!("{base}{source}")).expect("cfg");
             let cameras = prepare(&cfg, root.path()).expect("prepared offline");
@@ -528,7 +529,7 @@ cameras:
                 tokio::time::timeout(Duration::from_millis(15), input.privacy.admitted())
                     .await
                     .is_err(),
-                bound
+                bound && source != display
             );
         }
     }
