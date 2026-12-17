@@ -1,5 +1,7 @@
 //! Stateless comparisons with reusable per-stream scratch, plus a media-time Eco policy.
 mod difference;
+mod masks;
+pub use masks::Masks;
 mod schedule;
 pub use schedule::Schedule;
 use schemars::JsonSchema;
@@ -34,8 +36,13 @@ pub struct Rect {
     pub bottom: usize,
 }
 
+pub fn valid_size(size: (usize, usize)) -> bool {
+    matches!(size, (1..=4096, 1..=2304))
+}
+
 #[derive(Default)]
 pub struct Detector {
+    raster: masks::Raster,
     baseline: bool,
     lanes: usize,
     delta: Vec<u8>,
@@ -43,6 +50,15 @@ pub struct Detector {
     boxes: Vec<Rect>,
 }
 impl Detector {
+    pub fn with_masks(mut self, masks: Masks) -> Self {
+        self.raster = masks::Raster::new(masks);
+        self
+    }
+    /// Local control only; the transport must authenticate the caller.
+    pub fn set_motion_mask(&mut self, name: &str, on: bool) -> bool {
+        self.raster.set(name, on)
+    }
+
     pub fn scalar() -> Self {
         Self {
             baseline: true,
@@ -64,7 +80,7 @@ impl Detector {
         height: usize,
         policy: Motion,
     ) -> Option<&[Rect]> {
-        if !matches!((width, height), (1..=4096, 1..=2304))
+        if !valid_size((width, height))
             || width * height != before.len()
             || before.len() != after.len()
         {
@@ -73,6 +89,11 @@ impl Detector {
         self.delta.resize(before.len(), 0);
         self.boxes.clear();
         self.lanes = difference::write(before, after, &mut self.delta, self.baseline);
+        difference::mask(
+            &mut self.delta,
+            self.raster.plane(width, height),
+            self.baseline,
+        );
         let mut changed = 0usize;
         for pixel in &mut self.delta {
             *pixel = u8::from(*pixel > policy.threshold);

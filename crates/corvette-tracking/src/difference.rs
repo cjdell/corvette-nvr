@@ -29,6 +29,30 @@ pub(super) fn write(a: &[u8], b: &[u8], dst: &mut [u8], baseline: bool) -> usize
     dispatch!(Level::new(), simd => vectors(simd, a, b, dst))
 }
 
+fn mask_scalar(values: &mut [u8], keep: &[u8]) {
+    for (v, m) in values.iter_mut().zip(keep) {
+        *v &= m;
+    }
+}
+#[inline(always)]
+fn mask_vectors<S: Simd>(simd: S, values: &mut [u8], keep: &[u8]) {
+    let mut dst = values.chunks_exact_mut(S::u8s::LEN);
+    let mut src = keep.chunks_exact(S::u8s::LEN);
+    for (v, m) in dst.by_ref().zip(src.by_ref()) {
+        (S::u8s::from_slice(simd, v) & S::u8s::from_slice(simd, m)).store_slice(v);
+    }
+    mask_scalar(dst.into_remainder(), src.remainder());
+}
+pub(super) fn mask(values: &mut [u8], keep: &[u8], baseline: bool) {
+    if keep.is_empty() {
+        return;
+    }
+    if baseline {
+        return mask_scalar(values, keep);
+    }
+    dispatch!(Level::new(), simd => mask_vectors(simd, values, keep))
+}
+
 #[cfg(test)]
 // @REQ-MOT-001
 #[test]

@@ -309,14 +309,22 @@ mod privacy;
 async fn cpu_decode_requires_opt_in_and_is_independent_of_recording() {
     timeout(Duration::from_secs(15), async {
         for mode in ["detect", "record,detect", "record"] {
-            decode_source(mode).await;
+            decode_source(mode, false).await;
         }
     })
     .await
     .expect("decode deadline");
 }
 
-async fn decode_source(roles: &str) {
+// @REQ-MOT-002 @REQ-DET-001
+#[tokio::test]
+async fn masked_motion_does_not_wake_eco_or_change_recording() {
+    timeout(Duration::from_secs(8), decode_source("record,detect", true))
+        .await
+        .expect("masked deadline");
+}
+
+async fn decode_source(roles: &str, masked: bool) {
     let root = tempfile::tempdir().expect("root");
     let main = listener().await;
     let sub = listener().await;
@@ -325,6 +333,12 @@ async fn decode_source(roles: &str) {
         let mut cfg = config(port, main.local_addr().expect("main"), "")
             .replace("detect_fps: 7", "decode: true")
             .replace("[record]", &format!("[{roles}]"));
+        if masked {
+            cfg = cfg.replace(
+                "decode: true",
+                "decode: true\n    masks: {tree: {points: [[0,0],[1,0],[1,1],[0,1]]}}",
+            );
+        }
         if roles == "detect" {
             cfg = cfg.replace("continuous_days: 1", "continuous_days: 0");
         }
@@ -380,7 +394,14 @@ async fn decode_source(roles: &str) {
             let stats = rest.get("stats", &cookie, 200).await;
             let door = &stats["cameras"]["door"];
             assert!(tokio::time::Instant::now() < deadline, "burst: {door}");
+            if masked && door["eco_skipped"] == 2 {
+                assert_eq!(door["motion_frames"], 0);
+                assert_eq!(door["detection_regions"], 0);
+                break;
+            }
             if door["decoded_frames"] == 3 {
+                assert!(!masked);
+                assert_eq!(door["detection_regions"], 1);
                 assert_eq!(door["motion_frames"], 1);
                 assert_eq!(door["motion_samples"], 3);
                 assert_eq!(door["eco_skipped"], 1);

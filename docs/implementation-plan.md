@@ -371,6 +371,13 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   available but #142 is not a pilot prerequisite. See the PR for gates, merge
   status and alpha.5 validation. #129 tracks real HA automation and enrollment.
 
+- [PR 17 / #152](https://github.com/luizbon/corvette-nvr/pull/152) tracks
+  #47 (REQ-MOT-002, named masks and object filter policy) and #51 (REQ-DET-001,
+  crop planning and per-camera batch queues). See the linked PR for exact-head
+  preflight, CRAP, mutation and dedup results, merge status and alpha.6 field
+  evidence. Keep both open pending detector/track integration and authenticated
+  mask commands per the [M2 plan](m2-implementation-plan.md).
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
@@ -382,7 +389,7 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 
 For each PR, link the issue and its [acceptance criteria](requirements/README.md), tag tests that actually assert the behaviour, and run focused tests plus `just preflight`. Record reproducible evidence before closing an issue. Keep this plan separate from the machine-parsed requirements and GitHub sync inputs.
 
-## HA companion delivery track (M3, P0)
+## HA companion delivery track (M3, P2 — deferred)
 
 [Planning PR #150](https://github.com/luizbon/corvette-nvr/pull/150) tracks
 checks and merge status for #149. [Native contract and ordered test plan](home-assistant.md)

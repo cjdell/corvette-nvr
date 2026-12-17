@@ -449,6 +449,8 @@ pub struct CameraConfig {
     /// Luma motion settings on the detect input.
     #[serde(default)]
     pub motion: corvette_tracking::Motion,
+    #[serde(default)]
+    pub masks: corvette_tracking::Masks,
     /// Native Corvette stream inputs.
     #[serde(default)]
     pub streams: Vec<StreamInputConfig>,
@@ -525,6 +527,7 @@ pub struct EffectiveCameraConfig {
     /// Software decode enabled explicitly.
     pub decode: bool,
     pub motion: corvette_tracking::Motion,
+    pub masks: corvette_tracking::Masks,
     /// Effective stream inputs.
     pub streams: Vec<StreamInputConfig>,
     /// Effective detection FPS.
@@ -571,6 +574,7 @@ impl CorvetteConfig {
             privacy_hold: cam.privacy_hold,
             decode: cam.decode,
             motion: cam.motion,
+            masks: cam.masks.clone(),
             streams: cam.streams.clone(),
             detect_fps: override_cfg.and_then(|o| o.detect_fps).unwrap_or(base_fps),
             eco_keyframe_idle: override_cfg

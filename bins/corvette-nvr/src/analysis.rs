@@ -6,7 +6,7 @@ use corvette_media::{
     PacketSubscription,
     decode::{CpuDecoder, Luma},
 };
-use corvette_tracking::{Detector, Motion, Schedule};
+use corvette_tracking::{Detector, Masks, Motion, Schedule};
 use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
@@ -15,6 +15,7 @@ pub(crate) struct Plan {
     stats: watch::Sender<DecodeStats>,
     slots: Arc<Semaphore>,
     motion: Motion,
+    masks: Masks,
     eco: bool,
     fps: u8,
 }
@@ -29,6 +30,7 @@ impl Plan {
             stats,
             slots,
             motion: cam.motion,
+            masks: cam.masks.clone(),
             eco: tier == HardwareTier::EcoLegacy || cam.eco_keyframe_idle,
             fps: cam.detect_fps,
         }
@@ -39,7 +41,7 @@ impl Plan {
             decoder: CpuDecoder::default(),
             schedule: Schedule::new(self.eco, self.fps),
             previous: None,
-            detector: Detector::default(),
+            detector: Detector::default().with_masks(self.masks.clone()),
         }
     }
 
@@ -110,6 +112,10 @@ impl Session {
         {
             self.schedule.motion(frame.pts_us);
             stats.motion += 1;
+            // Square model preview. Association will supply active tracks here.
+            stats.regions +=
+                corvette_inference::regions((frame.stride, frame.height), (1, 1), boxes, &[]).len()
+                    as u64;
         }
         self.previous = Some(frame);
     }
@@ -216,6 +222,7 @@ mod tests {
         observe(source, 600_000, 0);
         assert_eq!(stats.samples, 4);
         assert_eq!(stats.motion, 1);
+        assert_eq!(stats.regions, 1);
         assert!(session.schedule.decode(600_001, false, false));
     }
 }

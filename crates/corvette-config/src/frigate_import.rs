@@ -352,6 +352,7 @@ fn convert_camera(
         privacy_hold: false,
         decode: false,
         motion: Default::default(),
+        masks: Default::default(),
         streams: Vec::new(),
         ffmpeg: raw_cam.ffmpeg,
         detect_fps: raw_cam.detect.and_then(|d| d.fps),
