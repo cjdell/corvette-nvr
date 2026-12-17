@@ -33,6 +33,20 @@ where
     let argv: Vec<String> = args.into_iter().collect();
     match argv.first().map(String::as_str) {
         Some("version") => cmd_version(out),
+        #[cfg(unix)]
+        Some("model-check") => match &argv[1..] {
+            [root] => match analysis::model_check(Path::new(root)) {
+                Ok(report) => {
+                    let _ = writeln!(out, "{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "Model check failed: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            _ => print_usage(err),
+        },
         Some("motion-check") => {
             analysis::diagnostic(out);
             ExitCode::SUCCESS
@@ -415,7 +429,7 @@ pub fn run_serve_with_cancel<W1: Write, W2: Write>(
 fn print_usage<W: Write>(err: &mut W) -> ExitCode {
     let _ = writeln!(
         err,
-        "Usage: corvette-nvr <version|hardware-info|motion-check|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|init-viewer <path> <username>|serve <path>>"
+        "Usage: corvette-nvr <version|hardware-info|motion-check|model-check <directory>|print-schema|verify-requirements [req_dir] [root]|validate-config <path>|import-frigate-config <path>|init-admin <path>|init-viewer <path> <username>|serve <path>>"
     );
     ExitCode::FAILURE
 }

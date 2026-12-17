@@ -121,6 +121,32 @@ impl Session {
     }
 }
 
+/// Offline diagnostic. Only the reviewed fixture can be opened by this command.
+#[cfg(unix)]
+pub(crate) fn model_check(
+    root: &std::path::Path,
+) -> Result<String, corvette_inference::legacy::ModelError> {
+    use corvette_inference::legacy::{Legacy, MARKER, ModelError};
+    let mut detector = Legacy::load(root, MARKER)?;
+    let mut image = [0_i8; 192];
+    // Red 2x2 marker at (1,4) in a black 8x8 NHWC image.
+    for pixel in [33, 34, 41, 42] {
+        image[pixel * 3] = 64;
+    }
+    let [hit] = detector.infer(&image)? else {
+        return Err(ModelError::Run);
+    };
+    let bbox = serde_json::to_string(&hit.bbox).map_err(|_| ModelError::Output)?;
+    let report = format!(
+        "tract INT8 {}: {bbox} confidence={}",
+        hit.label, hit.confidence
+    );
+    if !detector.infer(&[0; 192])?.is_empty() {
+        return Err(ModelError::Run);
+    }
+    Ok(format!("{report} blank=0"))
+}
+
 /// One synthetic keyframe pair; suitable for a smoke check, not timing or benchmarking.
 pub(crate) fn diagnostic(out: &mut impl std::io::Write) {
     let reference = vec![16; 640 * 360];

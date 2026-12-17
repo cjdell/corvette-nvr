@@ -50,7 +50,7 @@ impl Output<'_> {
                 scores,
             } => parallel(boxes, classes, scores),
             Self::YoloV4V7 { rows, data } => matrix(rows, objectness_stride(classes), data),
-            Self::YoloV8V9 { rows, data } => matrix(rows, 4 + classes, data),
+            Self::YoloV8V9 { rows, data } => matrix(rows, score_channels(classes), data),
             Self::RfDetr { boxes, logits } => matrix(boxes.len(), logit_stride(classes), logits),
             Self::YoloNas(data) => bounded(data.len()),
         }
@@ -115,8 +115,13 @@ impl Output<'_> {
     }
 }
 
+pub(crate) const MAX_ROWS: usize = 32768;
+pub(crate) fn score_channels(classes: usize) -> usize {
+    4 + classes
+}
+
 fn bounded(rows: usize) -> Result<usize, &'static str> {
-    (0..=32768)
+    (0..=MAX_ROWS)
         .contains(&rows)
         .then_some(rows)
         .ok_or("too many rows")

@@ -383,6 +383,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   deduplication review and merge record. Keep #54 open for model integration,
   tracking and MQTT per the [M2 plan](m2-implementation-plan.md). No runtime
   change to deploy; field validation follows with CPU inference.
+- [PR 19 / #154](https://github.com/luizbon/corvette-nvr/pull/154) tracks
+  #53 (REQ-DET-003), the legacy CPU backend, and exercises #54's output
+  decoder. See the linked PR for exact-head gates, merge and alpha.7 evidence.
+  Qualify the same binary on a constrained pre-AVX2 target and the low-memory
+  pilot host before closing #53. This is an offline detector check, not live
+  camera inference or completion of #54.
 
 ## After M2
 

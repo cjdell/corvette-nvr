@@ -9,11 +9,19 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tract-tflite.workspace = true
+sha2.workspace = true
+corvette-security.workspace = true
+thiserror.workspace = true
 corvette-domain.workspace = true
 corvette-tracking.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 tokio.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }

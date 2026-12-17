@@ -150,6 +150,35 @@ the server. Expect one box from (12,8) to (19,15) inclusive on both paths and
 bytes per processing step, not CPU cores. This is a functional check rather
 than a performance measurement. CI runs the separate Criterion benchmark.
 
+**Offline INT8 check (Unix).** `corvette-nvr model-check <directory>` opens only
+`marker.tflite` with its compiled SHA-256. From the workspace root:
+
+```sh
+cargo run --locked -p corvette-nvr -- model-check crates/corvette-inference/fixtures
+```
+
+The Linux archive includes the model alongside the binary; pass `.` there.
+In the preview Docker image pass `/usr/share/corvette-nvr`. Expect one
+`marker` at `[0.125, 0.5, 0.375, 0.75]`, confidence 1 and `blank=0`.
+No config, network, cameras or downloads. `serve` does not load a model.
+
+[Fixture source](crates/corvette-inference/fixtures/marker.py) (repository MIT
+license) builds a spatial-moment convolution, not a trained person detector.
+Run it only to regenerate the fixture with the listed Python versions. LiteRT
+reference kernels on a black 8×8 RGB frame with a single 2×2 red patch
+(signed red = 64) at (1,4), (6,0) or (0,6) give pixel `cx,cy,w,h,score`
+`[2,5,2,2,1]`, `[7,1,2,2,1]` or `[1,7,2,2,1]` respectively. All are exactly
+representable at the 1/16 output scale; tests require exact agreement.
+
+`corvette_inference::legacy` accepts **reviewed, digest-pinned graphs only**,
+not arbitrary uploads. Keep the trusted digest separate from the model file.
+The Unix loader requires a regular file directly under the model directory
+(≤16 MiB), one signed quantized NHWC input `[1,H,W,3]` (each axis ≤1024),
+and one signed quantized `[1,4+C,N]` head or single `[1,1,1,4+C]` row.
+Supply quantized RGB samples in model order. The CPU plan uses `tract-tflite`;
+no external inference service or C++ runtime is required. This is not a sandbox:
+review intermediate tensor sizes and operators before approving a new digest.
+
 Recording always uses compressed packets. A four-packet decode queue evicts the
 oldest on overload. Loss, a format change or a decode error resets references;
 output waits for the next keyframe. With HTTPS, `/api/stats` reports per-camera

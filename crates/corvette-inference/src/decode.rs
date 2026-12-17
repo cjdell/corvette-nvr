@@ -2,6 +2,8 @@ mod tensor;
 use super::{Size, valid_size};
 use corvette_domain::BoundingBox;
 pub use tensor::Output;
+#[cfg(unix)]
+pub(crate) use tensor::{MAX_ROWS, score_channels};
 
 const LIMIT: usize = 256;
 
