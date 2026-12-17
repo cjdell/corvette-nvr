@@ -58,6 +58,8 @@ test('only forward playback renews the deadline; teardown cancels retries', () =
     expect(events.at(-1)).toBe('Stream down');
     stop();
     advance(15000);
+    expect(video.ontimeupdate).toBeNull();
+    expect(video.onplaying).toBeNull();
     expect(events).toHaveLength(5);
   } finally {
     Reflect.deleteProperty(globalThis, 'window');
