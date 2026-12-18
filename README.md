@@ -232,7 +232,35 @@ The [RTSP test](crates/corvette-storage/tests/rtsp_recording.rs) exercises
 a synthetic red square through decoding, INT8 inference and tracking. This
 is a library path; `serve` still runs motion analysis, not a trained detector.
 
-**Offline INT8 check (Unix).** `corvette-nvr model-check <directory>` opens only
+#### Raw SSD outputs
+
+`Output::SsdAnchors` takes dequantized offsets `[N,4]` and normalized anchors
+`[N,4]` in center Y, X, height, width order. It assumes TFLite box scales
+`10,10,5,5` and `[N,1+C]` **probabilities**, not logits. Column zero is
+background; the remaining columns map to zero-based labels. Corvette clips
+boxes and applies its own bounded, class-aware NMS. Use `SsdMobileDet`
+instead for already postprocessed boxes, classes, scores and count.
+Neither interface loads the Coral model in `serve`.
+
+The [reference test](crates/corvette-inference/tests/outputs.rs) stores only
+numeric samples. To reproduce them offline with `ai-edge-litert` 2.5.0:
+
+1. Use Coral's [SSD MobileNet v1 COCO no-NMS model](https://github.com/google-coral/test_data/blob/104342d2d3480b3e66203073dac24f4e2dbb4c41/ssd_mobilenet_v1_coco_quant_no_nms.tflite)
+   (SHA-256 `ecf5d24c37e9605bfa812667aea9d7a6c5811c675c9aa80a1c6f15b7b91c64ed`)
+   and TensorFlow's [Grace Hopper photo](https://github.com/tensorflow/tensorflow/blob/v2.19.0/tensorflow/examples/label_image/data/grace_hopper.jpg)
+   (`a8ca6d734765703b09728ab47fe59f473d93ae3967fc24c7c0288c3c7adb7130`).
+2. Convert to RGB with Pillow 13.0.0, resize directly to 300×300 (bicubic),
+   and invoke the interpreter with a batch of one uint8 image, `BUILTIN_REF`
+   and `experimental_preserve_all_tensors=True`.
+3. Dequantize tensors 165 (offsets), 171 (anchors) and 174 (scores) as
+   `(float32(value) - zero_point) * scale`. Keep rows 1862, 1912 and 884,
+   score columns 0, 1 and 32 (background, person, tie). Compare to final
+   detections 0, 1 and 4 after clipping and swapping YXYX to XYXY. Test
+   duplicate suppression separately; the reference uses IoU 1.0.
+
+#### Offline INT8 check (Unix)
+
+`corvette-nvr model-check <directory>` opens only
 `marker.tflite` with its compiled SHA-256. From the workspace root:
 
 ```sh

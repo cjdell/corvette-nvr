@@ -283,3 +283,106 @@ fn iou_is_symmetric_and_stable_for_small_detections() {
     let tiny = BoundingBox::new(0., 0., 1e-30, 1e-30).expect("tiny");
     assert_eq!(tiny.iou(&tiny), 1.);
 }
+
+// @REQ-DET-004
+#[test]
+fn raw_ssd_matches_litert_person_and_tie_before_corvette_nms() {
+    // See README for model, image and reproduction. Three original rows,
+    // retaining only background, person and tie probability columns.
+    let raw = Output::SsdAnchors {
+        offsets: &[
+            [0.0865558, 0.0865558, 1.4714487, 1.731116],
+            [0.0865558, 0., 1.9042276, -1.5580044],
+            [-0.432779, 0.2596674, -1.8176718, -0.2596674],
+        ],
+        anchors: &[
+            [0.49688566, 0.49688566, 0.7227428, 0.7227428],
+            [0.49688566, 0.49688566, 0.6711183, 1.3422366],
+            [0.8130856, 0.49688566, 0.28393465, 0.14196733],
+        ],
+        scores: &[
+            0.0078125, 0.6953125, 0.05078125, 0.0078125, 0.66796875, 0.04296875, 0.00390625,
+            0.08203125, 0.52734375,
+        ],
+    };
+    let make = |iou| {
+        Decoder::new((300, 300), &["person", "tie"], &[(1, "necktie")], 0.5, iou).expect("decoder")
+    };
+    let mut all = make(1.);
+    let rows = all.decode(raw).expect("raw SSD");
+    assert_eq!(rows.len(), 3);
+    for (d, (id, label, score, expected)) in rows.iter().zip([
+        (0, "person", 0.6953125, [0., 0.01811856, 1., 0.98816425]),
+        (
+            0,
+            "person",
+            0.66796875,
+            [0.00544333, 0.0115965, 0.988328, 0.9937926],
+        ),
+        (
+            1,
+            "necktie",
+            0.52734375,
+            [0.43318075, 0.70209974, 0.5679634, 0.8994953],
+        ),
+    ]) {
+        assert_eq!((d.class_id, d.label, d.confidence), (id, label, score));
+        for (edge, reference) in d.bbox.edges().into_iter().zip(expected) {
+            assert!((edge - reference).abs() < 1e-6, "{edge} vs {reference}");
+        }
+    }
+    let mut nms = make(0.5);
+    let kept = nms.decode(raw).expect("nms");
+    assert_eq!(kept.len(), 2);
+    assert_eq!((kept[0].bbox, kept[1].bbox), (rows[0].bbox, rows[2].bbox));
+}
+
+// @REQ-DET-004
+#[test]
+fn raw_ssd_checks_parallel_rows_and_background_stride() {
+    let mut d = decoder();
+    let one = [[0.5; 4]];
+    for (offsets, anchors, scores) in [
+        (&one[..], &[][..], &[1.; 3][..]),
+        (&[][..], &one[..], &[][..]),
+        (&one[..], &one[..], &[1.; 2][..]),
+        (&one[..], &one[..], &[1.; 4][..]),
+    ] {
+        assert!(
+            d.decode(Output::SsdAnchors {
+                offsets,
+                anchors,
+                scores
+            })
+            .is_err()
+        );
+    }
+}
+
+// @REQ-DET-004
+#[test]
+fn raw_ssd_drops_invalid_rows_and_never_ranks_background() {
+    let mut d = decoder();
+    let mut offsets = [[0.; 4]; 6];
+    offsets[1][3] = 500.; // width overflows after exponentiation
+    let mut anchors = [[0.5; 4]; 6];
+    anchors[0][2] = -0.5;
+    let scores = [
+        [1., 1., 0.],
+        [1., 1., 0.],
+        [f32::NAN, 1., 0.],
+        [1., 1., -0.1],
+        [1., 0., 0.],
+        [1., 0.4, 0.4], // tie at the inclusive floor
+    ];
+    let rows = d
+        .decode(Output::SsdAnchors {
+            offsets: &offsets,
+            anchors: &anchors,
+            scores: scores.as_flattened(),
+        })
+        .expect("valid layout");
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].label, rows[0].confidence), ("person", 0.4));
+    assert_eq!(rows[0].bbox.edges(), [0.25, 0.25, 0.75, 0.75]);
+}

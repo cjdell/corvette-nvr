@@ -10,6 +10,13 @@ pub enum Output<'a> {
         scores: &'a [f32],
         count: usize,
     },
+    /// SSD before Detection_PostProcess. `[N,4]` YXHW offsets (10,10,5,5),
+    /// normalized center YXHW anchors and `[N,1+C]` sigmoid probabilities.
+    SsdAnchors {
+        offsets: &'a [[f32; 4]],
+        anchors: &'a [[f32; 4]],
+        scores: &'a [f32],
+    },
     /// `[N,5+C]`: pixel CXCYWH, objectness, class probabilities.
     YoloV4V7 { rows: usize, data: &'a [f32] },
     /// `[4+C,N]`: pixel CXCYWH and class probabilities, channel first.
@@ -44,6 +51,16 @@ impl Output<'_> {
                 parallel(boxes, classes, scores)?;
                 Ok(count)
             }
+            Self::SsdAnchors {
+                offsets,
+                anchors,
+                scores,
+            } => {
+                if offsets.len() != anchors.len() {
+                    return Err("inconsistent SSD anchors");
+                }
+                matrix(offsets.len(), background_stride(classes), scores)
+            }
             Self::Dfine {
                 boxes,
                 classes,
@@ -51,7 +68,9 @@ impl Output<'_> {
             } => parallel(boxes, classes, scores),
             Self::YoloV4V7 { rows, data } => matrix(rows, objectness_stride(classes), data),
             Self::YoloV8V9 { rows, data } => matrix(rows, score_channels(classes), data),
-            Self::RfDetr { boxes, logits } => matrix(boxes.len(), logit_stride(classes), logits),
+            Self::RfDetr { boxes, logits } => {
+                matrix(boxes.len(), background_stride(classes), logits)
+            }
             Self::YoloNas(data) => bounded(data.len()),
         }
     }
@@ -68,6 +87,21 @@ impl Output<'_> {
             } => {
                 let [t, l, b, r] = boxes[i];
                 ([l, t, r, b], class(classes[i])?, scores[i])
+            }
+            Self::SsdAnchors {
+                offsets,
+                anchors,
+                scores,
+            } => {
+                let (&background, classes) = scores
+                    .chunks_exact(background_stride(n))
+                    .nth(i)?
+                    .split_first()?;
+                if !probability(background) {
+                    return None;
+                }
+                let (id, score) = best(classes.iter().copied())?;
+                (ssd_corners(offsets[i], anchors[i]), id, score)
             }
             Self::Dfine {
                 boxes,
@@ -103,7 +137,7 @@ impl Output<'_> {
                 (pixels(corners(coords)), id, p)
             }
             Self::RfDetr { boxes, logits } => {
-                let (id, p) = foreground(logits.chunks_exact(logit_stride(n)).nth(i)?)?;
+                let (id, p) = foreground(logits.chunks_exact(background_stride(n)).nth(i)?)?;
                 (corners(boxes[i]), id, p)
             }
         };
@@ -141,7 +175,7 @@ fn matrix(rows: usize, width: usize, data: &[f32]) -> Result<usize, &'static str
 fn objectness_stride(classes: usize) -> usize {
     5 + classes
 }
-fn logit_stride(classes: usize) -> usize {
+fn background_stride(classes: usize) -> usize {
     1 + classes
 }
 fn class(value: f32) -> Option<usize> {
@@ -149,6 +183,14 @@ fn class(value: f32) -> Option<usize> {
 }
 fn corners([x, y, w, h]: [f32; 4]) -> [f32; 4] {
     [x - w / 2., y - h / 2., x + w / 2., y + h / 2.]
+}
+fn ssd_corners([dy, dx, dh, dw]: [f32; 4], [y, x, h, w]: [f32; 4]) -> [f32; 4] {
+    corners([
+        x + dx / 10. * w,
+        y + dy / 10. * h,
+        w * (dw / 5.).exp(),
+        h * (dh / 5.).exp(),
+    ])
 }
 fn best(scores: impl Iterator<Item = f32>) -> Option<(usize, f32)> {
     let mut winner = (0, f32::NEG_INFINITY);
