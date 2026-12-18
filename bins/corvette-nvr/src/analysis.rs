@@ -1,4 +1,6 @@
 //! Per-camera, per-admission analysis. No CPU work runs on the RTSP pump.
+#[cfg(unix)]
+pub(crate) mod live;
 use corvette_api::DecodeStats;
 use corvette_config::EffectiveCameraConfig;
 use corvette_domain::HardwareTier;
@@ -17,6 +19,8 @@ pub(crate) struct Plan {
     slots: Arc<Semaphore>,
     motion: Motion,
     masks: Masks,
+    #[cfg(unix)]
+    pub(crate) model: Option<live::Model>,
     pub(crate) controls: Option<corvette_api::MqttCamera>,
     eco: bool,
     fps: u8,
@@ -33,6 +37,8 @@ impl Plan {
             slots,
             motion: cam.motion,
             masks: cam.masks.clone(),
+            #[cfg(unix)]
+            model: None,
             controls: None,
             eco: tier == HardwareTier::EcoLegacy || cam.eco_keyframe_idle,
             fps: cam.detect_fps,
@@ -49,6 +55,11 @@ impl Plan {
             previous: None,
             detector: Detector::default().with_masks(self.masks.clone()),
             controls: self.controls.clone(),
+            #[cfg(unix)]
+            live: self.model.as_ref().map(|model| live::Live {
+                model: model.clone(),
+                masks: self.masks.clone(),
+            }),
         }
     }
 
@@ -71,10 +82,18 @@ impl Plan {
             };
             let policy = self.motion;
             let result = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if let Some(frame) = state.decoder.push(&packet)? {
+                if let Some(picture) = state.decoder.push_picture(&packet)? {
                     stats.frames += 1;
-                    state.observe(frame, policy, &mut stats);
+                    let area = state.observe(picture.luma, policy, &mut stats);
+                    drop(permit);
+                    #[cfg(not(unix))]
+                    let _ = area;
+                    #[cfg(unix)]
+                    if let (Some(live), Some(area), Some(frame)) =
+                        (&state.live, area, &state.previous)
+                    {
+                        live.infer(frame, picture.chroma, area, &mut stats);
+                    }
                 }
                 Ok::<_, corvette_media::MediaError>((state, stats))
             })
@@ -100,17 +119,24 @@ struct Session {
     previous: Option<Luma>,
     detector: Detector,
     controls: Option<corvette_api::MqttCamera>,
+    #[cfg(unix)]
+    live: Option<live::Live>,
 }
 impl Session {
-    fn observe(&mut self, frame: Luma, policy: Motion, stats: &mut DecodeStats) {
+    fn observe(
+        &mut self,
+        frame: Luma,
+        policy: Motion,
+        stats: &mut DecodeStats,
+    ) -> Option<corvette_tracking::Rect> {
         if !self.feedback.schedule.sample(frame.pts_us) {
-            return;
+            return None;
         }
         stats.samples += 1;
         if let Some(controls) = &mut self.controls {
             controls.apply(&mut self.detector);
         }
-        if let Some(prev) = &self.previous
+        let area = if let Some(prev) = &self.previous
             && Arc::ptr_eq(&prev.generation, &frame.generation)
             && let Some(boxes) =
                 self.detector
@@ -120,12 +146,17 @@ impl Session {
                 self.feedback.schedule.motion(frame.pts_us);
                 stats.motion += 1;
             }
-            stats.regions += self
+            let regions = self
                 .feedback
-                .regions((frame.stride, frame.height), (1, 1), boxes)
-                .len() as u64;
-        }
+                .regions((frame.stride, frame.height), (1, 1), boxes);
+            stats.regions += regions.len() as u64;
+            // One CPU pass per motion sample, covering every planned region.
+            regions.into_iter().reduce(corvette_tracking::Rect::union)
+        } else {
+            None
+        };
         self.previous = Some(frame);
+        area
     }
 }
 
@@ -232,6 +263,8 @@ mod tests {
             },
             previous: None,
             detector: Detector::default(),
+            #[cfg(unix)]
+            live: None,
             controls: None,
         };
         let mut stats = DecodeStats::default();
@@ -239,19 +272,16 @@ mod tests {
         let mut observe = |generation, pts_us, level| {
             let mut y = vec![0; 32];
             y[..10].fill(level);
-            session.observe(
-                Luma {
-                    camera_id: CameraId::new("door").expect("id"),
-                    generation,
-                    start_unix_us: 0,
-                    pts_us,
-                    stride: 8,
-                    height: 4,
-                    y,
-                },
-                Motion::default(),
-                &mut stats,
-            );
+            let frame = Luma {
+                camera_id: CameraId::new("door").expect("id"),
+                generation,
+                start_unix_us: 0,
+                pts_us,
+                stride: 8,
+                height: 4,
+                y,
+            };
+            session.observe(frame, Motion::default(), &mut stats);
         };
         observe(Arc::new(()), 0, 0);
         observe(source.clone(), 200_000, 150);

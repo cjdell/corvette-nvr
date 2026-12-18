@@ -53,6 +53,18 @@ pub struct Rect {
     pub bottom: usize,
 }
 
+impl Rect {
+    /// Smallest inclusive rectangle containing both inputs.
+    pub fn union(self, b: Rect) -> Rect {
+        Rect {
+            left: self.left.min(b.left),
+            top: self.top.min(b.top),
+            right: self.right.max(b.right),
+            bottom: self.bottom.max(b.bottom),
+        }
+    }
+}
+
 pub fn valid_size(size: (usize, usize)) -> bool {
     matches!(size, (1..=4096, 1..=2304))
 }

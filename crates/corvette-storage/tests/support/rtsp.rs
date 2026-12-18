@@ -146,3 +146,7 @@ pub const HEVC: &[(u32, &str, bool)] = &[
 ];
 
 pub const H265: &str = "H265/90000\r\na=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAkAAAAwAAAwAekoCQ;sprop-sps=QgEBAWAAAAMAkAAAAwAAAwAeoCCDFlkq5MrwFoCAAAADAIAAAAMBBA==;sprop-pps=RAHBc9CJ";
+
+// Public Hopper portrait on a black frame; see the Coral fixture README.
+pub const PORTRAIT: &str = "H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z0LAFtkAoDOhAAADAAEAAAMABA8WLkg=,aMuAjLI=";
+pub const PHOTO: &str = include_str!("hopper.idr.b64");

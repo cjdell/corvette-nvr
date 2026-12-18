@@ -187,7 +187,16 @@ impl Cameras {
                 plans.push((plan, cam, feed, publisher, privacy, detection));
             }
         }
-        // Resolve every source before touching the filesystem. An idle NVR needs no archive.
+        let requested = plans.iter().any(|(_, cam, ..)| cam.mobilenet);
+        #[cfg(unix)]
+        let model = requested
+            .then(|| crate::analysis::live::load(base))
+            .transpose()?;
+        #[cfg(not(unix))]
+        if requested {
+            return Err("MobileNet requires Unix");
+        }
+        // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
         let archive = plans
             .iter()
             .any(|(plan, ..)| plan.as_ref().is_some_and(|p| p.role == StreamRole::Record))
@@ -207,6 +216,10 @@ impl Cameras {
                     .and_then(|f| f.decode.clone())
                     .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
                 let mut plan = Plan::new(&cam, profile.tier, stats, slots.clone());
+                #[cfg(unix)]
+                if cam.mobilenet {
+                    plan.model = model.clone();
+                }
                 if let Some(Authority::Broker(client)) = &authority {
                     plan.controls = client.camera(&cam.id);
                 }
@@ -496,6 +509,58 @@ mod tests {
 
     fn config(policy: &str) -> CorvetteConfig {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
+    }
+
+    // @REQ-DET-003 @REQ-DET-001 @REQ-ING-003
+    #[cfg(unix)]
+    #[test]
+    fn only_opted_in_enabled_cameras_share_the_pinned_model() {
+        let root = tempfile::tempdir().expect("root");
+        let yaml = "cameras:
+  door:
+    decode: true
+    mobilenet: true
+    streams: [{url: 'rtsp://192.0.2.1/video', roles: [detect]}]
+  yard:
+    decode: true
+    mobilenet: true
+    streams: [{url: 'rtsp://192.0.2.2/video', roles: [detect]}]
+  gate:
+    decode: true
+    streams: [{url: 'rtsp://192.0.2.3/video', roles: [detect]}]";
+        assert!(
+            CorvetteConfig::from_yaml_str(&yaml.replace("decode: true", "decode: false")).is_err()
+        );
+        let inactive = CorvetteConfig::from_yaml_str(
+            &yaml.replace("mobilenet: true", "mobilenet: true\n    enabled: false"),
+        )
+        .expect("disabled");
+        assert!(prepare(&inactive, root.path()).is_ok());
+        let cfg = CorvetteConfig::from_yaml_str(yaml).expect("opt-in");
+        assert!(prepare(&cfg, root.path()).is_err());
+        std::fs::write(root.path().join("mobilenet.tflite"), b"wrong").expect("file");
+        assert!(prepare(&cfg, root.path()).is_err());
+        std::fs::copy(
+            "../../crates/corvette-inference/fixtures/coral/mobilenet.tflite",
+            root.path().join("mobilenet.tflite"),
+        )
+        .expect("pinned");
+        let cameras = prepare(&cfg, root.path()).expect("model");
+        let model = |name: &str| {
+            cameras.inputs[&CameraId::new(name).expect("id")]
+                .as_ref()
+                .expect("input")
+                .decode
+                .as_ref()
+                .expect("plan")
+                .model
+                .as_ref()
+        };
+        assert!(Arc::ptr_eq(
+            model("door").expect("door"),
+            model("yard").expect("yard")
+        ));
+        assert!(model("gate").is_none());
     }
 
     // @REQ-MOT-002 @REQ-INT-001

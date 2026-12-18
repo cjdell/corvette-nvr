@@ -352,6 +352,7 @@ fn convert_camera(
         enabled: raw_cam.enabled,
         privacy_hold: false,
         decode: false,
+        mobilenet: false,
         motion: Default::default(),
         masks: Default::default(),
         zones: Default::default(),

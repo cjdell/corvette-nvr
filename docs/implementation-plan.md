@@ -491,6 +491,16 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   No release for this library path. Bounded live dispatch, MQTT propagation
   and old-host validation of the trained model remain outstanding.
 
+- [PR 24h / #166](https://github.com/luizbon/corvette-nvr/pull/166) tracks partial
+  #51 (REQ-DET-001), #37 (REQ-ING-003) and follow-ups #53 (REQ-DET-003),
+  #116 (REQ-ING-006) and #62 (REQ-REC-001). [Shared model admission](../bins/corvette-nvr/src/pipeline.rs),
+  [busy and malformed samples](../bins/corvette-nvr/src/analysis/live.rs),
+  [loopback RTSP, protected counts, recording and hold](../bins/corvette-nvr/tests/serve/live.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/166/checks) and merge status.
+  Target v0.2.0-alpha.8 for an isolated old-host trial. Live tracking,
+  object events and batched inference remain outside this preview.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

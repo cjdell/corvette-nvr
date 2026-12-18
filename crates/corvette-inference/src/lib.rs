@@ -91,7 +91,7 @@ fn plan(
         // Enlarging a crop may create another overlap. Merge the original
         // extents, never the previous padding, to avoid progressive inflation.
         while let Some(i) = groups.iter().position(|&(_, other)| overlap(crop, other)) {
-            raw = union(raw, groups.swap_remove(i).0);
+            raw = raw.union(groups.swap_remove(i).0);
             crop = pad(raw, frame, model);
         }
         groups.push((raw, crop));
@@ -111,14 +111,6 @@ fn clip(mut r: Rect, (w, h): Size) -> Option<Rect> {
 }
 fn overlap(a: Rect, b: Rect) -> bool {
     a.left <= b.right && b.left <= a.right && a.top <= b.bottom && b.top <= a.bottom
-}
-fn union(a: Rect, b: Rect) -> Rect {
-    Rect {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
-    }
 }
 fn pad(r: Rect, (width, height): Size, (mw, mh): Size) -> Rect {
     let w = r.right - r.left + 1;
