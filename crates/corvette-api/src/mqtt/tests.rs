@@ -10,6 +10,7 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, server::TlsStream as Peer};
 
 const TOPIC: &str = "corvette/privacy/v1/a";
+const SIBLING: &str = "corvette/privacy/v1/b";
 const BUDGET: Duration = Duration::from_secs(4);
 type Broker = Framed<Peer<TcpStream>, Codec>;
 
@@ -71,10 +72,7 @@ async fn source_age_drives_independent_expiry_and_approval() {
     let door = source.bindings.get_mut(TOPIC).expect("door");
     door.receive(&report(10_001, "off"), 20_000);
     let lease = gate.acquire().expect("fresh");
-    let yard = source
-        .bindings
-        .get_mut("corvette/privacy/v1/b")
-        .expect("yard");
+    let yard = source.bindings.get_mut(SIBLING).expect("yard");
     let sibling = yard.privacy.clone();
     yard.receive(&report(20_000, "off"), 20_000);
     assert_eq!(sibling.status(), Some(Private));
@@ -93,10 +91,7 @@ async fn source_age_drives_independent_expiry_and_approval() {
     assert_eq!(gate.status(), Some(PrivacyUnknown));
     assert_eq!(source.deadline(ping), ping);
     assert_eq!(catalog.live_view().len(), 1);
-    let yard = source
-        .bindings
-        .get_mut("corvette/privacy/v1/b")
-        .expect("yard");
+    let yard = source.bindings.get_mut(SIBLING).expect("yard");
     yard.receive(&report(25_000, "off"), 25_000);
     assert_eq!(sibling.generation(), Some(1));
     yard.receive(&report(25_001, "unavailable"), 25_001);
@@ -173,13 +168,7 @@ async fn invalid_data_revokes_admission_and_blocks_old_reports() {
 }
 
 async fn handshake(listener: &TcpListener, tls: &TlsAcceptor, session_present: bool) -> Broker {
-    welcome(
-        listener,
-        tls,
-        session_present,
-        [TOPIC, "corvette/privacy/v1/b"],
-    )
-    .await
+    welcome(listener, tls, session_present, [TOPIC, SIBLING]).await
 }
 async fn welcome(
     listener: &TcpListener,
@@ -274,6 +263,7 @@ async fn reconnect_requires_post_subscription_proof_and_revokes_live() {
     } = fixture().await;
     assert_eq!(codec().max_incoming_size, Some(16384));
     assert_eq!(codec().max_outgoing_size, Some(16384));
+    let sibling = source.bindings[SIBLING].privacy.clone();
     let run = tokio::spawn(source.serve());
     timeout(BUDGET, async {
         let old = wall_ms().expect("clock");
@@ -281,11 +271,19 @@ async fn reconnect_requires_post_subscription_proof_and_revokes_live() {
         for generation in [1, 2] {
             let mut peer = handshake(&listener, &tls, false).await;
             ack(&mut peer, 1, SubscribeReasonCode::Success(QoS::AtMostOnce)).await;
-            sleep(Duration::from_millis(25)).await;
             peer.send(Packet::Publish(report(old, "off")))
                 .await
                 .expect("old");
-            sleep(Duration::from_millis(30)).await;
+            // Frames on this connection are dispatched in order. Wait for
+            // a fresh sibling observation instead of guessing when the old
+            // report was consumed (its rejection advances the replay floor).
+            while sibling.status() != Some(Private) {
+                let mut marker = report(wall_ms().expect("clock"), "on");
+                marker.topic = SIBLING.into();
+                peer.send(Packet::Publish(marker)).await.expect("marker");
+                sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(gate.status(), Some(PrivacyUnknown));
             assert!(catalog.live_view().is_empty());
             peer.send(Packet::Publish(report(wall_ms().expect("now"), "off")))
                 .await
@@ -381,7 +379,7 @@ async fn advisory_visibility_never_controls_media_or_overrides_local_holds() {
     );
     let hint: MqttBinding =
         serde_json::from_value(json!({"key":"screen", "advisory":true})).expect("binding");
-    source.bindings.remove("corvette/privacy/v1/b");
+    source.bindings.remove(SIBLING);
     source.bind(&hint, origin.clone(), feed);
     let topic = "corvette/visibility/v1/screen";
     let send = |source: &mut MqttSource, value: &'static str, retain, dup| {
