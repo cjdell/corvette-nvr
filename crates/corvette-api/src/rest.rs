@@ -21,8 +21,7 @@ pub(crate) struct NoParams {}
 struct EventParams {
     #[serde(alias = "camera")]
     cameras: Option<String>,
-    #[serde(rename = "limit")]
-    _limit: Option<NonZeroU16>,
+    limit: Option<NonZeroU16>,
 }
 
 type View = Extension<Arc<Catalog>>;
@@ -65,17 +64,24 @@ async fn version(_: Query<NoParams>, headers: HeaderMap) -> Response {
 async fn events(
     Extension(view): View,
     params: Result<Query<EventParams>, QueryRejection>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Vec<corvette_storage::events::Event>>, StatusCode> {
     let Query(params) = params.map_err(|_| StatusCode::BAD_REQUEST)?;
-    if let Some(ids) = params.cameras
+    let cameras = if let Some(ids) = params.cameras
         && ids != "all"
     {
+        let mut allowed = Vec::new();
         for id in ids.split(',') {
             let camera = CameraId::new(id).map_err(|_| StatusCode::BAD_REQUEST)?;
             view.authorize(&camera)?;
+            allowed.push(String::from(camera));
         }
-    }
-    Ok(Json(json!([])))
+        allowed
+    } else {
+        view.grants()
+    };
+    view.events(cameras, params.limit.map_or(100, NonZeroU16::get))
+        .await
+        .map(Json)
 }
 
 async fn recordings(
@@ -92,11 +98,7 @@ pub(crate) async fn privacy(
     Path(camera): Path<CameraId>,
     _: Query<NoParams>,
     method: axum::http::Method,
-    headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
-    if !crate::ws::same_origin(&headers) {
-        return Err(StatusCode::FORBIDDEN);
-    }
     if method == axum::http::Method::POST {
         return view.approve(&camera, &profile.username);
     }
@@ -112,7 +114,7 @@ fn parser_contract_http_query_scope_and_limit() -> Result<(), Box<dyn std::error
         let uri: Uri = format!("/api/events?{key}=door%2Cyard&limit={limit}").parse()?;
         let Query(params) = Query::<EventParams>::try_from_uri(&uri)?;
         assert_eq!(params.cameras.as_deref(), Some("door,yard"));
-        assert_eq!(params._limit, NonZeroU16::new(limit));
+        assert_eq!(params.limit, NonZeroU16::new(limit));
         assert!(Query::<NoParams>::try_from_uri(&uri).is_err());
     }
     for query in ["limit=0", "limit=65536", "camera=a&cameras=b", "unknown=x"] {

@@ -636,3 +636,45 @@ fn timeline_is_bounded_and_selects_only_the_requested_camera_before_limiting() {
     );
     assert_eq!(db.recent_recordings(&yard).expect("yard"), vec![(102, 103)]);
 }
+
+// @REQ-TRK-004 @REQ-REC-002
+#[test]
+fn pins_only_overlapping_gops_including_late_commits_until_expiry()
+-> Result<(), Box<dyn std::error::Error>> {
+    use corvette_storage::events::EventWindow;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let path = root.join("index.sqlite");
+    let db = StorageDb::open(&path)?;
+    let cam = CameraId::new("door")?;
+    let mut recorder = SegmentRecorder::new(test_recorder_config(root, &cam))?;
+    let mut segments = Vec::new();
+    for t in 100..=159 {
+        segments.extend(recorder.push_packet(&video_pkt(&cam, t, t % 5 == 0))?);
+    }
+    segments.extend(recorder.flush()?);
+    assert_eq!(segments.len(), 6);
+    db.insert_segments_batch(&segments[..2])?;
+    let window = EventWindow::bounded(None, 5, 1).expect("bounded");
+    let id = db.create_event(&cam, "parcel", window, 115)?.expect("id");
+    db.insert_segments_batch(&segments[2..3])?;
+    let cfg = retention_config();
+    let reap = |db: &StorageDb, now| reap_segments(db, root, &cam, &cfg, now, 0);
+    assert_eq!(reap(&db, 130)?.emergency_deleted, 1);
+    drop(db);
+    let db = StorageDb::open(&path)?;
+    let grants = [cam.to_string()];
+    assert!(!db.end_event(&id, &["yard".into()], 131)?);
+    assert!(db.end_event(&id, &grants, 140)?);
+    assert!(!db.end_event(&id, &grants, 145)?);
+    db.insert_segments_batch(&segments[3..])?;
+    assert_eq!(reap(&db, 150)?.emergency_deleted, 1);
+    for (i, seg) in segments.iter().enumerate() {
+        assert_eq!(root.join(&seg.relative_path).exists(), (1..=4).contains(&i));
+    }
+    assert_eq!(reap(&db, 140 + 86399)?.emergency_deleted, 0);
+    assert_eq!(db.events(&grants, 100, 140 + 86399)?[0].end_time, Some(140));
+    assert_eq!(reap(&db, 140 + 86400)?.emergency_deleted, 4);
+    assert!(db.events(&grants, 100, 140 + 86400)?.is_empty());
+    Ok(())
+}

@@ -60,11 +60,20 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
         .merge(
             Router::new()
                 .route(
+                    "/api/events/{camera}/{label}/create",
+                    post(crate::catalog::events::create).layer(DefaultBodyLimit::max(1024)),
+                )
+                .route(
+                    "/api/events/{id}/end",
+                    axum::routing::put(crate::catalog::events::end),
+                )
+                .route(
                     "/api/{camera}/privacy",
                     axum::routing::put(crate::rest::privacy)
                         .delete(crate::rest::privacy)
                         .post(crate::rest::privacy),
                 )
+                .route_layer(middleware::from_fn(check_origin))
                 .route_layer(middleware::from_fn_with_state(
                     (auth.clone(), Policy::Manage),
                     require_session,
@@ -79,6 +88,13 @@ pub(crate) fn routes(accounts: Accounts) -> Router {
         .route("/session", get(session_present))
         .route("/api/login", post(login).layer(DefaultBodyLimit::max(4096)))
         .with_state(auth)
+}
+
+async fn check_origin(request: Request, next: Next) -> Result<Response, StatusCode> {
+    if !crate::ws::same_origin(request.headers()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(request).await)
 }
 
 #[derive(Clone, Copy)]

@@ -43,7 +43,7 @@ fn source(
     cam: &EffectiveCameraConfig,
     live: bool,
 ) -> Result<Option<RtspIngestConfig>, &'static str> {
-    let record = cam.record.enabled && cam.record.continuous_days != 0;
+    let record = cam.record.continuous();
     let has_role = |role| cam.streams.iter().any(|s| s.roles.contains(&role));
     if record && !has_role(StreamRole::Record) {
         return Err("continuous recording requires a record input");

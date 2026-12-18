@@ -423,12 +423,39 @@ not recording. Viewers can never exceed this limit.
 | `/api/version` | Corvette package version as a JSON string, or plain text with `Accept: text/plain`. |
 | `/api/config` | Public camera settings only; no source URLs, credential fields or file paths. |
 | `/api/stats` | Service uptime and per-camera watchdog status, counters and quality. `camera_fps` averages frame intervals using stream timestamps since connection; idle, stalled and disconnected cameras report zero. |
-| `/api/events?cameras=driveway&limit=10` | Empty JSON array until detection events exist. Optional `cameras` (alias `camera`) takes `all` or comma-separated visible IDs; `limit` is 1–65535. |
+| `/api/events?cameras=driveway&limit=10` | Custom events, newest first. Optional `cameras` (alias `camera`) takes `all` or comma-separated visible IDs; `limit` is 1–65535 (default 100). |
 | `/api/{camera}/recordings` | Up to 100 indexed segments, newest first, with `camera`, `start_time` and `end_time` in Unix seconds. No file paths or media bytes. |
 
 Unknown query parameters return 400. An inaccessible or unknown camera in the
 events filter returns 403. These endpoints implement the M1 subset, not all
 Frigate filters or analytics fields.
+
+#### Custom recording events
+
+An administrator can mark footage on an enabled, continuously recording
+camera in their grants. Send `POST /api/events/driveway/delivery/create`
+with `Content-Type: application/json` and `{"duration":null,"pre_capture":5}`.
+Use a URL-encoded label (1–128 UTF-8 bytes, no control characters). The
+response contains `event_id`; use `PUT /api/events/{id}/end` to close it
+(204; unknown, inaccessible or already closed IDs return 404). Browser
+origins must match the HTTPS host and port. Viewers can only list events
+on their own cameras.
+
+Both fields are optional integer seconds: `pre_capture` defaults to 0
+(maximum 60); `duration` is 1–86400. A null or omitted duration means
+open until manually ended, with a 24-hour safety deadline. `GET /api/events`
+returns `id`, `camera`, `label`, `pre_capture`, `start_time` and `end_time`
+in Unix seconds (`end_time` is null while open). Restart does not reset timers.
+
+The index protects whole segments overlapping `[start_time - pre_capture,
+end_time]`, including segments committed later, even during emergency reaping.
+This does not start a recorder, bypass privacy or recover unavailable video.
+The event and protection expire after the camera's `alerts_days` at creation
+(positive, capped at 30 days) following the end. Normal retention still
+applies afterward. The reaper removes expired metadata. Limit: 4096 retained
+events per camera (429 when full). No automatic detection events yet.
+
+#### WebSocket subscriptions
 
 Connect to `wss://localhost:8971/ws` using the same authenticated session and
 an HTTP/1.1 upgrade. Browser origins must match the HTTPS host and port.
