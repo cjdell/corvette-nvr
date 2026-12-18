@@ -1,9 +1,14 @@
 //! Zero-copy source planes. Nearest-centre sampling converts only model pixels.
-use super::{BoundingBox, ModelError, Rect, Size, valid_size};
+use super::{BoundingBox, Detection, ModelError, Rect, Size, valid_size};
 
 /// One lookup table per loaded model; no floating-point division per pixel.
-pub(super) struct UnitRgb([i8; 256]);
-impl UnitRgb {
+pub(super) struct RgbTable<T>([T; 256]);
+impl RgbTable<u8> {
+    pub fn bytes() -> Self {
+        Self(std::array::from_fn(|value| value as u8))
+    }
+}
+impl RgbTable<i8> {
     pub fn quantized((zero, scale): (i32, f32)) -> Self {
         Self(std::array::from_fn(|value| {
             ((value as f32 / 255. / scale).round() + zero as f32) as i8
@@ -29,13 +34,13 @@ impl<'a> I420<'a> {
         Ok(Self { size, planes })
     }
 
-    // Size and quantization come only from a validated model header.
-    pub(super) fn prepare(
+    // Size and sample encoding come only from a validated model header.
+    pub(super) fn prepare<T: Copy>(
         &self,
         area: Rect,
         model: Size,
-        table: &UnitRgb,
-        out: &mut Vec<i8>,
+        table: &RgbTable<T>,
+        out: &mut Vec<T>,
     ) -> Result<Crop, ModelError> {
         let crop = Crop::fit(self.size, area, model)?;
         let [y, u, v] = self.planes;
@@ -117,8 +122,19 @@ impl Crop {
             y: Axis::fit(h, area.top, height, mh, scale),
         })
     }
+    pub fn filtered<'a>(
+        self,
+        rows: &[Detection<'a>],
+        masks: &corvette_tracking::Masks,
+    ) -> impl Iterator<Item = Detection<'a>> {
+        rows.iter().copied().filter_map(move |mut row| {
+            row.bbox = self.project(row.bbox)?;
+            (!masks.rejects(row.label, row.bbox)).then_some(row)
+        })
+    }
+
     // A detection wholly in the black bars collapses to zero area and is rejected.
-    pub fn project(&self, bbox: BoundingBox) -> Option<BoundingBox> {
+    fn project(&self, bbox: BoundingBox) -> Option<BoundingBox> {
         let [l, t, r, b] = bbox.edges();
         BoundingBox::checked([
             self.x.edge(l),
@@ -163,7 +179,7 @@ mod tests {
             ));
         }
         let mut out = vec![9];
-        let table = UnitRgb::quantized((0, 1.));
+        let table = RgbTable::quantized((0, 1.));
         for a in [
             area(0, 0, 5, 2),
             area(0, 0, 4, 3),
@@ -198,7 +214,7 @@ mod tests {
         )
         .expect("odd");
         let mut out = Vec::new();
-        let table = UnitRgb::quantized((-128, 1. / 255.));
+        let table = RgbTable::quantized((-128, 1. / 255.));
         frame
             .prepare(area(1, 2, 4, 2), (4, 1), &table, &mut out)
             .expect("colors");
@@ -212,11 +228,33 @@ mod tests {
             .prepare(area(4, 2, 4, 2), (1, 1), &table, &mut out)
             .expect("last pixel");
         assert_eq!(out, [-128, -128, 127]);
-        let table = UnitRgb::quantized((3, 1. / 64.));
+        let table = RgbTable::quantized((3, 1. / 64.));
         assert_eq!(
             [0, 1, 127, 128, 254, 255].map(|i| table.0[i]),
             [3, 3, 35, 35, 67, 67]
         );
+    }
+
+    // @REQ-DET-001 @REQ-DET-003
+    #[test]
+    fn unsigned_crop_preserves_rgb_bytes_and_clears_old_padding() {
+        let table = RgbTable::bytes();
+        let frame = I420::from_planes(
+            (4, 2),
+            [&[81, 81, 41, 41, 81, 81, 41, 41], &[90, 240], &[240, 110]],
+        )
+        .expect("color");
+        let mut input = vec![255; 12];
+        let allocation = input.as_ptr();
+        frame
+            .prepare(area(0, 0, 3, 1), (2, 2), &table, &mut input)
+            .expect("wide");
+        assert_eq!(input, [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0]);
+        frame
+            .prepare(area(2, 0, 2, 1), (2, 2), &table, &mut input)
+            .expect("tall");
+        assert_eq!(input, [0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 0, 0]);
+        assert_eq!(input.as_ptr(), allocation);
     }
 
     // @REQ-DET-001
@@ -228,7 +266,7 @@ mod tests {
             .prepare(
                 area(1, 2, 6, 3),
                 (6, 5),
-                &UnitRgb::quantized((-4, 1. / 64.)),
+                &RgbTable::quantized((-4, 1. / 64.)),
                 &mut out,
             )
             .expect("crop");
