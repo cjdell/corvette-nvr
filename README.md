@@ -171,7 +171,7 @@ since last verification and forces a check if shorter than `interval`.
 
 Motion boxes are clipped and padded to square preview regions. Overlapping
 regions merge. The crop library also accepts active track boxes and non-square
-model sizes, with letterboxing left to preprocessing if a frame is too narrow.
+model sizes, with letterboxing during [INT8 preprocessing](#int8-color-crops).
 The detector queue library uses bounded, nonblocking per-camera inputs. Only
 HighThroughput can group jobs (1–64 crops, 0–1000 ms from first submission);
 other tiers dispatch one immediately. No queue runs until a detector is wired.
@@ -214,6 +214,23 @@ persistence and optional [WebSocket](#websocket-subscriptions) and
 [isolated MQTT](#isolated-mask-controls) delivery. Run it in sample order
 on a blocking analysis worker, never on the ingest pump. `serve` still has
 no live detector or HTTP timeline route. Tests use offline or synthetic data.
+
+#### INT8 color crops
+
+On Unix, `CpuDecoder::push_picture` returns the same visible luma and, for
+8-bit 4:2:0, the decoder's U and V planes. The ordinary `push` path keeps
+only luma. `I420::from_planes` borrows tightly packed visible planes and
+checks their sizes before sampling. `Legacy::detect` takes an inclusive
+camera rectangle, samples at pixel centres and letterboxes with black.
+It uses **limited-range BT.601** and a model expecting RGB in `[0,1]`,
+quantized with its signed input scale and zero point. Do not assume color
+metadata detection, full-range support or BT.709 conversion. No full-frame
+RGB copy is needed. Padding-only detections are discarded; other boxes
+are clipped and mapped back to camera coordinates before label masks.
+
+The [RTSP test](crates/corvette-storage/tests/rtsp_recording.rs) exercises
+a synthetic red square through decoding, INT8 inference and tracking. This
+is a library path; `serve` still runs motion analysis, not a trained detector.
 
 **Offline INT8 check (Unix).** `corvette-nvr model-check <directory>` opens only
 `marker.tflite` with its compiled SHA-256. From the workspace root:

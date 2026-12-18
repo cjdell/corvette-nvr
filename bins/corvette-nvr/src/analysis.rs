@@ -263,4 +263,49 @@ mod tests {
         assert_eq!(stats.regions, 1);
         assert!(session.feedback.decode(600_001, false));
     }
+
+    // @REQ-ING-003 @REQ-SEC-009
+    #[tokio::test]
+    async fn evicted_frames_are_not_counted_as_decoder_errors() {
+        use corvette_media::{EncodedPacket, MediaCodec, PacketBus};
+        let id = CameraId::new("door").expect("id");
+        let bus = PacketBus::new(id.clone());
+        let sub = bus.subscribe_decode().expect("queue");
+        let cfg =
+            CorvetteConfig::from_yaml_str("cameras: {door: {enabled: false}}").expect("config");
+        let (tx, mut rx) = watch::channel(DecodeStats::default());
+        let plan = Plan::new(
+            &cfg.effective_camera_state(&id).expect("camera"),
+            HardwareTier::EcoLegacy,
+            tx,
+            Arc::new(Semaphore::new(1)),
+        );
+        for pts_us in 0..6 {
+            // Missing video parameters: every retained keyframe must fail independently.
+            let packet = EncodedPacket {
+                camera_id: id.clone(),
+                role: corvette_domain::StreamRole::Detect,
+                codec: MediaCodec::H264,
+                video: None,
+                pts_us,
+                dts_us: pts_us,
+                is_keyframe: true,
+                payload: Default::default(),
+            };
+            assert_eq!(bus.publish(Arc::new(packet)).delivered, 1);
+        }
+        let worker = tokio::spawn(plan.run(sub));
+        let final_stats = *tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rx.wait_for(|s| s.errors == 4),
+        )
+        .await
+        .expect("decoder deadline")
+        .expect("worker");
+        worker.abort();
+        assert_eq!(
+            (final_stats.dropped, final_stats.frames, final_stats.skipped),
+            (2, 0, 0)
+        );
+    }
 }

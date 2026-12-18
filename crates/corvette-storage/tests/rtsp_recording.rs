@@ -276,10 +276,15 @@ async fn cpu_planes_and_virtual_replay_match_wrapping_camera_clock() {
         assert!(decoder.push(&packets[1]).expect("wait for sync").is_none());
         let mut expected = Vec::new();
         for (i, p) in packets.iter().enumerate() {
-            let f = decoder.push(p).expect("decode").expect("frame");
+            let picture = decoder.push_picture(p).expect("decode").expect("frame");
+            let f = picture.luma;
             let (w, h) = if i >= 6 { (64, 32) } else { dims };
             assert_eq!((f.stride, f.height), (w, h));
             assert_eq!(f.y, vec![16; w * h]);
+            assert_eq!(
+                picture.chroma,
+                Some([vec![128; w * h / 4], vec![128; w * h / 4]])
+            );
             assert_eq!(f.pts_us, i as i64 * 500_000);
             assert_eq!(f.camera_id, id);
             assert_eq!(
@@ -315,7 +320,7 @@ async fn cpu_planes_and_virtual_replay_match_wrapping_camera_clock() {
 }
 
 // Synthetic testsrc2, libx264 baseline, coded 32x32, visible 30x18. Golden
-// SHA-256 from independent ffmpeg extractplanes=y, not the adapter under test.
+// SHA-256 of Y and concatenated U,V from ffmpeg yuv420p, not the adapter under test.
 // @REQ-ING-003
 #[tokio::test]
 async fn visible_pixels_exclude_macroblock_padding() {
@@ -336,11 +341,28 @@ async fn visible_pixels_exclude_macroblock_padding() {
     let bus = PacketBus::new(CameraId::new("crop").expect("camera"));
     let mut decoder = corvette_media::decode::CpuDecoder::default();
     let frames = receive_format(&bus, FORMAT.into(), UNITS).await;
-    for (packet, expected) in frames.iter().zip([
-        "ef7d6cbf03985c72919a4618ab396c2e79e3bb6404e55ce9ed48ef70d9eb509b",
-        "703ee1c6be4a6db9612500c2b3f14a2cad06bdec30378a9c1fed7c1537210000",
+    for (packet, (expected, uv)) in frames.iter().zip([
+        (
+            "ef7d6cbf03985c72919a4618ab396c2e79e3bb6404e55ce9ed48ef70d9eb509b",
+            "3b1e912ec47740a76614575730e792dd66b4c3a2cee5099bd8e9704ff9ae74e2",
+        ),
+        (
+            "703ee1c6be4a6db9612500c2b3f14a2cad06bdec30378a9c1fed7c1537210000",
+            "2f8da88c5eb5b4cea59824b55912aca9caa59ea571557088cbaf4f947b1e41ef",
+        ),
     ]) {
-        let f = decoder.push(packet).expect("decode").expect("frame");
+        let picture = decoder
+            .push_picture(packet)
+            .expect("decode")
+            .expect("frame");
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(picture.chroma.expect("I420").concat())
+            ),
+            uv
+        );
+        let f = picture.luma;
         assert_eq!((f.stride, f.height, f.y.len()), (30, 18, 540));
         assert_eq!(format!("{:x}", Sha256::digest(&f.y)), expected);
     }
@@ -388,4 +410,66 @@ async fn lost_rtp_packet_without_format_change_starts_new_generation() {
     assert!(!Arc::ptr_eq(&first.generation, &next.generation));
     assert_eq!(first.start_unix_us, next.start_unix_us);
     assert_eq!(next.pts_us, 2_000_000);
+}
+
+// Synthetic limited-range 32x32 I420 (libx264 baseline QP 1). A 4x4 red
+// square (81,90,240) at (20,12) on black (16,128,128), no external tools.
+// @REQ-ING-003 @REQ-DET-001 @REQ-DET-003 @REQ-MOT-002 @REQ-TRK-004
+#[cfg(unix)]
+#[tokio::test]
+async fn rtsp_color_crop_reaches_tracking_in_camera_coordinates() {
+    use corvette_domain::{BoundingBox, Transition};
+    use corvette_inference::{
+        I420,
+        legacy::{Legacy, MARKER},
+    };
+    use corvette_tracking::{Filter, Lifecycle, Masks, Rect, Tracker};
+    const FORMAT: &str = "H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z0LACtkJaEAAAAMAQAAAAwEDxImS,aMuAZyyA";
+    const UNITS: &[(u32, &str, bool)] = &[(
+        0,
+        "ZYiEa///D0UAAVef//4YLfFAAEx6EAAIDQABgFjYQAAhJgACDuAAIHQAJYAgAQDBRUqB0XNxtq/AEAACAEAAIF4ACwOCwEAEkEk21eu1wA==",
+        true,
+    )];
+    let bus = PacketBus::new(CameraId::new("marker_cam").expect("camera"));
+    let packets = receive_format(&bus, FORMAT.into(), UNITS).await;
+    let picture = corvette_media::decode::CpuDecoder::default()
+        .push_picture(&packets[0])
+        .expect("decode")
+        .expect("frame");
+    let f = picture.luma;
+    let [u, v] = picture.chroma.expect("color");
+    let frame = I420::from_planes((f.stride, f.height), [&f.y, &u, &v]).expect("planes");
+    let mut model = Legacy::load(
+        std::path::Path::new("../corvette-inference/fixtures"),
+        MARKER,
+    )
+    .expect("model");
+    let crop = Rect {
+        left: 12,
+        top: 8,
+        right: 27,
+        bottom: 23,
+    };
+    let rows: Vec<_> = model
+        .detect(&frame, crop, &Masks::default())
+        .expect("crop")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].bbox,
+        BoundingBox::new(20. / 32., 12. / 32., 24. / 32., 16. / 32.).expect("bbox")
+    );
+    let mut tracker =
+        Tracker::new(2, 1, Filter::new(0.0..=1., 0.1..=2., 0.7).expect("filter")).expect("tracker");
+    let mut lifecycle = Lifecycle::new(f.camera_id, f.start_unix_us).expect("lifecycle");
+    let events = lifecycle.tick(&mut tracker, f.pts_us, &rows);
+    assert_eq!(events[0].transition, Transition::Visible);
+    assert_eq!(events[0].label, "marker");
+    assert_eq!(events[0].time_us, f.start_unix_us + f.pts_us);
+    // Camera centre x=.6875, crop centre x=.625. Mask only the former.
+    let masks = serde_json::from_str(
+        r#"{"bay":{"object_label":"marker","points":[[0.67,0],[0.71,0],[0.71,1],[0.67,1]]}}"#,
+    )
+    .expect("mask");
+    assert_eq!(model.detect(&frame, crop, &masks).expect("crop").count(), 0);
 }
