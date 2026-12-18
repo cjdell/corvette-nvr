@@ -1,5 +1,7 @@
 //! Motion, track association and media-time Eco policy.
 #![deny(unsafe_code)]
+mod lifecycle;
+pub use lifecycle::Lifecycle;
 mod tracks;
 pub use tracks::{Detection, Filter, MAX_DETECTIONS, Track, Tracker};
 mod difference;

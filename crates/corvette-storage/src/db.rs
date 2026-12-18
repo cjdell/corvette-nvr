@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 pub mod events;
+mod timeline;
 
 use corvette_domain::CameraId;
 use rusqlite::{Connection, params};
@@ -103,6 +104,7 @@ impl StorageDb {
                  ON recording_segments(camera_id, start_time_s);",
         )?;
         conn.execute_batch(events::SCHEMA)?;
+        conn.execute_batch(timeline::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
             retention: RwLock::new(()),

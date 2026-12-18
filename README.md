@@ -200,6 +200,18 @@ and includes the last measured boxes in crop planning through short gaps.
 [Fixture test](crates/corvette-inference/tests/legacy.rs) only: `serve` uses
 motion-only feedback until a live model is configured in a later milestone.
 
+**Object timeline (library only).** Pair one `Lifecycle` with one tracker
+per camera and stream generation. `tick` consumes resolved detections (including
+empty samples). Confirmed objects emit `visible`, `entered_zone`, `stationary`,
+`attribute` on a changed sub-label, and `gone` on expiry or `finish`. Use the
+opaque object ID for enrichment, not the local track number. Entries carry
+Unix microseconds and the rolling score. `StorageDb::append_timeline` commits
+a batch atomically. `timeline(camera, id)` reads in commit order, even for
+identical timestamps. The journal retains the last 16,384 entries per camera
+(maximum 2 KiB JSON each), so older history can be partial. It does not pin
+recordings. The offline marker test exercises this path; no live detector,
+HTTP timeline route or automatic MQTT/WS object delivery is enabled by it.
+
 **Offline INT8 check (Unix).** `corvette-nvr model-check <directory>` opens only
 `marker.tflite` with its compiled SHA-256. From the workspace root:
 

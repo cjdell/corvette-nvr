@@ -1,5 +1,8 @@
 //! Pure domain entities, value objects, and hardware tier policies for Corvette NVR.
 
+mod event;
+pub use event::{DomainEvent, Transition};
+
 use std::fmt;
 
 use schemars::JsonSchema;
