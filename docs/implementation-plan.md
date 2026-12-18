@@ -416,6 +416,15 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   and merge record. No release for this offline tracker step. Live dispatch,
   persisted lifecycle events (#60) and hardware budgets (#20) remain separate.
 
+- [PR 23 / #158](https://github.com/luizbon/corvette-nvr/pull/158) tracks
+  #47 (REQ-MOT-002) and #54 (REQ-DET-004), partial #89 (REQ-INT-001):
+  [isolated controls](../README.md#isolated-mask-controls), [exact grants](../crates/corvette-config/tests/masks.rs)
+  and [TLS broker, custom-label and loss tests](../crates/corvette-api/src/mqtt/tests.rs).
+  See the PR for the Mosquitto ACL trial, exact-head CRAP, mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/158/checks) and merge record.
+  No production broker or pilot rollout. #60 still needs live model dispatch
+  and lifecycle publication; #89 retains native exports and full compatibility.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

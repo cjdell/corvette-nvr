@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 pub(super) type Point = [f64; 2];
 pub(super) fn valid_label(label: &str) -> bool {
-    matches!(label.trim().len(), 1..=128)
+    matches!(label.trim().len(), 1..=super::MAX_LABEL_BYTES)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "Vec<Point>")]

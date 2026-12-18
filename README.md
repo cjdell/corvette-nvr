@@ -134,7 +134,7 @@ Enabled motion polygons share one cached byte per visible pixel. They never
 redact images or affect recording. `object_label` instead selects an exact
 label and the box's bottom-centre anchor; it does not affect motion. Object
 filtering is a library contract until detector output is connected. Native
-YAML only: no Frigate mask import, remote toggles or HA dependency here.
+YAML only: no Frigate mask import or HA dependency. See [isolated mask controls](#isolated-mask-controls) for optional runtime overrides.
 
 The **offline tracker** accepts optional native camera `zones` and `stationary`
 settings. These do not enable a detector, alerts or recording in `serve`.
@@ -488,6 +488,47 @@ The [planned Home Assistant companion](docs/home-assistant.md) will own optional
 entity mappings and expose Corvette events to HA automations. It is not yet
 shipped. The manual publisher below is an alternative, not a second publisher
 for the same key.
+
+### Isolated mask controls
+
+**Compatibility lab only.** Do not point this at Frigate's broker or the HA
+pilot. This optional top-level section is off by default and mutually exclusive
+with `mqtt_privacy` and `ha_privacy`. It cannot admit a camera or lift a hold.
+For a `decode: true` camera with a detect stream and a named `tree` mask:
+
+```yaml
+frigate_mqtt:
+  ip: 192.168.1.25
+  port: 8883
+  ca: broker-ca.pem
+  username: '${CORVETTE_LAB_USER}'
+  password: '${CORVETTE_LAB_PASSWORD}'
+  bindings:
+    door: {motion_masks: [tree]}
+```
+
+Use the TLS, password and private-address requirements below but **different
+credentials and a separate broker**. Disable anonymous access. Deny by default;
+only the authenticated controller may write `frigate/door/motion_mask/tree/set`.
+Give the NVR read access to that exact topic, not `frigate/#`. Test that a
+viewer cannot publish: a subscriber cannot see the publisher's login. Allow
+at most 64 exact camera/mask pairs. Unknown names and object-filter masks fail
+configuration validation. No `/set` topics in native or privacy mode.
+
+Publish non-retained `ON` (exclude motion) or `OFF` (include it), uppercase,
+no whitespace. The MQTT 5 client requests QoS 0 and no retained replay. Repeated
+values are idempotent. The next sampled frame uses the latest settings without
+restarting RTSP, recording or analysis. They survive reconnects and decoder
+resets in memory; restarting Corvette restores YAML. Never use motion masks
+as privacy controls.
+
+`events: true` on a binding separately enables a **testable transport hook**
+for `frigate/events` (grant the NVR write only there). It includes camera ID,
+event ID, resolved label and confidence in a partial `new` payload. Only grant
+read access to clients allowed to see **all** exported cameras. At most 32
+pending events; old ones drop under load and none replay on reconnect. Live
+`serve` still runs motion only: it does not yet produce object events. This is
+not full Frigate event compatibility or the native HA integration.
 
 ### MQTT-only privacy (preferred for the pilot)
 

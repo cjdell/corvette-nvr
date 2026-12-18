@@ -37,7 +37,7 @@ pub enum ConfigError {
     /// Restreaming requires an explicit camera and separate service credential.
     #[error("restream needs known cameras and passwords of at least 16 bytes")]
     InvalidRestream,
-    #[error("invalid or conflicting privacy authority settings")]
+    #[error("invalid or conflicting broker or privacy authority settings")]
     InvalidBinding,
     /// Recording queue or segment duration outside the supported budget.
     #[error("storage requires queue_packets in 1..=128 and segment_seconds in 1..=60")]
@@ -167,13 +167,23 @@ pub struct Switch {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MqttPrivacy {
+pub struct Mqtt<B> {
     pub ip: std::net::Ipv4Addr,
     pub port: std::num::NonZeroU16,
     pub ca: std::path::PathBuf,
     pub username: corvette_security::SecretValue,
     pub password: corvette_security::SecretValue,
-    pub bindings: BTreeMap<CameraId, MqttBinding>,
+    pub bindings: BTreeMap<CameraId, B>,
+}
+pub type MqttPrivacy = Mqtt<MqttBinding>;
+pub type FrigateMqtt = Mqtt<FrigateBinding>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FrigateBinding {
+    pub motion_masks: std::collections::BTreeSet<CameraId>,
+    #[serde(default)]
+    pub events: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -187,8 +197,12 @@ pub struct MqttBinding {
     pub auto_resume: bool,
 }
 
-impl MqttPrivacy {
-    fn validate(&self, cameras: &BTreeMap<String, CameraConfig>) -> Result<(), ConfigError> {
+impl<B> Mqtt<B> {
+    fn validate(
+        &self,
+        cameras: &BTreeMap<String, CameraConfig>,
+        key: impl for<'a> Fn(&'a CameraId, &'a B) -> Option<&'a str>,
+    ) -> Result<(), ConfigError> {
         if self.username.expose_secret().len() > 128 {
             return Err(ConfigError::InvalidBinding);
         }
@@ -198,14 +212,19 @@ impl MqttPrivacy {
             &self.password,
             cameras,
             &self.bindings,
-            |b| {
-                if b.advisory && b.auto_resume {
-                    return None;
-                }
-                let key = b.key.expose_secret();
-                CameraId::new(key).ok().map(|_| key)
-            },
+            key,
         )
+    }
+}
+
+impl FrigateBinding {
+    fn permits(&self, camera: &CameraConfig) -> bool {
+        camera.decode
+            && !self.motion_masks.is_empty()
+            && self
+                .motion_masks
+                .iter()
+                .all(|id| camera.masks.has_motion(id))
     }
 }
 
@@ -226,7 +245,7 @@ impl HaPrivacy {
             &self.token,
             cameras,
             &self.bindings,
-            |b| {
+            |_, b| {
                 let entity = b.entity.expose_secret();
                 privacy_switch(entity).then_some(entity)
             },
@@ -240,7 +259,7 @@ fn validate_authority<B>(
     credential: &corvette_security::SecretValue,
     cameras: &BTreeMap<String, CameraConfig>,
     bindings: &BTreeMap<CameraId, B>,
-    key: impl Fn(&B) -> Option<&str>,
+    key: impl for<'a> Fn(&'a CameraId, &'a B) -> Option<&'a str>,
 ) -> Result<(), ConfigError> {
     if !ip.is_private()
         || ca.as_os_str().is_empty()
@@ -254,7 +273,7 @@ fn validate_authority<B>(
     }
     let mut seen = std::collections::BTreeSet::new();
     for (id, binding) in bindings {
-        let name = key(binding).ok_or(ConfigError::InvalidBinding)?;
+        let name = key(id, binding).ok_or(ConfigError::InvalidBinding)?;
         if !cameras.contains_key(id.as_str()) || !seen.insert(name) {
             return Err(ConfigError::InvalidBinding);
         }
@@ -286,6 +305,8 @@ pub struct CorvetteConfig {
     pub ha_privacy: Option<HaPrivacy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mqtt_privacy: Option<MqttPrivacy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frigate_mqtt: Option<FrigateMqtt>,
     #[serde(default)]
     pub face_recognition: FaceRecognitionConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,18 +619,44 @@ impl CorvetteConfig {
         })
     }
 
+    fn validate_integrations(&self) -> Result<(), ConfigError> {
+        let cameras = &self.cameras;
+        match (&self.ha_privacy, &self.mqtt_privacy, &self.frigate_mqtt) {
+            (None, None, None) => Ok(()),
+            (Some(ha), None, None) => ha.validate(cameras),
+            (None, Some(mqtt), None) => mqtt.validate(cameras, |_, b| {
+                if b.advisory && b.auto_resume {
+                    return None;
+                }
+                let key = b.key.expose_secret();
+                CameraId::new(key).ok().map(|_| key)
+            }),
+            (None, None, Some(mqtt)) => {
+                // 64 exact subscriptions fit in one bounded MQTT 5 packet even at max ID length.
+                if mqtt
+                    .bindings
+                    .values()
+                    .map(|b| b.motion_masks.len())
+                    .sum::<usize>()
+                    > 64
+                {
+                    return Err(ConfigError::InvalidBinding);
+                }
+                mqtt.validate(cameras, |id, b| {
+                    b.permits(cameras.get(id.as_str())?).then_some(id.as_str())
+                })
+            }
+            _ => Err(ConfigError::InvalidBinding),
+        }
+    }
+
     pub(crate) fn normalise_and_validate(&mut self) -> Result<(), ConfigError> {
         if !(1..=128).contains(&self.storage.queue_packets)
             || !(1..=60).contains(&self.storage.segment_seconds)
         {
             return Err(ConfigError::StorageLimits);
         }
-        match (&self.ha_privacy, &self.mqtt_privacy) {
-            (Some(_), Some(_)) => return Err(ConfigError::InvalidBinding),
-            (Some(ha), None) => ha.validate(&self.cameras)?,
-            (None, Some(mqtt)) => mqtt.validate(&self.cameras)?,
-            _ => (),
-        }
+        self.validate_integrations()?;
         if let Some(service) = &self.restream {
             if service.streams.is_empty() {
                 return Err(ConfigError::InvalidRestream);

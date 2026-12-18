@@ -109,6 +109,11 @@ pub(crate) enum Authority {
 
 impl Authority {
     fn configured(cfg: &CorvetteConfig, base: &Path) -> Result<Option<Self>, &'static str> {
+        if let Some(config) = &cfg.frigate_mqtt {
+            return Ok(Some(Self::Broker(corvette_api::MqttSource::frigate(
+                config, base,
+            )?)));
+        }
         Ok(match (&cfg.ha_privacy, &cfg.mqtt_privacy) {
             (Some(ha), None) => Some(Authority::Direct(corvette_api::HomeAssistant::new(
                 ha.clone(),
@@ -201,7 +206,11 @@ impl Cameras {
                     .as_ref()
                     .and_then(|f| f.decode.clone())
                     .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
-                Plan::new(&cam, profile.tier, stats, slots.clone())
+                let mut plan = Plan::new(&cam, profile.tier, stats, slots.clone());
+                if let Some(Authority::Broker(client)) = &authority {
+                    plan.controls = client.camera(&cam.id);
+                }
+                plan
             });
             if let (Some(main), Some(config)) = (&plan, &detection)
                 && main.url != config.url
@@ -487,6 +496,45 @@ mod tests {
 
     fn config(policy: &str) -> CorvetteConfig {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
+    }
+
+    // @REQ-MOT-002 @REQ-INT-001
+    #[test]
+    fn only_the_granted_detect_worker_gets_a_controller() {
+        let root = tempfile::tempdir().expect("root");
+        let cfg = CorvetteConfig::from_yaml_str(
+            "cameras:
+  door:
+    decode: true
+    streams: [{url: 'rtsp://192.0.2.1/video', roles: [detect]}]
+    masks: {tree: {points: [[0,0],[1,0],[1,1]]}}
+  yard:
+    decode: true
+    streams: [{url: 'rtsp://192.0.2.2/video', roles: [detect]}]
+frigate_mqtt:
+  ip: 10.2.1.1
+  port: 8883
+  ca: ca.pem
+  username: reader
+  password: fake-test-credential
+  bindings: {door: {motion_masks: [tree]}}
+",
+        )
+        .expect("cfg");
+        assert!(prepare(&cfg, root.path()).is_err());
+        let pair = rcgen::generate_simple_self_signed(vec!["10.2.1.1".into()]).expect("fixture");
+        std::fs::write(root.path().join("ca.pem"), pair.cert.pem()).expect("certificate");
+        let cameras = prepare(&cfg, root.path()).expect("prepared");
+        assert!(matches!(cameras.authority, Some(Authority::Broker(_))));
+        for (name, grant) in [("door", true), ("yard", false)] {
+            let input = cameras.inputs[&CameraId::new(name).expect("id")]
+                .as_ref()
+                .expect("input");
+            assert_eq!(
+                input.decode.as_ref().expect("decode").controls.is_some(),
+                grant
+            );
+        }
     }
 
     // @REQ-INT-006
