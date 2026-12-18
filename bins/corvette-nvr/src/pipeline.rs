@@ -136,6 +136,28 @@ impl Authority {
     }
 }
 
+fn decode_plan(
+    cam: &EffectiveCameraConfig,
+    tier: corvette_domain::HardwareTier,
+    slots: Arc<tokio::sync::Semaphore>,
+    feed: Option<&corvette_api::HealthFeed>,
+    authority: Option<&Authority>,
+    #[cfg(unix)] model: Option<&crate::analysis::live::Model>,
+) -> Plan {
+    let stats = feed
+        .and_then(|f| f.decode.clone())
+        .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
+    let mut plan = Plan::new(cam, tier, stats, slots);
+    #[cfg(unix)]
+    if cam.mobilenet {
+        plan.model = model.cloned();
+    }
+    if let Some(Authority::Broker(client)) = authority {
+        plan.controls = client.camera(&cam.id);
+    }
+    plan
+}
+
 impl Cameras {
     pub(crate) fn prepare(
         cfg: &CorvetteConfig,
@@ -211,19 +233,15 @@ impl Cameras {
         let slots = Arc::new(tokio::sync::Semaphore::new(profile.max_concurrent_decodes));
         for (plan, cam, feed, publisher, privacy, detection) in plans {
             let mut decode = detection.as_ref().map(|_| {
-                let stats = feed
-                    .as_ref()
-                    .and_then(|f| f.decode.clone())
-                    .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
-                let mut plan = Plan::new(&cam, profile.tier, stats, slots.clone());
-                #[cfg(unix)]
-                if cam.mobilenet {
-                    plan.model = model.clone();
-                }
-                if let Some(Authority::Broker(client)) = &authority {
-                    plan.controls = client.camera(&cam.id);
-                }
-                plan
+                decode_plan(
+                    &cam,
+                    profile.tier,
+                    slots.clone(),
+                    feed.as_ref(),
+                    authority.as_ref(),
+                    #[cfg(unix)]
+                    model.as_ref(),
+                )
             });
             if let (Some(main), Some(config)) = (&plan, &detection)
                 && main.url != config.url

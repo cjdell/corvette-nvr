@@ -412,16 +412,8 @@ async fn decode_source(roles: &str, masked: bool) {
     }
     rtsp::send_units(&mut active, &rtsp::AVC[4..6], 5).await;
     if roles != "detect" {
-        let dir = root.path().join("recordings");
-        recorded(&dir, "door", 1).await;
-        let cam = CameraId::new("door").expect("id");
-        let db = StorageDb::open(&dir.join("index.sqlite")).expect("index");
-        let rows = db.list_segments_for_camera(&cam).expect("segments");
-        let media = recorded_payload(&dir, &cam, &rows[0]);
         // The first P picture was skipped for analysis, never for recording.
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let p = STANDARD.decode(rtsp::AVC[1].1).expect("fixture");
-        assert!(media.windows(p.len()).any(|w| w == p));
+        assert_recorded_unit(root.path(), rtsp::AVC[1].1).await;
     } else {
         assert!(!root.path().join("recordings").exists());
         rest.get(INDEX, &cookie, 503).await;
@@ -438,6 +430,18 @@ async fn decode_source(roles: &str, masked: bool) {
     assert_eq!(stats["cameras"]["door"]["motion_frames"], 0);
     assert_eq!(stats["cameras"]["door"]["status"], "private");
     server.stop(Signal::TERM, true).await;
+}
+
+async fn assert_recorded_unit(root: &std::path::Path, encoded: &str) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = root.join("recordings");
+    recorded(&dir, "door", 1).await;
+    let cam = CameraId::new("door").expect("id");
+    let db = StorageDb::open(&dir.join("index.sqlite")).expect("index");
+    let rows = db.list_segments_for_camera(&cam).expect("segments");
+    let media = recorded_payload(&dir, &cam, &rows[0]);
+    let unit = STANDARD.decode(encoded).expect("fixture");
+    assert!(media.windows(unit.len()).any(|w| w == unit));
 }
 
 // @REQ-DET-003 @REQ-DET-001 @REQ-ING-006 @REQ-REC-001
@@ -477,15 +481,7 @@ async fn mobilenet_runs_on_shared_rtsp_without_changing_recording() {
             ],
         )
         .await;
-        let dir = root.path().join("recordings");
-        recorded(&dir, "door", 1).await;
-        let cam = CameraId::new("door").expect("id");
-        let db = StorageDb::open(&dir.join("index.sqlite")).expect("index");
-        let rows = db.list_segments_for_camera(&cam).expect("segments");
-        let media = recorded_payload(&dir, &cam, &rows[0]);
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let idr = STANDARD.decode(rtsp::PHOTO).expect("picture");
-        assert!(media.windows(idr.len()).any(|w| w == idr));
+        assert_recorded_unit(root.path(), rtsp::PHOTO).await;
         for seq in 4.. {
             let stats = rest.get("stats", &cookie, 200).await;
             let door = &stats["cameras"]["door"];
