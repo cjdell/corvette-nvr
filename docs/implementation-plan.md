@@ -464,6 +464,14 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   No release: synthetic fixture only. Live dispatch with a reviewed model,
   hardware decode and GPU batching remain separate work.
 
+- [PR 24e / #163](https://github.com/luizbon/corvette-nvr/pull/163) tracks
+  #54 (REQ-DET-004): [raw SSD anchors, LiteRT agreement, label overrides,
+  NMS and malformed inputs](../crates/corvette-inference/tests/outputs.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/163/checks) and merge status.
+  No release for decoder-only support. Trained graph loading, live dispatch
+  and validation on the pilot remain outstanding.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
