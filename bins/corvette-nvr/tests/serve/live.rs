@@ -412,16 +412,8 @@ async fn decode_source(roles: &str, masked: bool) {
     }
     rtsp::send_units(&mut active, &rtsp::AVC[4..6], 5).await;
     if roles != "detect" {
-        let dir = root.path().join("recordings");
-        recorded(&dir, "door", 1).await;
-        let cam = CameraId::new("door").expect("id");
-        let db = StorageDb::open(&dir.join("index.sqlite")).expect("index");
-        let rows = db.list_segments_for_camera(&cam).expect("segments");
-        let media = recorded_payload(&dir, &cam, &rows[0]);
         // The first P picture was skipped for analysis, never for recording.
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let p = STANDARD.decode(rtsp::AVC[1].1).expect("fixture");
-        assert!(media.windows(p.len()).any(|w| w == p));
+        assert_recorded_unit(root.path(), rtsp::AVC[1].1).await;
     } else {
         assert!(!root.path().join("recordings").exists());
         rest.get(INDEX, &cookie, 503).await;
@@ -438,4 +430,78 @@ async fn decode_source(roles: &str, masked: bool) {
     assert_eq!(stats["cameras"]["door"]["motion_frames"], 0);
     assert_eq!(stats["cameras"]["door"]["status"], "private");
     server.stop(Signal::TERM, true).await;
+}
+
+async fn assert_recorded_unit(root: &std::path::Path, encoded: &str) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = root.join("recordings");
+    recorded(&dir, "door", 1).await;
+    let cam = CameraId::new("door").expect("id");
+    let db = StorageDb::open(&dir.join("index.sqlite")).expect("index");
+    let rows = db.list_segments_for_camera(&cam).expect("segments");
+    let media = recorded_payload(&dir, &cam, &rows[0]);
+    let unit = STANDARD.decode(encoded).expect("fixture");
+    assert!(media.windows(unit.len()).any(|w| w == unit));
+}
+
+// @REQ-DET-003 @REQ-DET-001 @REQ-ING-006 @REQ-REC-001
+#[tokio::test]
+async fn mobilenet_runs_on_shared_rtsp_without_changing_recording() {
+    timeout(Duration::from_secs(90), async {
+        let root = tempfile::tempdir().expect("root");
+        let main = listener().await;
+        let path = root.path().join("config.yml");
+        fs::copy(
+            "../../crates/corvette-inference/fixtures/coral/mobilenet.tflite",
+            root.path().join("mobilenet.tflite"),
+        )
+        .expect("pinned model");
+        let client = fixture(root.path(), |port| {
+            config(port, main.local_addr().expect("main"), "")
+                .replace(
+                    "detect_fps: 7",
+                    "decode: true\n    mobilenet: true\n    motion: {threshold: 8}",
+                )
+                .replace("[record]", "[record,detect]")
+        })
+        .await;
+        bootstrap(&path, PASSWORD, true);
+        let server = client.start(&path).await;
+        let cookie = client.session().await;
+        let mut rest = client.rest().await;
+        // Black reference, then a single change. Repeat IDRs to keep the stream
+        // online even under debug instrumentation and slow CPU inference.
+        let mut source = rtsp::camera(
+            &main,
+            rtsp::PORTRAIT.into(),
+            &[
+                (0, include_str!("black.idr.b64"), true),
+                (1, rtsp::PHOTO, true),
+                (4, rtsp::PHOTO, true),
+            ],
+        )
+        .await;
+        assert_recorded_unit(root.path(), rtsp::PHOTO).await;
+        for seq in 4.. {
+            let stats = rest.get("stats", &cookie, 200).await;
+            let door = &stats["cameras"]["door"];
+            assert_eq!(door["inference_errors"], 0, "{door}");
+            if door["inference_runs"] == 1 {
+                assert_eq!(door["inference_busy"], 0);
+                assert_eq!(door["detections"], 2, "{door}");
+                assert!(door["inference_us"].as_u64().expect("elapsed") > 0);
+                break;
+            }
+            sleep(Duration::from_millis(500)).await;
+            rtsp::send_units(&mut source, &[(u32::from(seq) + 1, rtsp::PHOTO, true)], seq).await;
+        }
+        rest.call("PUT", "door/privacy", &cookie, 204).await;
+        let stats = rest.get("stats", &cookie, 200).await;
+        for key in ["inference_runs", "inference_us", "detections"] {
+            assert_eq!(stats["cameras"]["door"][key], 0);
+        }
+        server.stop(Signal::TERM, true).await;
+    })
+    .await
+    .expect("inference deadline");
 }

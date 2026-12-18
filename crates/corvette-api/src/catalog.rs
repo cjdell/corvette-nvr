@@ -34,6 +34,11 @@ pub struct DecodeStats {
     pub samples: u64,
     pub motion: u64,
     pub regions: u64,
+    pub inference_runs: u64,
+    pub inference_busy: u64,
+    pub inference_errors: u64,
+    pub inference_us: u64,
+    pub detections: u64,
     pub errors: u64,
     pub dropped: u64,
 }
@@ -75,6 +80,9 @@ impl Camera {
         json!({
             "eco_skipped":decode.skipped,"motion_samples":decode.samples,"motion_frames":decode.motion,
             "detection_regions":decode.regions,
+            "inference_runs":decode.inference_runs, "inference_busy":decode.inference_busy,
+            "inference_errors":decode.inference_errors, "inference_us":decode.inference_us,
+            "detections":decode.detections,
             "decoded_frames":decode.frames, "decode_errors":decode.errors, "decode_dropped":decode.dropped,
             "status": status,
             "packets_received": current.map_or(0, |s| s.health.packets_received),

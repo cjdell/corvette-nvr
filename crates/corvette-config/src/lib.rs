@@ -61,6 +61,8 @@ pub enum ConfigError {
     },
     #[error("motion requires contour_area > 0 and lightning_threshold in 1..=100")]
     InvalidMotion,
+    #[error("mobilenet requires decode: true")]
+    MobileNetWithoutDecode,
     /// Snapshot quality out of allowed `1..=100` range.
     #[error("{scope} has invalid snapshot quality {quality} (expected 1..=100)")]
     InvalidSnapshotQuality {
@@ -475,6 +477,9 @@ pub struct CameraConfig {
     /// Opt into software decoding of the detect role.
     #[serde(default)]
     pub decode: bool,
+    /// Opt into the shared, pinned CPU object detector on motion samples.
+    #[serde(default)]
+    pub mobilenet: bool,
     /// Luma motion settings on the detect input.
     #[serde(default)]
     pub motion: corvette_tracking::Motion,
@@ -558,6 +563,7 @@ pub struct EffectiveCameraConfig {
     pub privacy_hold: bool,
     /// Software decode enabled explicitly.
     pub decode: bool,
+    pub mobilenet: bool,
     pub motion: corvette_tracking::Motion,
     pub masks: corvette_tracking::Masks,
     pub zones: corvette_tracking::Zones,
@@ -607,6 +613,7 @@ impl CorvetteConfig {
             enabled: override_cfg.and_then(|o| o.enabled).unwrap_or(cam.enabled),
             privacy_hold: cam.privacy_hold,
             decode: cam.decode,
+            mobilenet: cam.mobilenet,
             motion: cam.motion,
             masks: cam.masks.clone(),
             zones: cam.zones.clone(),
@@ -736,6 +743,9 @@ fn validate_camera(
         (1.., 1..=100)
     ) {
         return Err(ConfigError::InvalidMotion);
+    }
+    if cam.mobilenet && !cam.decode {
+        return Err(ConfigError::MobileNetWithoutDecode);
     }
     if let Some(fps) = cam.detect_fps {
         validate_fps(name, fps)?;

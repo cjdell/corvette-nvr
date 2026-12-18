@@ -490,9 +490,7 @@ async fn rtsp_mobilenet_crop_projects_before_label_masks_and_tracking() {
     use corvette_domain::Transition;
     use corvette_inference::{I420, ModelError, legacy::MobileNet, regions};
     use corvette_tracking::{Filter, Lifecycle, Masks, Rect, Tracker};
-    const FORMAT: &str = "H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z0LAFtkAoDOhAAADAAEAAAMABA8WLkg=,aMuAjLI=";
-    const UNITS: &[(u32, &str, bool)] = &[(0, include_str!("support/hopper.idr.b64"), true)];
-    let picture = color_picture("portrait", FORMAT, UNITS).await;
+    let picture = color_picture("portrait", rtsp::PORTRAIT, &[(0, rtsp::PHOTO, true)]).await;
     let f = picture.luma;
     let [u, v] = picture.chroma.expect("color");
     let size = (f.stride, f.height);
