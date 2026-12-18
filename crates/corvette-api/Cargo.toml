@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+corvette-tracking.workspace = true
 rumqttc.workspace = true
 futures-util.workspace = true
 tokio-util = {workspace = true, features = ["codec"]}
@@ -37,6 +38,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+corvette-inference.workspace = true
 rcgen.workspace = true
 tokio = {workspace = true, features = ["test-util"]}
 proptest.workspace = true

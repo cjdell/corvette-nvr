@@ -17,6 +17,7 @@ pub(crate) struct Plan {
     slots: Arc<Semaphore>,
     motion: Motion,
     masks: Masks,
+    pub(crate) controls: Option<corvette_api::MqttCamera>,
     eco: bool,
     fps: u8,
 }
@@ -32,6 +33,7 @@ impl Plan {
             slots,
             motion: cam.motion,
             masks: cam.masks.clone(),
+            controls: None,
             eco: tier == HardwareTier::EcoLegacy || cam.eco_keyframe_idle,
             fps: cam.detect_fps,
         }
@@ -46,6 +48,7 @@ impl Plan {
             },
             previous: None,
             detector: Detector::default().with_masks(self.masks.clone()),
+            controls: self.controls.clone(),
         }
     }
 
@@ -96,6 +99,7 @@ struct Session {
     feedback: Feedback,
     previous: Option<Luma>,
     detector: Detector,
+    controls: Option<corvette_api::MqttCamera>,
 }
 impl Session {
     fn observe(&mut self, frame: Luma, policy: Motion, stats: &mut DecodeStats) {
@@ -103,6 +107,9 @@ impl Session {
             return;
         }
         stats.samples += 1;
+        if let Some(controls) = &mut self.controls {
+            controls.apply(&mut self.detector);
+        }
         if let Some(prev) = &self.previous
             && Arc::ptr_eq(&prev.generation, &frame.generation)
             && let Some(boxes) =
@@ -225,6 +232,7 @@ mod tests {
             },
             previous: None,
             detector: Detector::default(),
+            controls: None,
         };
         let mut stats = DecodeStats::default();
         let source = Arc::new(());

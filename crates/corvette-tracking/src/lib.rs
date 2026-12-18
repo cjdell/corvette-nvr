@@ -4,6 +4,13 @@ mod tracks;
 pub use tracks::{Detection, Filter, MAX_DETECTIONS, Track, Tracker};
 mod difference;
 mod polygon;
+/// Wire and model limits are in UTF-8 bytes, not character counts.
+pub const MAX_LABEL_BYTES: usize = 128;
+
+pub fn valid_class_name(label: &str) -> bool {
+    matches!(label.len(), 1..=MAX_LABEL_BYTES) && !label.contains(char::is_control)
+}
+
 mod zones;
 pub use zones::{Visit, Zones};
 mod stationary;

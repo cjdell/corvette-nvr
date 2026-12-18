@@ -173,6 +173,20 @@ async fn invalid_data_revokes_admission_and_blocks_old_reports() {
 }
 
 async fn handshake(listener: &TcpListener, tls: &TlsAcceptor, session_present: bool) -> Broker {
+    welcome(
+        listener,
+        tls,
+        session_present,
+        [TOPIC, "corvette/privacy/v1/b"],
+    )
+    .await
+}
+async fn welcome(
+    listener: &TcpListener,
+    tls: &TlsAcceptor,
+    session_present: bool,
+    topics: [&str; 2],
+) -> Broker {
     let tcp = listener.accept().await.expect("accept").0;
     let mut peer = Framed::new(tls.accept(tcp).await.expect("TLS"), codec());
     let Some(Ok(Packet::Connect(c, None, Some(auth)))) = peer.next().await else {
@@ -189,17 +203,17 @@ async fn handshake(listener: &TcpListener, tls: &TlsAcceptor, session_present: b
     .await
     .expect("CONNACK");
     if !session_present {
-        check_filters(&mut peer).await;
+        check_filters(&mut peer, topics).await;
     }
     peer
 }
-async fn check_filters(peer: &mut Broker) {
+async fn check_filters(peer: &mut Broker, topics: [&str; 2]) {
     let Some(Ok(Packet::Subscribe(req))) = peer.next().await else {
         panic!("expected MQTT SUBSCRIBE")
     };
     assert_eq!(req.pkid, 1);
     assert_eq!(req.filters.len(), 2);
-    for (f, path) in req.filters.iter().zip([TOPIC, "corvette/privacy/v1/b"]) {
+    for (f, path) in req.filters.iter().zip(topics) {
         assert_eq!(f.path, path);
         assert!(f.nolocal && f.preserve_retain);
         assert_eq!(f.retain_forward_rule, RetainForwardRule::Never);
@@ -422,4 +436,232 @@ async fn advisory_visibility_never_controls_media_or_overrides_local_holds() {
     assert!(catalog.live_view().is_empty());
     assert!(catalog.live(&id).is_err());
     assert_eq!(origin.status(), Some(Private));
+}
+
+const TREE: &str = "frigate/door/motion_mask/tree/set";
+const YARD: &str = "frigate/yard/motion_mask/tree/set";
+fn control(listener: &TcpListener, cert: &str) -> MqttSource {
+    let base = tempfile::tempdir().expect("dir");
+    std::fs::write(base.path().join("broker.pem"), cert).expect("ca");
+    let config = serde_json::from_value(json!({
+        "ip":"127.0.0.1","port":listener.local_addr().expect("addr").port(),"ca":"broker.pem",
+        "username":"reader","password":"test-only-credential",
+        "bindings":{"door":{"motion_masks":["tree"],"events":true},"yard":{"motion_masks":["tree"]}}
+    }))
+    .expect("broker");
+    MqttSource::frigate(&config, base.path()).expect("client")
+}
+
+fn command(topic: &str, value: &'static str) -> Publish {
+    Publish::new(topic, QoS::AtMostOnce, value, None)
+}
+
+// @REQ-MOT-002 @REQ-INT-001
+#[tokio::test]
+async fn only_explicit_fresh_commands_change_a_single_mask() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let (_, cert) = crate::test_tls("127.0.0.1");
+    let mut client = control(&listener, &cert);
+    let mut door = client
+        .camera(&CameraId::new("door").expect("door"))
+        .expect("door");
+    let yard = client
+        .camera(&CameraId::new("yard").expect("yard"))
+        .expect("yard");
+    assert!(
+        client
+            .camera(&CameraId::new("other").expect("other"))
+            .is_none()
+    );
+    let mut send =
+        |packet: Publish| client.dispatch(Packet::Publish(packet), &mut Heartbeat::new(), &mut 0);
+    for (i, mut packet) in [
+        command(TREE, "off"),
+        command(TREE, "OFF\n"),
+        command(TREE, "OFF"),
+        command(TREE, "OFF"),
+        command("frigate/door/motion_mask/other/set", "OFF"),
+        command(TOPIC, "OFF"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        packet.retain = i == 2;
+        packet.dup = i == 3;
+        send(packet);
+        assert!(!door.pending() && !yard.pending());
+    }
+    let mut wrong = command(TREE, "OFF");
+    wrong.qos = QoS::AtLeastOnce;
+    assert_eq!(send(wrong), None);
+    assert!(!door.pending());
+    let masks = serde_json::from_value(json!({"tree":{"points":[[0,0],[1,0],[1,1],[0,1]]}}))
+        .expect("masks");
+    let mut d = corvette_tracking::Detector::default().with_masks(masks);
+    for (value, expected) in [("OFF", 1), ("ON", 0)] {
+        assert_eq!(send(command(TREE, value)), Some(()));
+        assert!(door.pending() && !yard.pending());
+        door.apply(&mut d);
+        assert_eq!(
+            d.compare(
+                &[0; 32],
+                &[vec![128; 10], vec![0; 22]].concat(),
+                8,
+                4,
+                Default::default()
+            )
+            .expect("boxes")
+            .len(),
+            expected
+        );
+        assert_eq!(send(command(TREE, value)), Some(()));
+        assert!(!door.pending());
+    }
+}
+
+fn decoded() -> corvette_tracking::Detection<'static> {
+    use corvette_inference::{Decoder, Output};
+    let mut decoder =
+        Decoder::new((200, 80), &["car"], &[(0, "delivery \"van\"")], 0.4, 0.5).expect("decoder");
+    decoder
+        .decode(Output::YoloNas(&[[0., 50., 10., 150., 50., 0.75, 0.]]))
+        .expect("output")[0]
+}
+fn confirmed_detection() -> corvette_tracking::Detection<'static> {
+    use corvette_tracking::{Filter, Masks, Tracker};
+    let detection = decoded();
+    let points = json!([[0, 0], [1, 0], [1, 1], [0, 1]]);
+    let masked = |label| {
+        let masks: Masks =
+            serde_json::from_value(json!({"bay":{"object_label":label,"points":points}}))
+                .expect("masks");
+        masks.rejects(detection.label, detection.bbox)
+    };
+    assert!(masked("delivery \"van\""));
+    assert!(!masked("car"));
+    let zones = serde_json::from_value(
+        json!({"loading":{"objects":["delivery \"van\""],"points":points,"inertia":1}}),
+    )
+    .expect("zone");
+    let filter = Filter::new(0.0..=1., 0.0..=5., 0.7).expect("filter");
+    let mut tracker = Tracker::configured(1, 0, filter, zones, None).expect("tracker");
+    for _ in 0..3 {
+        tracker.tick(&[detection]);
+    }
+    let track = &tracker.active()[0];
+    assert!(track.confirmed());
+    assert!(tracker.visits(track).next().expect("visit").1.inside);
+    detection
+}
+fn id(name: &str) -> CameraId {
+    CameraId::new(name).expect("valid id")
+}
+fn admission() -> crate::Lease {
+    let root = tempfile::tempdir().expect("fixture");
+    Privacy::load(root.path(), &id("door"), true, false)
+        .expect("gate")
+        .acquire()
+        .expect("lease")
+}
+
+// @REQ-MOT-002 @REQ-INT-001 @REQ-DET-004
+#[tokio::test]
+async fn isolated_broker_requires_full_grant_and_forwards_the_resolved_label() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let (tls, cert) = crate::test_tls("127.0.0.1");
+    let mut source = control(&listener, &cert);
+    let mut door = source.camera(&id("door")).expect("control");
+    let yard = source.camera(&id("yard")).expect("other");
+    let lease = admission();
+    let detection = confirmed_detection();
+    let publish = |cam: &MqttCamera| cam.visible(&lease, &id("evt_7"), detection);
+    let grant = SubscribeReasonCode::Success(QoS::AtMostOnce);
+    let exercise = async {
+        for (code, value) in [
+            (SubscribeReasonCode::NotAuthorized, "OFF"),
+            (grant, "OFF"),
+            (grant, "ON"),
+        ] {
+            assert!(!publish(&door));
+            let mut fresh = source.camera(&id("door")).expect("reset");
+            let server = async {
+                let mut peer = welcome(&listener, &tls, false, [TREE, YARD]).await;
+                ack(&mut peer, 1, code).await;
+                if code == SubscribeReasonCode::NotAuthorized {
+                    assert!(!matches!(peer.next().await, Some(Ok(_))));
+                    assert!(!door.pending());
+                    return;
+                }
+
+                peer.send(Packet::Publish(command(TREE, value)))
+                    .await
+                    .expect("set");
+                while !door.pending() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+                assert!(!yard.pending());
+                door.apply(&mut corvette_tracking::Detector::default());
+                assert!(fresh.pending());
+                fresh.apply(&mut corvette_tracking::Detector::default());
+                assert!(!publish(&yard));
+                assert!(publish(&door));
+                let Some(Ok(Packet::Publish(packet))) = peer.next().await else {
+                    panic!("expected event")
+                };
+                assert_eq!(&packet.topic[..], b"frigate/events");
+                assert!(!packet.retain && !packet.dup);
+                assert_eq!(packet.qos, QoS::AtMostOnce);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&packet.payload).expect("JSON"),
+                    json!({"type":"new","before":{},"after":{"id":"evt_7","camera":"door","label":"delivery \"van\"","score":0.75}})
+                );
+            };
+            let mut attempt = 0;
+            tokio::join!(server, source.run_once(&mut attempt));
+        }
+    };
+    timeout(BUDGET, exercise).await.expect("bounded");
+}
+
+// @REQ-INT-001 @REQ-ING-006
+#[tokio::test]
+async fn stalled_queue_drops_oldest_and_revoked_without_replaying_after_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let (_, cert) = crate::test_tls("127.0.0.1");
+    let source = control(&listener, &cert);
+    let door = source.camera(&id("door")).expect("control");
+    let mut receiver = source.compat.as_ref().map(compat::Compat::subscribe);
+    let hold = admission();
+    let live = admission();
+    let mut d = decoded();
+    let label = "a".repeat(129);
+    for invalid in ["", "bad\nlabel", &label] {
+        d.label = invalid;
+        assert!(!door.visible(&live, &id("invalid"), d));
+    }
+    d.label = &label[..128];
+    for _ in 0..32 {
+        assert!(door.visible(&live, &id("stale"), d));
+    }
+    for _ in 0..31 {
+        assert!(door.visible(&hold, &id("held"), d));
+    }
+    hold.revoked.cancel();
+    assert!(!door.visible(&hold, &id("revoked"), d));
+    assert!(door.visible(&live, &id("latest"), d));
+    let Packet::Publish(p) = timeout(BUDGET, compat::outgoing(&mut receiver))
+        .await
+        .expect("progress")
+    else {
+        panic!("packet")
+    };
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&p.payload).expect("event")["after"]["id"],
+        "latest"
+    );
+    assert!(door.visible(&live, &id("not_replayed"), d));
+    drop(receiver);
+    assert!(!door.visible(&live, &id("offline"), d));
+    let mut fresh = source.compat.as_ref().expect("mode").subscribe();
+    assert!(fresh.try_recv().is_err());
 }

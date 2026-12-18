@@ -1,10 +1,14 @@
-//! MQTT 5 privacy subscriber. The only outbound packets are CONNECT, SUBSCRIBE and PINGREQ.
+//! MQTT 5. Privacy mode is subscribe-only; only isolated compatibility mode may publish.
+mod compat;
 use crate::{
     HealthFeed, Privacy,
     home::{INTERVAL, connector, retry_policy},
     privacy::External,
 };
+pub use compat::MqttCamera;
 use corvette_config::{MqttBinding, MqttPrivacy};
+use corvette_domain::CameraId;
+use corvette_security::SecretValue;
 use futures_util::{SinkExt, StreamExt};
 use rumqttc::v5::mqttbytes::{
     QoS,
@@ -152,16 +156,37 @@ impl Heartbeat {
 }
 
 pub struct MqttSource {
-    config: MqttPrivacy,
+    address: std::net::SocketAddrV4,
+    username: SecretValue,
+    password: SecretValue,
+    compat: Option<compat::Compat>,
     tls: TlsConnector,
     bindings: BTreeMap<String, Binding>,
     backoff: corvette_runtime::BackoffPolicy,
 }
 impl MqttSource {
     pub fn new(config: MqttPrivacy, base: &Path) -> Result<Self, &'static str> {
-        let tls = connector(base, &config.ca).ok_or("invalid privacy authority certificate")?;
+        Self::client(&config, base, None)
+    }
+
+    pub fn frigate(
+        config: &corvette_config::FrigateMqtt,
+        base: &Path,
+    ) -> Result<Self, &'static str> {
+        Self::client(config, base, Some(compat::Compat::new(config)))
+    }
+
+    fn client<B>(
+        config: &corvette_config::Mqtt<B>,
+        base: &Path,
+        compat: Option<compat::Compat>,
+    ) -> Result<Self, &'static str> {
+        let tls = connector(base, &config.ca).ok_or("invalid MQTT authority certificate")?;
         Ok(Self {
-            config,
+            address: std::net::SocketAddrV4::new(config.ip, config.port.get()),
+            username: config.username.clone(),
+            password: config.password.clone(),
+            compat,
             tls,
             bindings: BTreeMap::new(),
             backoff: retry_policy()?,
@@ -189,11 +214,10 @@ impl MqttSource {
     }
 
     async fn connect(&self) -> Option<Socket> {
-        let c = &self.config;
-        let tcp = TcpStream::connect((c.ip, c.port.get())).await.ok()?;
+        let tcp = TcpStream::connect(self.address).await.ok()?;
         let tls = self
             .tls
-            .connect(ServerName::IpAddress(c.ip.into()), tcp)
+            .connect(ServerName::IpAddress((*self.address.ip()).into()), tcp)
             .await
             .ok()?;
         let mut socket = Framed::new(tls, codec());
@@ -206,7 +230,7 @@ impl MqttSource {
             clean_start: true,
             properties: Some(props),
         };
-        let login = Login::new(c.username.expose_secret(), c.password.expose_secret());
+        let login = Login::new(self.username.expose_secret(), self.password.expose_secret());
         socket
             .send(Packet::Connect(connect, None, Some(login)))
             .await
@@ -218,9 +242,13 @@ impl MqttSource {
     }
 
     async fn subscribe(&self) -> Option<Socket> {
-        self.bindings.first_key_value()?;
+        let topics: Vec<_> = match &self.compat {
+            Some(compat) => compat.topics().collect(),
+            None => self.bindings.keys().collect(),
+        };
+        topics.first()?;
         let mut socket = self.connect().await?;
-        let filters = self.bindings.keys().map(|topic| Filter {
+        let filters = topics.iter().copied().map(|topic| Filter {
             path: topic.clone(),
             qos: QoS::AtMostOnce,
             nolocal: true,
@@ -233,7 +261,7 @@ impl MqttSource {
         let Packet::SubAck(ack) = socket.next().await?.ok()? else {
             return None;
         };
-        let expected = vec![SubscribeReasonCode::Success(QoS::AtMostOnce); self.bindings.len()];
+        let expected = vec![SubscribeReasonCode::Success(QoS::AtMostOnce); topics.len()];
         (ack.pkid == 1 && ack.return_codes == expected).then_some(socket)
     }
 
@@ -261,6 +289,7 @@ impl MqttSource {
     async fn session(&mut self, attempt: &mut u32) -> Option<()> {
         let mut socket = timeout(INTERVAL, self.subscribe()).await.ok()??;
         self.revoke(wall_ms()?);
+        let mut events = self.compat.as_ref().map(compat::Compat::subscribe);
         let mut heartbeat = Heartbeat::new();
         loop {
             tokio::select! {
@@ -274,6 +303,9 @@ impl MqttSource {
                 }
                 frame = socket.next() => {
                     self.dispatch(frame?.ok()?, &mut heartbeat, attempt)?;
+                }
+                event = compat::outgoing(&mut events) => {
+                    timeout_at(heartbeat.next, socket.send(event)).await.ok()?.ok()?;
                 }
             }
         }
@@ -292,6 +324,9 @@ impl MqttSource {
             }
             Packet::Publish(packet) if packet.qos == QoS::AtMostOnce => {
                 let key = std::str::from_utf8(&packet.topic).ok()?;
+                if let Some(compat) = &self.compat {
+                    return compat.dispatch(key, &packet);
+                }
                 self.bindings.get_mut(key)?.receive(&packet, wall_ms()?);
             }
             _ => return None,

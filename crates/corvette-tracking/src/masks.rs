@@ -44,11 +44,16 @@ impl TryFrom<Definitions> for Masks {
     }
 }
 impl Mask {
-    fn motion(&self) -> bool {
-        self.enabled && self.object_label.is_none()
+    fn is_motion(&self) -> bool {
+        self.object_label.is_none()
     }
 }
 impl Masks {
+    /// Include disabled masks: a controller may turn them on.
+    pub fn has_motion(&self, id: &CameraId) -> bool {
+        self.0.get(id).is_some_and(Mask::is_motion)
+    }
+
     /// Filter normalised camera boxes, never model-relative crop coordinates.
     pub fn rejects(&self, label: &str, bbox: BoundingBox) -> bool {
         let (x, y) = bbox.bottom_centre();
@@ -63,7 +68,7 @@ impl Masks {
     fn raster(&self, width: usize, height: usize) -> Vec<u8> {
         let mut plane = Vec::new();
         let pixel = |edge: f64| ((edge * width as f64 - 0.5).ceil() as usize).min(width);
-        for mask in self.0.values().filter(|m| m.motion()) {
+        for mask in self.0.values().filter(|m| m.enabled && m.is_motion()) {
             plane.resize(width * height, 255);
             for (row, line) in plane.chunks_exact_mut(width).enumerate() {
                 mask.points
@@ -94,7 +99,7 @@ impl Raster {
             .masks
             .0
             .iter_mut()
-            .find_map(|(id, m)| (id.as_str() == name && m.object_label.is_none()).then_some(m))
+            .find_map(|(id, m)| (id.as_str() == name && m.is_motion()).then_some(m))
         else {
             return false;
         };

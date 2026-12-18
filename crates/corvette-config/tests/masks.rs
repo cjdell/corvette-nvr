@@ -153,3 +153,89 @@ fn sloped_mask_uses_pixel_centres_and_half_open_edges_before_flash_check() {
         )
     );
 }
+
+const COMPAT: &str = "cameras:
+  door:
+    decode: true
+    streams: [{url: 'rtsp://192.0.2.1/video', roles: [detect]}]
+    masks:
+      tree: {enabled: false, points: [[0,0],[1,0],[1,1]]}
+      bay: {object_label: car, points: [[0,0],[1,0],[1,1]]}
+frigate_mqtt:
+  ip: 10.2.1.1
+  port: 8883
+  ca: broker.pem
+  username: controller_test
+  password: '0123456789abcdef'
+  bindings: {door: {motion_masks: [tree], events: true}}
+";
+
+// @REQ-MOT-002 @REQ-INT-001
+#[test]
+fn compatibility_requires_explicit_confined_motion_grants() {
+    for (old, new) in [
+        ("[tree]", "[bay]"),
+        ("[tree]", "[other]"),
+        ("[tree]", "['+']"),
+        ("[tree]", "[]"),
+        ("decode: true", "decode: false"),
+        ("{door: {motion_masks", "{unknown: {motion_masks"),
+        ("broker.pem", "../outside"),
+        ("10.2.1.1", "8.8.8.8"),
+        ("events:", "commands:"),
+        ("0123456789abcdef", "short"),
+    ] {
+        assert!(
+            CorvetteConfig::from_yaml_str(&COMPAT.replace(old, new)).is_err(),
+            "{new}"
+        );
+    }
+    let conflict = format!(
+        "{COMPAT}mqtt_privacy:{}",
+        COMPAT
+            .split_once("frigate_mqtt:")
+            .expect("split")
+            .1
+            .replace("motion_masks: [tree], events: true", "key: opaque")
+    );
+    assert!(CorvetteConfig::from_yaml_str(&conflict).is_err());
+    let cfg = CorvetteConfig::from_yaml_str(COMPAT).expect("valid grant");
+    for text in [
+        format!("{cfg:?}"),
+        serde_json::to_string(&cfg).expect("json"),
+    ] {
+        assert!(text.contains("frigate_mqtt"));
+        assert!(!text.contains("controller_test") && !text.contains("0123456789abcdef"));
+    }
+}
+
+// @REQ-MOT-002 @REQ-INT-001
+#[test]
+fn one_subscribe_packet_has_a_global_grant_limit() {
+    let mut cameras = String::new();
+    let mut bindings = String::new();
+    for n in 1..=65 {
+        cameras.push_str(&format!("  c{n}:\n    decode: true\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [detect]}}]\n    masks: {{{TREE}}}\n"));
+        bindings.push_str(&format!("    c{n}: {{motion_masks: [tree]}}\n"));
+        if n >= 64 {
+            let broker = COMPAT
+                .split_once("frigate_mqtt:")
+                .expect("broker")
+                .1
+                .split_once("bindings:")
+                .expect("bindings")
+                .0;
+            let yaml = format!("cameras:\n{cameras}frigate_mqtt:{broker}bindings:\n{bindings}");
+            assert_eq!(CorvetteConfig::from_yaml_str(&yaml).is_ok(), n == 64);
+            if n == 64 {
+                let extra = yaml
+                    .replace(
+                        "masks: {tree:",
+                        "masks: {second: {points: [[0,0],[1,0],[1,1]]}, tree:",
+                    )
+                    .replacen("[tree]", "[tree, second]", 1);
+                assert!(CorvetteConfig::from_yaml_str(&extra).is_err());
+            }
+        }
+    }
+}

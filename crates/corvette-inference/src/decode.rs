@@ -46,7 +46,7 @@ impl<'a> Decoder<'a> {
         }
         for label in &mut labels {
             *label = label.trim();
-            if !matches!(label.len(), 1..=128) || label.contains(char::is_control) {
+            if !corvette_tracking::valid_class_name(label) {
                 return Err("invalid class name");
             }
         }
