@@ -382,3 +382,109 @@ fn speed_accounts_for_perspective_depth() {
         .expect("speed");
     assert!((speed - 11.52).abs() < 1e-8);
 }
+
+fn session() -> corvette_tracking::Lifecycle {
+    corvette_tracking::Lifecycle::new(corvette_domain::CameraId::new("door").expect("camera"), 10)
+        .expect("session")
+}
+
+// @REQ-TRK-004
+#[test]
+fn only_confirmed_tracks_emit_and_stationary_is_a_pulse() {
+    use corvette_domain::Transition::*;
+    let mut life = session();
+    let mut t = configured(r#"{"yard":{"points":[[0,0],[1,0],[1,1],[0,1]]}}"#, PARK);
+    for (pts, score) in [(1, 0.3), (2, 0.9)] {
+        assert!(life.tick(&mut t, pts, &[person(0., score)]).is_empty());
+    }
+    let first = life.tick(&mut t, 3, &[person(0., 0.8)]);
+    assert_eq!(first.len(), 2);
+    assert_eq!(first[0].transition, Visible);
+    assert_eq!(
+        first[1].transition,
+        EnteredZone {
+            zone: "yard".into()
+        }
+    );
+    assert_eq!(first[0].score, 0.8);
+    assert!(life.tick(&mut t, 4, &[person(0., 1.)]).is_empty());
+    let parked = life.tick(&mut t, 5, &[person(0., 1.)]);
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].transition, Stationary);
+    assert_eq!(parked[0].time_us, 15);
+    assert_eq!(parked[0].id, first[0].id);
+    assert!(life.tick(&mut t, 6, &[]).is_empty());
+    let end = life.finish(99);
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0].transition, Gone);
+    assert_eq!(end[0].time_us, 99);
+    assert_eq!(end[0].score, 0.9);
+}
+
+// @REQ-TRK-004
+#[test]
+fn enrichment_follows_the_right_object_and_rejects_late_or_repeated_labels() {
+    use corvette_domain::Transition::*;
+    let mut life = session();
+    let mut t = tracker(2);
+    let a = person(0., 1.);
+    let car = Detection {
+        class_id: 1,
+        label: "blue car",
+        confidence: 0.8,
+        ..a
+    };
+    let first = life.tick(&mut t, 0, &[a, car]);
+    let id = &first[1].id;
+    assert_ne!(first[0].id, *id);
+    assert_eq!(first[1].label, "blue car");
+    for invalid in ["", "\n", &"x".repeat(129)] {
+        assert!(life.attribute(id, 20, invalid).is_none());
+    }
+    for name in ["one", "two"] {
+        let e = life.attribute(id, 20, name).expect("change");
+        assert_eq!(
+            e.transition,
+            Attribute {
+                sub_label: name.into()
+            }
+        );
+        assert_eq!(e.id, *id);
+        assert_eq!(e.score, 0.8);
+        assert!(life.attribute(id, 21, name).is_none());
+    }
+    for pts in 12..14 {
+        assert!(life.tick(&mut t, pts, &[a]).is_empty());
+    }
+    let replacement = life.tick(&mut t, 14, &[a, person(0.75, 1.)]);
+    assert_eq!(replacement.len(), 2);
+    assert_eq!(replacement[0].transition, Gone);
+    assert_eq!(replacement[0].id, *id);
+    assert_eq!(replacement[1].transition, Visible);
+    assert_ne!(replacement[1].id, *id);
+    assert!(life.attribute(id, 25, "late").is_none());
+    let mut restarted = session();
+    let fresh = restarted.tick(&mut tracker(2), 0, &[a, car]);
+    assert_ne!(fresh[1].id, *id);
+    assert!(restarted.attribute(id, 26, "old").is_none());
+}
+
+// @REQ-TRK-004
+#[test]
+fn no_orphan_events_for_tentative_or_malformed_detections() {
+    for row in [
+        person(0., 0.1),
+        Detection {
+            label: "bad\0",
+            ..person(0., 1.)
+        },
+    ] {
+        let mut life = session();
+        let mut t = tracker(2);
+        assert!(life.tick(&mut t, 0, &[row]).is_empty());
+        for pts in 1..=3 {
+            assert!(life.tick(&mut t, pts, &[]).is_empty());
+        }
+        assert!(life.finish(15).is_empty());
+    }
+}

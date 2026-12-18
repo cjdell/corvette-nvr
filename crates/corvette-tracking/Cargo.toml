@@ -9,6 +9,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 corvette-domain.workspace = true
 fearless_simd.workspace = true
 schemars.workspace = true

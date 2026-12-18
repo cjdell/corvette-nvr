@@ -434,6 +434,16 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   object transitions and MQTT/WS delivery. No standalone pilot build for
   the manual API; validate with the integrated event milestone.
 
+- [PR 24b / #160](https://github.com/luizbon/corvette-nvr/pull/160) tracks
+  the object timeline in #60 (REQ-TRK-004): [confirmed transitions and late
+  enrichment](../crates/corvette-tracking/tests/tracks.rs), [atomic SQLite
+  batches, ordering across reopen and per-camera bounds](../crates/corvette-storage/tests/timeline.rs)
+  and [offline INT8 marker to journal](../bins/corvette-nvr/tests/model_check.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/160/checks) and merge record.
+  Keep #60 open for privacy-aware MQTT/WS delivery and live model dispatch.
+  No release for this library step; `serve` still does not run a detector.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.
