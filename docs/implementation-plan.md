@@ -472,6 +472,15 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   No release for decoder-only support. Trained graph loading, live dispatch
   and validation on the pilot remain outstanding.
 
+- [PR 24f / #164](https://github.com/luizbon/corvette-nvr/pull/164) tracks
+  follow-up #53 (REQ-DET-003) and partial #54 (REQ-DET-004): [pinned CPU
+  graph, LiteRT comparison, labels and substitution tests](../crates/corvette-inference/tests/mobilenet.rs)
+  and [malformed predictor recovery](../crates/corvette-inference/src/legacy/mobilenet.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/164/checks) and merge status.
+  No field release for an offline backend. Camera cropping for this unsigned
+  input, live dispatch (#60) and old-host validation remain outstanding.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

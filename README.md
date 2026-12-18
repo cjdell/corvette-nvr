@@ -258,6 +258,20 @@ numeric samples. To reproduce them offline with `ai-edge-litert` 2.5.0:
    detections 0, 1 and 4 after clipping and swapping YXYX to XYXY. Test
    duplicate suppression separately; the reference uses IoU 1.0.
 
+#### Trained MobileNet check (Unix)
+
+`cargo test --locked -p corvette-inference --test mobilenet` runs a
+[public image and pinned Coral export](crates/corvette-inference/fixtures/coral/README.md)
+offline through `legacy::MobileNet`. Pass exactly one 300×300 RGB image as
+interleaved `u8` samples, not the signed marker input. Tract runs the learned
+layers. Corvette dequantizes each predictor separately and applies sigmoid
+before passing all 1,917 rows to `SsdAnchors`. This skips the original
+concatenation requantization and custom postprocessing. At score and IoU
+thresholds of 0.5, the test requires the same person and tie as LiteRT after
+suppression, with absolute differences below 0.02 in confidence and 0.015
+per normalized edge. This is a single-image regression, not a camera accuracy
+or performance benchmark. Neither `model-check` nor `serve` selects this model.
+
 #### Offline INT8 check (Unix)
 
 `corvette-nvr model-check <directory>` opens only

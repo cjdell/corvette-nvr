@@ -9,6 +9,9 @@ use tract_tflite::prelude::*;
 use super::model::{Head, check_head, read, validate_rgb};
 pub use super::{Model, ModelError};
 
+mod mobilenet;
+pub use mobilenet::MobileNet;
+
 pub const MARKER: Model<'static> = Model {
     file: "marker.tflite",
     sha256: "ecd676adfb35109f3f999336b0cbf453ab50ebed8460def0577f6edf804530d7",
@@ -18,9 +21,7 @@ pub const MARKER: Model<'static> = Model {
 pub struct Legacy<'a> {
     input: Vec<i8>,
     table: UnitRgb,
-    plan: Arc<TypedRunnableModel>,
-    shape: [usize; 4],
-    input_type: DatumType,
+    cpu: CpuPlan,
     head: Head<'a>,
 }
 
@@ -61,43 +62,21 @@ fn signed(dt: DatumType) -> Result<DatumType, ModelError> {
 impl<'a> Legacy<'a> {
     /// Load a pinned, single-image model with a channel-first CXCYWH + score head.
     pub fn load(root: &Path, model: Model<'a>) -> Result<Self, ModelError> {
-        let bytes = read(root, &model)?;
-        let format = tract_tflite::tflite();
-        let proto = format
-            .proto_model_for_read(&mut bytes.as_slice())
-            .map_err(|_| ModelError::Graph)?;
-        let shape = input_shape(proto.root())?;
-        let graph = format
-            .model_for_proto_model(&proto)
-            .map_err(|_| ModelError::Graph)?;
-        let input_type = signed(
-            graph
-                .input_fact(0)
-                .map_err(|_| ModelError::Shape)?
-                .datum_type,
-        )?;
-        let rows = output_rows(&graph, model.labels.len())?;
-        let head = Head::new(shape, model.labels, rows)?;
-        let plan = graph
-            .into_optimized()
-            .and_then(|g| g.into_runnable())
-            .map_err(|_| ModelError::Graph)?;
+        let graph = CpuGraph::load(root, &model)?;
+        let input_type = signed(graph.input_type)?;
+        let rows = output_rows(&graph.model, model.labels.len())?;
+        let head = Head::new(graph.shape, model.labels, rows)?;
         Ok(Self {
             input: Vec::new(),
             table: UnitRgb::quantized(input_type.zp_scale()),
-            plan,
-            shape,
-            input_type,
+            cpu: graph.compile()?,
             head,
         })
     }
 
     /// Caller supplies the model's quantized RGB samples, row-major NHWC.
     pub fn infer(&mut self, rgb: &[i8]) -> Result<&[Detection<'a>], ModelError> {
-        if rgb.len() != self.shape.iter().product::<usize>() {
-            return Err(ModelError::Length);
-        }
-        self.decode_result(self.execute(rgb))
+        self.decode_result(self.cpu.run(rgb))
     }
 
     /// Run a limited-range BT.601 crop on a model trained for RGB in [0,1].
@@ -108,9 +87,9 @@ impl<'a> Legacy<'a> {
         region: Rect,
         masks: &Masks,
     ) -> Result<impl Iterator<Item = Detection<'a>>, ModelError> {
-        let [_, h, w, _] = self.shape;
+        let [_, h, w, _] = self.cpu.shape;
         let crop = frame.prepare(region, (w, h), &self.table, &mut self.input)?;
-        let rows = self.decode_result(self.execute(&self.input))?;
+        let rows = self.decode_result(self.cpu.run(&self.input))?;
         Ok(rows.iter().copied().filter_map(move |mut row| {
             row.bbox = crop.project(row.bbox)?;
             (!masks.rejects(row.label, row.bbox)).then_some(row)
@@ -119,27 +98,89 @@ impl<'a> Legacy<'a> {
 
     fn decode_result(
         &mut self,
-        result: TractResult<Tensor>,
+        result: Result<TVec<TValue>, ModelError>,
     ) -> Result<&[Detection<'a>], ModelError> {
-        let result = result.map_err(|_| ModelError::Run)?;
-        let data = result
-            .try_as_plain_ram()
-            .and_then(|v| v.as_slice::<f32>())
-            .map_err(|_| ModelError::Run)?;
-        self.head.decode(data)
-    }
-
-    fn execute(&self, rgb: &[i8]) -> TractResult<Tensor> {
-        let mut input = Tensor::zero_dt(self.input_type, &self.shape)?;
-        input
-            .try_as_plain_ram_mut()?
-            .as_slice_mut::<i8>()?
-            .copy_from_slice(rgb);
-        let outputs = self.plan.run(tvec!(input.into()))?;
+        let outputs = result?;
         let [output] = outputs.as_slice() else {
-            tract_tflite::internal::bail!("expected single output")
+            return Err(ModelError::Output);
         };
-        Ok(output.cast_to::<f32>()?.into_owned())
+        let result = output.cast_to::<f32>().map_err(|_| ModelError::Run)?;
+        self.head.decode(float_slice(&result)?)
+    }
+}
+
+fn float_slice(tensor: &Tensor) -> Result<&[f32], ModelError> {
+    tensor
+        .try_as_plain_ram()
+        .and_then(|v| v.as_slice::<f32>())
+        .map_err(|_| ModelError::Run)
+}
+
+struct CpuGraph {
+    proto: tract_tflite::internal::TfliteProtoModel,
+    model: TypedModel,
+    shape: [usize; 4],
+    input_type: DatumType,
+}
+
+impl CpuGraph {
+    fn load(root: &Path, spec: &Model<'_>) -> Result<Self, ModelError> {
+        let bytes = read(root, spec)?;
+        let format = tract_tflite::tflite();
+        let proto = format
+            .proto_model_for_read(&mut bytes.as_slice())
+            .map_err(|_| ModelError::Graph)?;
+        let shape = input_shape(proto.root())?;
+        let model = format
+            .model_for_proto_model(&proto)
+            .map_err(|_| ModelError::Graph)?;
+        let input_type = model
+            .input_fact(0)
+            .map_err(|_| ModelError::Shape)?
+            .datum_type;
+        Ok(Self {
+            proto,
+            model,
+            shape,
+            input_type,
+        })
+    }
+    fn compile(self) -> Result<CpuPlan, ModelError> {
+        let plan = self
+            .model
+            .into_optimized()
+            .and_then(|g| g.into_runnable())
+            .map_err(|_| ModelError::Graph)?;
+        Ok(CpuPlan {
+            plan,
+            shape: self.shape,
+            input_type: self.input_type,
+        })
+    }
+}
+
+struct CpuPlan {
+    plan: Arc<TypedRunnableModel>,
+    shape: [usize; 4],
+    input_type: DatumType,
+}
+impl CpuPlan {
+    fn run<T: Datum + Copy>(&self, rgb: &[T]) -> Result<TVec<TValue>, ModelError> {
+        if rgb.len() != self.shape.iter().product::<usize>() {
+            return Err(ModelError::Length);
+        }
+        let mut input =
+            Tensor::zero_dt(self.input_type, &self.shape).map_err(|_| ModelError::Run)?;
+        input
+            .try_as_plain_ram_mut()
+            .and_then(|mut v| {
+                v.as_slice_mut::<T>()?.copy_from_slice(rgb);
+                Ok(())
+            })
+            .map_err(|_| ModelError::Run)?;
+        self.plan
+            .run(tvec!(input.into()))
+            .map_err(|_| ModelError::Run)
     }
 }
 
