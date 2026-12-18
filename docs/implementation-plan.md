@@ -481,6 +481,16 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   No field release for an offline backend. Camera cropping for this unsigned
   input, live dispatch (#60) and old-host validation remain outstanding.
 
+- [PR 24g / #165](https://github.com/luizbon/corvette-nvr/pull/165) tracks
+  partial #51 (REQ-DET-001), #54 (REQ-DET-004), #47 (REQ-MOT-002), #60
+  (REQ-TRK-004), #37 (REQ-ING-003) and follow-up #53 (REQ-DET-003).
+  [Unsigned samples and padding](../crates/corvette-inference/src/crop.rs);
+  [loopback RTSP to MobileNet, projected masks and tracking](../crates/corvette-storage/tests/rtsp_recording.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/165/checks) and merge status.
+  No release for this library path. Bounded live dispatch, MQTT propagation
+  and old-host validation of the trained model remain outstanding.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

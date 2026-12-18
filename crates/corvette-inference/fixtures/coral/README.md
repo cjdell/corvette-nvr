@@ -17,3 +17,20 @@ Expected SHA-256: `138a58d0bf37fa48f86669c0978f8b60fdd465942bbd17faf9ff750f75a1c
 The original graph and the modified graph are **not** interchangeable.
 See [reference procedure](../../../../README.md#raw-ssd-outputs) for the
 original graph. The Rust tests need neither Python nor a download.
+
+### Loopback RTSP fixture
+
+The [H.264 slice](../../../corvette-storage/tests/support/hopper.idr.b64)
+contains only the public `hopper.rgb` portrait above, offset on a black frame.
+To reproduce from this directory (fixture generation only):
+
+```sh
+ffmpeg -f rawvideo -pix_fmt rgb24 -s 300x300 -framerate 2 -i hopper.rgb \
+  -vf 'format=yuv420p,pad=640:400:324:50:black' -frames:v 1 -c:v libx264 \
+  -profile:v baseline -threads 1 -qp 18 -f h264 photo.h264
+```
+
+Split on Annex B start codes, omit the SEI and base64-encode each remaining
+NAL without its start code or line breaks. Use the SPS and PPS in the test's
+`sprop-parameter-sets` and the IDR in `hopper.idr.b64`. Encoder versions may
+differ; keep the three NALs together. No FFmpeg dependency at test time.

@@ -272,6 +272,13 @@ suppression, with absolute differences below 0.02 in confidence and 0.015
 per normalized edge. This is a single-image regression, not a camera accuracy
 or performance benchmark. Neither `model-check` nor `serve` selects this model.
 
+`cargo test --locked -p corvette-storage --test rtsp_recording rtsp_mobilenet`
+sends the same public portrait over loopback RTSP. `MobileNet::detect` takes
+an inclusive region of a limited-range BT.601 I420 frame, samples unsigned RGB,
+then projects boxes into full-frame coordinates before applying label masks.
+The test checks that the renamed tie is masked and the person reaches tracking
+as `visitor`. It does not connect to a real camera.
+
 #### Offline INT8 check (Unix)
 
 `corvette-nvr model-check <directory>` opens only

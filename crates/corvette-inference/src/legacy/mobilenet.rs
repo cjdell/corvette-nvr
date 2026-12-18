@@ -1,7 +1,8 @@
 //! Coral SSD MobileNet v1 COCO. Each predictor uses a different affine
 //! quantization. Combine them only after dequantizing, never as raw bytes.
-use super::{CpuGraph, CpuPlan, Model, ModelError, float_slice};
-use crate::{Decoder, Detection, DetectorBackend, Output};
+use super::{CpuGraph, CpuPlan, Model, ModelError, RgbTable, float_slice};
+use crate::{Decoder, Detection, DetectorBackend, I420, Output};
+use corvette_tracking::{Masks, Rect};
 use std::path::Path;
 use tract_tflite::prelude::*;
 
@@ -12,6 +13,8 @@ const SIDE: usize = 300;
 
 pub struct MobileNet<'a> {
     cpu: CpuPlan,
+    input: Vec<u8>,
+    table: RgbTable<u8>,
     decoder: Decoder<'a>,
     anchors: Vec<[f32; 4]>,
     offsets: Vec<f32>,
@@ -38,11 +41,27 @@ impl<'a> MobileNet<'a> {
         let anchors = anchors(graph.proto.root()).ok_or(ModelError::Output)?;
         Ok(Self {
             cpu: graph.compile()?,
+            input: Vec::new(),
+            table: RgbTable::bytes(),
             decoder,
             anchors,
             offsets: Vec::with_capacity(ROWS * 4),
             scores: Vec::with_capacity(ROWS * STRIDE),
         })
+    }
+
+    /// Sample an inclusive camera region as unsigned RGB and return only
+    /// unmasked detections in normalized full-frame coordinates.
+    pub fn detect(
+        &mut self,
+        frame: &I420<'_>,
+        region: Rect,
+        masks: &Masks,
+    ) -> Result<impl Iterator<Item = Detection<'a>>, ModelError> {
+        let (crop, outputs) = self
+            .cpu
+            .run_crop(frame, region, &self.table, &mut self.input)?;
+        Ok(crop.filtered(self.decode(&outputs)?, masks))
     }
 
     fn decode(&mut self, outputs: &[TValue]) -> Result<&[Detection<'a>], ModelError> {

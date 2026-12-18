@@ -52,7 +52,7 @@ async fn receive_with_gap(
     let stats = run_video_session(
         session,
         StreamRole::Record,
-        1024,
+        64 * 1024,
         bus,
         &CancellationToken::new(),
     )
@@ -412,6 +412,20 @@ async fn lost_rtp_packet_without_format_change_starts_new_generation() {
     assert_eq!(next.pts_us, 2_000_000);
 }
 
+#[cfg(unix)]
+async fn color_picture(
+    camera: &str,
+    format: &str,
+    units: &'static [(u32, &'static str, bool)],
+) -> corvette_media::decode::Picture {
+    let bus = PacketBus::new(CameraId::new(camera).expect("camera"));
+    let packets = receive_format(&bus, format.into(), units).await;
+    corvette_media::decode::CpuDecoder::default()
+        .push_picture(&packets[0])
+        .expect("decode")
+        .expect("frame")
+}
+
 // Synthetic limited-range 32x32 I420 (libx264 baseline QP 1). A 4x4 red
 // square (81,90,240) at (20,12) on black (16,128,128), no external tools.
 // @REQ-ING-003 @REQ-DET-001 @REQ-DET-003 @REQ-MOT-002 @REQ-TRK-004
@@ -430,12 +444,7 @@ async fn rtsp_color_crop_reaches_tracking_in_camera_coordinates() {
         "ZYiEa///D0UAAVef//4YLfFAAEx6EAAIDQABgFjYQAAhJgACDuAAIHQAJYAgAQDBRUqB0XNxtq/AEAACAEAAIF4ACwOCwEAEkEk21eu1wA==",
         true,
     )];
-    let bus = PacketBus::new(CameraId::new("marker_cam").expect("camera"));
-    let packets = receive_format(&bus, FORMAT.into(), UNITS).await;
-    let picture = corvette_media::decode::CpuDecoder::default()
-        .push_picture(&packets[0])
-        .expect("decode")
-        .expect("frame");
+    let picture = color_picture("marker_cam", FORMAT, UNITS).await;
     let f = picture.luma;
     let [u, v] = picture.chroma.expect("color");
     let frame = I420::from_planes((f.stride, f.height), [&f.y, &u, &v]).expect("planes");
@@ -472,4 +481,68 @@ async fn rtsp_color_crop_reaches_tracking_in_camera_coordinates() {
     )
     .expect("mask");
     assert_eq!(model.detect(&frame, crop, &masks).expect("crop").count(), 0);
+}
+
+// @REQ-ING-003 @REQ-DET-001 @REQ-DET-003 @REQ-DET-004 @REQ-MOT-002 @REQ-TRK-004
+#[cfg(unix)]
+#[tokio::test]
+async fn rtsp_mobilenet_crop_projects_before_label_masks_and_tracking() {
+    use corvette_domain::Transition;
+    use corvette_inference::{I420, ModelError, legacy::MobileNet, regions};
+    use corvette_tracking::{Filter, Lifecycle, Masks, Rect, Tracker};
+    const FORMAT: &str = "H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z0LAFtkAoDOhAAADAAEAAAMABA8WLkg=,aMuAjLI=";
+    const UNITS: &[(u32, &str, bool)] = &[(0, include_str!("support/hopper.idr.b64"), true)];
+    let picture = color_picture("portrait", FORMAT, UNITS).await;
+    let f = picture.luma;
+    let [u, v] = picture.chroma.expect("color");
+    let size = (f.stride, f.height);
+    assert_eq!(size, (640, 400));
+    let frame = I420::from_planes(size, [&f.y, &u, &v]).expect("planes");
+    let mut model = MobileNet::load(
+        std::path::Path::new("../corvette-inference/fixtures/coral"),
+        &[(0, "visitor"), (31, "necktie")],
+    )
+    .expect("trained graph");
+    let motion = Rect {
+        left: 344,
+        top: 50,
+        right: 603,
+        bottom: 349,
+    };
+    let crops = regions(size, (300, 300), &[motion], &[]);
+    let [crop]: [Rect; 1] = crops.try_into().expect("one padded crop");
+    assert_eq!((crop.left, crop.right), (324, 623));
+    let masks = Masks::default();
+    assert!(matches!(
+        model.detect(&frame, Rect { right: 640, ..crop }, &masks),
+        Err(ModelError::Shape)
+    ));
+    let rows: Vec<_> = model.detect(&frame, crop, &masks).expect("crop").collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].label, rows[1].label), ("visitor", "necktie"));
+    for (actual, expected) in rows[0]
+        .bbox
+        .edges()
+        .into_iter()
+        .zip([0.50625, 0.135, 0.975, 0.865])
+    {
+        assert!((actual - expected).abs() < 0.03, "{rows:?}");
+    }
+    // Both centers are near x=.74 in the camera but x=.50 in the crop.
+    let masks = serde_json::from_str(
+        r#"{"bay":{"object_label":"necktie","points":[[0.68,0],[0.82,0],[0.82,1],[0.68,1]]}}"#,
+    )
+    .expect("mask");
+    let kept: Vec<_> = model
+        .detect(&frame, crop, &masks)
+        .expect("masked")
+        .collect();
+    assert_eq!(kept, rows[..1]);
+    let mut tracker =
+        Tracker::new(2, 1, Filter::new(0.0..=1., 0.1..=2., 0.5).expect("filter")).expect("tracker");
+    let mut lifecycle = Lifecycle::new(f.camera_id, f.start_unix_us).expect("lifecycle");
+    let events = lifecycle.tick(&mut tracker, f.pts_us, &kept);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].transition, Transition::Visible);
+    assert_eq!(events[0].label, "visitor");
 }

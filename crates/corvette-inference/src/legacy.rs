@@ -1,7 +1,10 @@
 //! CPU-only INT8 TFLite. Only reviewed model digests are trusted; tract is not
 //! a sandbox for user-supplied graphs. No network or camera access here.
 #![deny(unsafe_code)]
-use super::{Detection, I420, crop::UnitRgb};
+use super::{
+    Detection, I420,
+    crop::{Crop, RgbTable},
+};
 use corvette_tracking::{Masks, Rect};
 use std::{path::Path, sync::Arc};
 use tract_tflite::prelude::*;
@@ -20,7 +23,7 @@ pub const MARKER: Model<'static> = Model {
 
 pub struct Legacy<'a> {
     input: Vec<i8>,
-    table: UnitRgb,
+    table: RgbTable<i8>,
     cpu: CpuPlan,
     head: Head<'a>,
 }
@@ -68,7 +71,7 @@ impl<'a> Legacy<'a> {
         let head = Head::new(graph.shape, model.labels, rows)?;
         Ok(Self {
             input: Vec::new(),
-            table: UnitRgb::quantized(input_type.zp_scale()),
+            table: RgbTable::quantized(input_type.zp_scale()),
             cpu: graph.compile()?,
             head,
         })
@@ -76,7 +79,7 @@ impl<'a> Legacy<'a> {
 
     /// Caller supplies the model's quantized RGB samples, row-major NHWC.
     pub fn infer(&mut self, rgb: &[i8]) -> Result<&[Detection<'a>], ModelError> {
-        self.decode_result(self.cpu.run(rgb))
+        self.decode_result(self.cpu.run(rgb)?)
     }
 
     /// Run a limited-range BT.601 crop on a model trained for RGB in [0,1].
@@ -87,20 +90,13 @@ impl<'a> Legacy<'a> {
         region: Rect,
         masks: &Masks,
     ) -> Result<impl Iterator<Item = Detection<'a>>, ModelError> {
-        let [_, h, w, _] = self.cpu.shape;
-        let crop = frame.prepare(region, (w, h), &self.table, &mut self.input)?;
-        let rows = self.decode_result(self.cpu.run(&self.input))?;
-        Ok(rows.iter().copied().filter_map(move |mut row| {
-            row.bbox = crop.project(row.bbox)?;
-            (!masks.rejects(row.label, row.bbox)).then_some(row)
-        }))
+        let (crop, outputs) = self
+            .cpu
+            .run_crop(frame, region, &self.table, &mut self.input)?;
+        Ok(crop.filtered(self.decode_result(outputs)?, masks))
     }
 
-    fn decode_result(
-        &mut self,
-        result: Result<TVec<TValue>, ModelError>,
-    ) -> Result<&[Detection<'a>], ModelError> {
-        let outputs = result?;
+    fn decode_result(&mut self, outputs: TVec<TValue>) -> Result<&[Detection<'a>], ModelError> {
         let [output] = outputs.as_slice() else {
             return Err(ModelError::Output);
         };
@@ -165,6 +161,18 @@ struct CpuPlan {
     input_type: DatumType,
 }
 impl CpuPlan {
+    fn run_crop<T: Datum + Copy>(
+        &self,
+        frame: &I420<'_>,
+        region: Rect,
+        table: &RgbTable<T>,
+        input: &mut Vec<T>,
+    ) -> Result<(Crop, TVec<TValue>), ModelError> {
+        let [_, h, w, _] = self.shape;
+        let crop = frame.prepare(region, (w, h), table, input)?;
+        Ok((crop, self.run(input)?))
+    }
+
     fn run<T: Datum + Copy>(&self, rgb: &[T]) -> Result<TVec<TValue>, ModelError> {
         if rgb.len() != self.shape.iter().product::<usize>() {
             return Err(ModelError::Length);
