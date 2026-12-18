@@ -1,7 +1,8 @@
 //! CPU-only INT8 TFLite. Only reviewed model digests are trusted; tract is not
 //! a sandbox for user-supplied graphs. No network or camera access here.
 #![deny(unsafe_code)]
-use super::Detection;
+use super::{Detection, I420, crop::UnitRgb};
+use corvette_tracking::{Masks, Rect};
 use std::{path::Path, sync::Arc};
 use tract_tflite::prelude::*;
 
@@ -15,6 +16,8 @@ pub const MARKER: Model<'static> = Model {
 };
 
 pub struct Legacy<'a> {
+    input: Vec<i8>,
+    table: UnitRgb,
     plan: Arc<TypedRunnableModel>,
     shape: [usize; 4],
     input_type: DatumType,
@@ -80,6 +83,8 @@ impl<'a> Legacy<'a> {
             .and_then(|g| g.into_runnable())
             .map_err(|_| ModelError::Graph)?;
         Ok(Self {
+            input: Vec::new(),
+            table: UnitRgb::quantized(input_type.zp_scale()),
             plan,
             shape,
             input_type,
@@ -92,7 +97,31 @@ impl<'a> Legacy<'a> {
         if rgb.len() != self.shape.iter().product::<usize>() {
             return Err(ModelError::Length);
         }
-        let result = self.execute(rgb).map_err(|_| ModelError::Run)?;
+        self.decode_result(self.execute(rgb))
+    }
+
+    /// Run a limited-range BT.601 crop on a model trained for RGB in [0,1].
+    /// Boxes leave this boundary in camera coordinates, never tensor coordinates.
+    pub fn detect(
+        &mut self,
+        frame: &I420<'_>,
+        region: Rect,
+        masks: &Masks,
+    ) -> Result<impl Iterator<Item = Detection<'a>>, ModelError> {
+        let [_, h, w, _] = self.shape;
+        let crop = frame.prepare(region, (w, h), &self.table, &mut self.input)?;
+        let rows = self.decode_result(self.execute(&self.input))?;
+        Ok(rows.iter().copied().filter_map(move |mut row| {
+            row.bbox = crop.project(row.bbox)?;
+            (!masks.rejects(row.label, row.bbox)).then_some(row)
+        }))
+    }
+
+    fn decode_result(
+        &mut self,
+        result: TractResult<Tensor>,
+    ) -> Result<&[Detection<'a>], ModelError> {
+        let result = result.map_err(|_| ModelError::Run)?;
         let data = result
             .try_as_plain_ram()
             .and_then(|v| v.as_slice::<f32>())

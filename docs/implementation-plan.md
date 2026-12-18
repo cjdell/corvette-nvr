@@ -454,6 +454,16 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   No field release until live dispatch (#60); #89 still needs native exports
   and full compatibility. No change to HA, the production broker or the pilot.
 
+- [PR 24d / #162](https://github.com/luizbon/corvette-nvr/pull/162) tracks
+  partial #51 (REQ-DET-001), #47 (REQ-MOT-002), #60 (REQ-TRK-004), #37
+  (REQ-ING-003) and follow-up #53 (REQ-DET-003). [Color planes and marker
+  lifecycle](../crates/corvette-storage/tests/rtsp_recording.rs), [checked
+  crops](../crates/corvette-inference/src/crop.rs) and [loss accounting](../bins/corvette-nvr/src/analysis.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/162/checks) and merge status.
+  No release: synthetic fixture only. Live dispatch with a reviewed model,
+  hardware decode and GPU batching remain separate work.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

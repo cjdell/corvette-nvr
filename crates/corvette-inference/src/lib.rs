@@ -3,6 +3,10 @@ mod decode;
 pub use decode::{Decoder, Detection, Output};
 mod batch;
 #[cfg(unix)]
+mod crop;
+#[cfg(unix)]
+pub use crop::I420;
+#[cfg(unix)]
 pub mod legacy;
 #[cfg(unix)]
 mod model;

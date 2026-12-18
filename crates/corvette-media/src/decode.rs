@@ -23,6 +23,18 @@ pub struct Luma {
     pub y: Vec<u8>,
 }
 
+/// The decoder's original owned planes. Only 8-bit 4:2:0 supplies U and V.
+/// Other supported luma formats remain usable for motion and replay.
+pub struct Picture {
+    pub luma: Luma,
+    pub chroma: Option<[Vec<u8>; 2]>,
+}
+struct Planes {
+    dimensions: VideoDimensions,
+    y: Vec<u8>,
+    chroma: Option<[Vec<u8>; 2]>,
+}
+
 #[derive(Default)]
 pub struct CpuDecoder(Option<Session>);
 struct Session {
@@ -43,6 +55,11 @@ impl CpuDecoder {
     /// Never retain references from failed or incomplete pictures. A new parameter
     /// object is also the discontinuity marker on an RTP gap or format change.
     pub fn push(&mut self, packet: &EncodedPacket) -> Result<Option<Luma>, MediaError> {
+        Ok(self.push_picture(packet)?.map(|p| p.luma))
+    }
+
+    /// Like `push`, but transfer the chroma planes to a colour consumer too.
+    pub fn push_picture(&mut self, packet: &EncodedPacket) -> Result<Option<Picture>, MediaError> {
         let previous = self.0.take();
         let video = packet.video.as_ref().ok_or_else(invalid)?;
         let mut session = match previous.filter(|s| Arc::ptr_eq(&s.video, video)) {
@@ -54,7 +71,11 @@ impl CpuDecoder {
             },
             None => return Ok(None),
         };
-        let (dimensions, y) = session
+        let Planes {
+            dimensions,
+            y,
+            chroma,
+        } = session
             .backend
             .picture(&packet.payload)
             .ok_or_else(invalid)?;
@@ -75,7 +96,10 @@ impl CpuDecoder {
             y,
         };
         self.0 = Some(session);
-        Ok(Some(frame))
+        Ok(Some(Picture {
+            luma: frame,
+            chroma,
+        }))
     }
 }
 
@@ -100,9 +124,9 @@ impl Backend {
         }
     }
 
-    fn picture(&mut self, payload: &[u8]) -> Option<(VideoDimensions, Vec<u8>)> {
+    fn picture(&mut self, payload: &[u8]) -> Option<Planes> {
         validate_units(payload)?;
-        let (w, h, y) = match self {
+        let (w, h, y, chroma) = match self {
             Self::Avc(d) => {
                 for unit in nal::parse_avcc(payload, 4) {
                     if matches!(
@@ -113,7 +137,9 @@ impl Backend {
                     }
                 }
                 let f = d.flush()?;
-                (f.width, f.height, f.y)
+                let chroma = matches!(f.chroma_format, rust_h264::decoder::ChromaFormat::Yuv420)
+                    .then_some([f.u, f.v]);
+                (f.width, f.height, f.y, chroma)
             }
             Self::Hevc(d) => {
                 for unit in rust_h265::parse_hvcc(payload, 4) {
@@ -123,10 +149,18 @@ impl Backend {
                 }
                 let f = d.flush()?;
                 let PixelData::U8(y) = f.y else { return None };
-                (f.width, f.height, y)
+                let chroma = match (f.chroma_format_idc, f.u, f.v) {
+                    (1, PixelData::U8(u), PixelData::U8(v)) => Some([u, v]),
+                    _ => None,
+                };
+                (f.width, f.height, y, chroma)
             }
         };
-        Some((VideoDimensions::new(w, h).ok()?, y))
+        Some(Planes {
+            dimensions: VideoDimensions::new(w, h).ok()?,
+            y,
+            chroma,
+        })
     }
 }
 
