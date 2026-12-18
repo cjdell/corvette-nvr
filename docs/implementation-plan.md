@@ -444,6 +444,16 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   Keep #60 open for privacy-aware MQTT/WS delivery and live model dispatch.
   No release for this library step; `serve` still does not run a detector.
 
+- [PR 24c / #161](https://github.com/luizbon/corvette-nvr/pull/161) tracks
+  #60 (REQ-TRK-004), partial #89 (REQ-INT-001) and follow-up #90 (REQ-INT-002):
+  commit before distribution, [scoped authenticated sockets](../bins/corvette-nvr/tests/serve/objects.rs),
+  [privacy and lag](../crates/corvette-api/src/ws.rs), [command-free export](../crates/corvette-config/tests/masks.rs)
+  and [TLS MQTT envelopes and queue isolation](../crates/corvette-api/src/mqtt/tests.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/161/checks) and merge status.
+  No field release until live dispatch (#60); #89 still needs native exports
+  and full compatibility. No change to HA, the production broker or the pilot.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

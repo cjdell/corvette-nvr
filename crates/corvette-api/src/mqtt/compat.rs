@@ -1,9 +1,10 @@
 //! Frigate compatibility only. Authorization of publishers belongs to the
 //! isolated broker ACL: MQTT does not convey a publisher's login to subscribers.
 use super::*;
-use corvette_tracking::{Detection, Detector};
+use crate::objects::Delivery;
+use corvette_domain::{DomainEvent, Transition};
+use corvette_tracking::Detector;
 use tokio::sync::{broadcast, watch};
-use tokio_util::sync::CancellationToken;
 
 type Overrides = BTreeMap<CameraId, bool>;
 struct Command {
@@ -31,7 +32,7 @@ impl Command {
 pub struct MqttCamera {
     camera: CameraId,
     state: watch::Receiver<Overrides>,
-    events: Option<broadcast::Sender<Event>>,
+    events: Option<broadcast::Sender<Delivery>>,
 }
 impl MqttCamera {
     pub(super) fn pending(&self) -> bool {
@@ -45,37 +46,35 @@ impl MqttCamera {
         }
     }
 
-    /// Best effort only. The caller supplies the admitted generation and the
-    /// resolved detection on first confirmation, not a raw model class number.
-    pub fn visible(&self, lease: &crate::Lease, id: &CameraId, detection: Detection<'_>) -> bool {
+    pub(crate) fn publish(&self, item: &Delivery) -> bool {
         let Some(events) = &self.events else {
             return false;
         };
-        if lease.revoked.is_cancelled() || !corvette_tracking::valid_class_name(detection.label) {
-            return false;
-        }
-        let body = serde_json::json!({"type":"new", "before":{}, "after":{
-            "camera":self.camera,"id":id,"label":detection.label,"score":detection.confidence
-        }});
-        events
-            .send(Event {
-                revoked: lease.revoked.clone(),
-                packet: Publish::new("frigate/events", QoS::AtMostOnce, body.to_string(), None),
-            })
-            .is_ok()
+        self.camera == item.event.camera
+            && !item.revoked.is_cancelled()
+            && events.send(item.clone()).is_ok()
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Event {
-    revoked: CancellationToken,
-    packet: Publish,
+pub(super) fn packet(event: &DomainEvent) -> Packet {
+    let kind = match event.transition {
+        Transition::Visible => "new",
+        Transition::Gone => "end",
+        _ => "update",
+    };
+    let body = serde_json::json!({"type":kind,"before":{},"after":event});
+    Packet::Publish(Publish::new(
+        "frigate/events",
+        QoS::AtMostOnce,
+        body.to_string(),
+        None,
+    ))
 }
 
 pub(super) struct Compat {
     cameras: BTreeMap<CameraId, MqttCamera>,
     commands: BTreeMap<String, Command>,
-    events: broadcast::Sender<Event>,
+    events: broadcast::Sender<Delivery>,
 }
 impl Compat {
     pub(super) fn new(config: &corvette_config::FrigateMqtt) -> Self {
@@ -116,7 +115,7 @@ impl Compat {
         self.commands.get(topic)?.receive(packet);
         Some(())
     }
-    pub(super) fn subscribe(&self) -> broadcast::Receiver<Event> {
+    pub(super) fn subscribe(&self) -> broadcast::Receiver<Delivery> {
         self.events.subscribe()
     }
 }
@@ -126,8 +125,8 @@ impl MqttSource {
     }
 }
 
-// A fresh receiver only after SUBACK. No backlog for the next connection.
-pub(super) async fn outgoing(receiver: &mut Option<broadcast::Receiver<Event>>) -> Packet {
+// A fresh receiver only after admission. No backlog for the next connection.
+pub(super) async fn outgoing(receiver: &mut Option<broadcast::Receiver<Delivery>>) -> Delivery {
     let Some(rx) = receiver else {
         return std::future::pending().await;
     };
@@ -137,7 +136,7 @@ pub(super) async fn outgoing(receiver: &mut Option<broadcast::Receiver<Event>>) 
         if let Ok(event) = rx.recv().await
             && !event.revoked.is_cancelled()
         {
-            return Packet::Publish(event.packet);
+            return event;
         }
     }
 }

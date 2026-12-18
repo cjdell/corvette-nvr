@@ -246,7 +246,10 @@ impl MqttSource {
             Some(compat) => compat.topics().collect(),
             None => self.bindings.keys().collect(),
         };
-        topics.first()?;
+        if topics.is_empty() {
+            self.compat.as_ref()?; // publish-only mode; never issue an empty SUBSCRIBE
+            return self.connect().await;
+        }
         let mut socket = self.connect().await?;
         let filters = topics.iter().copied().map(|topic| Filter {
             path: topic.clone(),
@@ -305,7 +308,8 @@ impl MqttSource {
                     self.dispatch(frame?.ok()?, &mut heartbeat, attempt)?;
                 }
                 event = compat::outgoing(&mut events) => {
-                    timeout_at(heartbeat.next, socket.send(event)).await.ok()?.ok()?;
+                    let send = socket.send(compat::packet(&event.event));
+                    event.revoked.run_until_cancelled(timeout_at(heartbeat.next,send)).await?.ok()?.ok()?;
                 }
             }
         }

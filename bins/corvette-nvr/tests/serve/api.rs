@@ -302,3 +302,6 @@ mod dashboard;
 
 #[path = "events.rs"]
 mod events;
+
+#[path = "objects.rs"]
+mod objects;

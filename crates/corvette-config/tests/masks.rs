@@ -177,7 +177,7 @@ fn compatibility_requires_explicit_confined_motion_grants() {
         ("[tree]", "[bay]"),
         ("[tree]", "[other]"),
         ("[tree]", "['+']"),
-        ("[tree]", "[]"),
+        ("[tree], events: true", "[], events: false"),
         ("decode: true", "decode: false"),
         ("{door: {motion_masks", "{unknown: {motion_masks"),
         ("broker.pem", "../outside"),
@@ -238,4 +238,16 @@ fn one_subscribe_packet_has_a_global_grant_limit() {
             }
         }
     }
+}
+
+// @REQ-INT-001
+#[test]
+fn event_only_export_needs_no_command_grant_but_empty_binding_is_denied() {
+    let yaml = COMPAT.replace("motion_masks: [tree], ", "");
+    let cfg = CorvetteConfig::from_yaml_str(&yaml).expect("publish only");
+    let mqtt = cfg.frigate_mqtt.expect("broker");
+    let binding = mqtt.bindings.values().next().expect("camera");
+    assert!(binding.events && binding.motion_masks.is_empty());
+    assert!(CorvetteConfig::from_yaml_str(&yaml.replace("events: true", "events: false")).is_err());
+    assert!(CorvetteConfig::from_yaml_str(&yaml.replace("decode: true", "decode: false")).is_err());
 }

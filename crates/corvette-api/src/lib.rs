@@ -7,6 +7,7 @@ mod home;
 pub use home::HomeAssistant;
 mod mqtt;
 pub use mqtt::{MqttCamera, MqttSource};
+mod objects;
 mod privacy;
 pub use privacy::{Lease, Privacy};
 mod rest;

@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 /// A fresh token per generation. Cancellation is irreversible, including after resume.
 #[derive(Clone)]
 pub struct Lease {
+    pub(crate) objects: Arc<crate::objects::Objects>,
     pub revoked: CancellationToken,
     _active: watch::Receiver<()>,
 }
@@ -37,6 +38,7 @@ struct State {
 }
 
 pub struct Privacy {
+    pub(crate) objects: Arc<crate::objects::Objects>,
     enabled: bool,
     configured: bool,
     marker: PathBuf,
@@ -95,6 +97,7 @@ impl Privacy {
         let marker = base.join(format!(".corvette-private-{id}"));
         let local = held(&marker)?;
         let gate = Arc::new(Self {
+            objects: Arc::new(crate::objects::Objects::new(id)),
             enabled,
             configured,
             marker,
@@ -131,6 +134,7 @@ impl Privacy {
             state.lease = (admission == Admission::Ready).then(|| {
                 state.generation += 1;
                 Lease {
+                    objects: self.objects.clone(),
                     revoked: CancellationToken::new(),
                     _active: self.active.subscribe(),
                 }
