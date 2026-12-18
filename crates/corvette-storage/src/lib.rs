@@ -11,6 +11,7 @@ use corvette_media::MediaError;
 use corvette_security::SecurityError;
 use thiserror::Error;
 
+pub use db::events;
 pub use db::{NewRecordingSegment, RecordingSegment, StorageDb};
 pub use pre_capture::GopRingBuffer;
 pub use recorder::{RecorderConfig, SegmentLimits, SegmentRecorder};

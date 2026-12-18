@@ -415,6 +415,13 @@ pub struct RecordDefaults {
     pub detections_days: u16,
 }
 
+impl RecordDefaults {
+    /// A continuous writer is required to retain historical event footage.
+    pub fn continuous(&self) -> bool {
+        self.enabled && self.continuous_days != 0
+    }
+}
+
 impl Default for RecordDefaults {
     fn default() -> Self {
         Self {

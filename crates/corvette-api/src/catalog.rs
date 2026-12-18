@@ -1,4 +1,5 @@
 //! One pre-filtered projection per identity. Never store raw configuration or URLs.
+pub(crate) mod events;
 use crate::{Lease, Privacy};
 use axum::http::StatusCode;
 use corvette_config::{EffectiveCameraConfig, HttpsConfig};
@@ -41,6 +42,7 @@ struct Camera {
     decode: Option<watch::Sender<DecodeStats>>,
     enabled: bool,
     record: bool,
+    event_days: Option<u16>,
     snapshots: bool,
     fps: u8,
     live: Feed,
@@ -154,6 +156,8 @@ impl Catalog {
                 decode: decode.clone(),
                 enabled: cam.enabled,
                 record: cam.record.enabled,
+                event_days: (cam.enabled && cam.record.continuous())
+                    .then_some(cam.record.alerts_days),
                 snapshots: cam.snapshots.enabled,
                 fps: cam.detect_fps,
                 live: live.clone(),

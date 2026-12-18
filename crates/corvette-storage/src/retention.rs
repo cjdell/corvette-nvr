@@ -65,7 +65,12 @@ pub fn reap_segments(
     now_unix_s: i64,
     current_free_bytes: u64,
 ) -> Result<ReapReport, StorageError> {
-    let segments = db.list_segments_for_camera(camera_id)?;
+    let _snapshot = db
+        .retention
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut segments = db.list_segments_for_camera(camera_id)?;
+    db.exclude_event_windows(camera_id, now_unix_s, &mut segments)?;
     let mut report = ReapReport::default();
     let mut delete_ids = Vec::new();
     let mut surviving = Vec::new();

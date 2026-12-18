@@ -1,6 +1,6 @@
 use super::*;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ const ORIGIN: &str = "https://localhost";
 const VIEWER: &str = "separate viewer password";
 
 type Ws = WebSocketStream<TlsStream<TcpStream>>;
-struct Rest(http2::SendRequest<Empty<Bytes>>);
+struct Rest(http2::SendRequest<Full<Bytes>>);
 impl Client {
     async fn rest(&self) -> Rest {
         let tls = connect_alpn(self.addr, &self.roots, &version::TLS13, b"h2").await;
@@ -74,7 +74,7 @@ impl Rest {
             .uri(format!("https://localhost{path}"))
             .header("cookie", cookie)
             .header("accept", mime)
-            .body(Empty::new())
+            .body(Full::default())
             .expect("request");
         let res = self.0.send_request(req).await.expect("response");
         assert_eq!(res.version(), hyper::Version::HTTP_2);
@@ -139,7 +139,7 @@ async fn verify_rest(rest: &mut Rest, cookie: &str) -> Value {
     let request = Request::get("https://localhost/api/version")
         .header("cookie", cookie)
         .header("accept", "text/plain")
-        .body(Empty::new())
+        .body(Full::default())
         .expect("plain version");
     let response = rest.0.send_request(request).await.expect("version");
     assert_eq!(
@@ -299,3 +299,6 @@ mod live;
 
 #[path = "dashboard.rs"]
 mod dashboard;
+
+#[path = "events.rs"]
+mod events;

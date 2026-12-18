@@ -1,7 +1,8 @@
 //! Batched SQLite WAL recording segment metadata store.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
+pub mod events;
 
 use corvette_domain::CameraId;
 use rusqlite::{Connection, params};
@@ -63,6 +64,8 @@ pub struct RecordingSegment {
 /// Thread-safe SQLite WAL metadata store (`synchronous = NORMAL`).
 pub struct StorageDb {
     conn: Mutex<Connection>,
+    // Serialize event creation with retention snapshots through unlink, not recorder writes.
+    pub(crate) retention: RwLock<()>,
 }
 
 impl StorageDb {
@@ -99,17 +102,22 @@ impl StorageDb {
              CREATE INDEX IF NOT EXISTS idx_segments_cam_time
                  ON recording_segments(camera_id, start_time_s);",
         )?;
+        conn.execute_batch(events::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            retention: RwLock::new(()),
         })
+    }
+
+    fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the active SQLite `journal_mode` (`"wal"` for file-backed DBs).
     pub fn journal_mode(&self) -> Result<String, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self.connection();
         let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
         Ok(mode.to_ascii_lowercase())
     }
@@ -130,10 +138,7 @@ impl StorageDb {
         if segments.is_empty() {
             return Ok(0);
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self.connection();
         let tx = conn.transaction()?;
         let mut inserted = 0usize;
         {
@@ -170,10 +175,7 @@ impl StorageDb {
 
     /// Recent timeline for the API. Keep paths and internal row IDs out of the result.
     pub fn recent_recordings(&self, camera: &CameraId) -> Result<Vec<(i64, i64)>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self.connection();
         let mut query = conn.prepare_cached(
             "SELECT start_time_s, end_time_s FROM recording_segments
              WHERE camera_id = ?1 ORDER BY start_time_s DESC, id DESC LIMIT 100",
@@ -187,10 +189,7 @@ impl StorageDb {
         &self,
         camera_id: &CameraId,
     ) -> Result<Vec<RecordingSegment>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let conn = self.connection();
         let mut stmt = conn.prepare_cached(
             "SELECT id, camera_id, relative_path, start_time_s, end_time_s,
                     motion_count, object_count, has_alert, has_detection,
@@ -255,10 +254,7 @@ impl StorageDb {
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conn = self.connection();
         let tx = conn.transaction()?;
         let mut deleted = 0usize;
         {
