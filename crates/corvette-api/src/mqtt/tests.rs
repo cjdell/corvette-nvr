@@ -1,6 +1,9 @@
 #![allow(clippy::expect_used)]
 use super::*;
+use crate::objects::Delivery;
+use corvette_domain::{DomainEvent, Transition};
 use corvette_media::StreamStatus::{PrivacyUnknown, Private};
+use corvette_storage::StorageDb;
 use rumqttc::v5::mqttbytes::v5::{ConnAck, SubAck};
 use serde_json::json;
 use tokio::{
@@ -176,6 +179,13 @@ async fn welcome(
     session_present: bool,
     topics: [&str; 2],
 ) -> Broker {
+    let mut peer = login(listener, tls, session_present).await;
+    if !session_present {
+        check_filters(&mut peer, topics).await;
+    }
+    peer
+}
+async fn login(listener: &TcpListener, tls: &TlsAcceptor, session_present: bool) -> Broker {
     let tcp = listener.accept().await.expect("accept").0;
     let mut peer = Framed::new(tls.accept(tcp).await.expect("TLS"), codec());
     let Some(Ok(Packet::Connect(c, None, Some(auth)))) = peer.next().await else {
@@ -191,9 +201,6 @@ async fn welcome(
     }))
     .await
     .expect("CONNACK");
-    if !session_present {
-        check_filters(&mut peer, topics).await;
-    }
     peer
 }
 async fn check_filters(peer: &mut Broker, topics: [&str; 2]) {
@@ -439,12 +446,19 @@ async fn advisory_visibility_never_controls_media_or_overrides_local_holds() {
 const TREE: &str = "frigate/door/motion_mask/tree/set";
 const YARD: &str = "frigate/yard/motion_mask/tree/set";
 fn control(listener: &TcpListener, cert: &str) -> MqttSource {
+    isolated(
+        listener,
+        cert,
+        json!({"door":{"motion_masks":["tree"],"events":true},"yard":{"motion_masks":["tree"]}}),
+    )
+}
+fn isolated(listener: &TcpListener, cert: &str, bindings: serde_json::Value) -> MqttSource {
     let base = tempfile::tempdir().expect("dir");
     std::fs::write(base.path().join("broker.pem"), cert).expect("ca");
     let config = serde_json::from_value(json!({
         "ip":"127.0.0.1","port":listener.local_addr().expect("addr").port(),"ca":"broker.pem",
         "username":"reader","password":"test-only-credential",
-        "bindings":{"door":{"motion_masks":["tree"],"events":true},"yard":{"motion_masks":["tree"]}}
+        "bindings":bindings
     }))
     .expect("broker");
     MqttSource::frigate(&config, base.path()).expect("client")
@@ -562,6 +576,20 @@ fn admission() -> crate::Lease {
         .expect("lease")
 }
 
+fn delivery(lease: &crate::Lease, name: &str, d: corvette_tracking::Detection<'_>) -> Delivery {
+    Delivery {
+        revoked: lease.revoked.clone(),
+        event: Arc::new(DomainEvent {
+            camera: id("door"),
+            id: id(name),
+            label: d.label.into(),
+            score: d.confidence,
+            time_us: 123,
+            transition: Transition::Visible,
+        }),
+    }
+}
+
 // @REQ-MOT-002 @REQ-INT-001 @REQ-DET-004
 #[tokio::test]
 async fn isolated_broker_requires_full_grant_and_forwards_the_resolved_label() {
@@ -572,7 +600,7 @@ async fn isolated_broker_requires_full_grant_and_forwards_the_resolved_label() {
     let yard = source.camera(&id("yard")).expect("other");
     let lease = admission();
     let detection = confirmed_detection();
-    let publish = |cam: &MqttCamera| cam.visible(&lease, &id("evt_7"), detection);
+    let publish = |cam: &MqttCamera| cam.publish(&delivery(&lease, "evt_7", detection));
     let grant = SubscribeReasonCode::Success(QoS::AtMostOnce);
     let exercise = async {
         for (code, value) in [
@@ -603,15 +631,9 @@ async fn isolated_broker_requires_full_grant_and_forwards_the_resolved_label() {
                 fresh.apply(&mut corvette_tracking::Detector::default());
                 assert!(!publish(&yard));
                 assert!(publish(&door));
-                let Some(Ok(Packet::Publish(packet))) = peer.next().await else {
-                    panic!("expected event")
-                };
-                assert_eq!(&packet.topic[..], b"frigate/events");
-                assert!(!packet.retain && !packet.dup);
-                assert_eq!(packet.qos, QoS::AtMostOnce);
                 assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&packet.payload).expect("JSON"),
-                    json!({"type":"new","before":{},"after":{"id":"evt_7","camera":"door","label":"delivery \"van\"","score":0.75}})
+                    received(&mut peer).await,
+                    json!({"type":"new","before":{},"after":{"id":"evt_7","camera":"door","label":"delivery \"van\"","score":0.75,"time_us":123,"type":"visible"}})
                 );
             };
             let mut attempt = 0;
@@ -632,34 +654,141 @@ async fn stalled_queue_drops_oldest_and_revoked_without_replaying_after_disconne
     let hold = admission();
     let live = admission();
     let mut d = decoded();
+    let db = StorageDb::open_in_memory().expect("db");
     let label = "a".repeat(129);
     for invalid in ["", "bad\nlabel", &label] {
         d.label = invalid;
-        assert!(!door.visible(&live, &id("invalid"), d));
+        assert!(
+            live.commit_objects(
+                &db,
+                std::slice::from_ref(delivery(&live, "invalid", d).event.as_ref()),
+                Some(&door)
+            )
+            .is_err()
+        );
     }
     d.label = &label[..128];
     for _ in 0..32 {
-        assert!(door.visible(&live, &id("stale"), d));
+        assert!(door.publish(&delivery(&live, "stale", d)));
     }
     for _ in 0..31 {
-        assert!(door.visible(&hold, &id("held"), d));
+        assert!(door.publish(&delivery(&hold, "held", d)));
     }
     hold.revoked.cancel();
-    assert!(!door.visible(&hold, &id("revoked"), d));
-    assert!(door.visible(&live, &id("latest"), d));
-    let Packet::Publish(p) = timeout(BUDGET, compat::outgoing(&mut receiver))
+    assert!(!door.publish(&delivery(&hold, "revoked", d)));
+    assert!(door.publish(&delivery(&live, "latest", d)));
+    let received = timeout(BUDGET, compat::outgoing(&mut receiver))
         .await
-        .expect("progress")
-    else {
+        .expect("progress");
+    let Packet::Publish(p) = compat::packet(&received.event) else {
         panic!("packet")
     };
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&p.payload).expect("event")["after"]["id"],
         "latest"
     );
-    assert!(door.visible(&live, &id("not_replayed"), d));
+    assert!(door.publish(&delivery(&live, "not_replayed", d)));
     drop(receiver);
-    assert!(!door.visible(&live, &id("offline"), d));
+    assert!(!door.publish(&delivery(&live, "offline", d)));
     let mut fresh = source.compat.as_ref().expect("mode").subscribe();
     assert!(fresh.try_recv().is_err());
+}
+
+async fn received(peer: &mut Broker) -> serde_json::Value {
+    let Some(Ok(Packet::Publish(packet))) = peer.next().await else {
+        panic!("expected event, no SUBSCRIBE")
+    };
+    assert_eq!(&packet.topic[..], b"frigate/events");
+    assert!(!packet.retain && !packet.dup);
+    assert_eq!(packet.qos, QoS::AtMostOnce);
+    serde_json::from_slice(&packet.payload).expect("payload")
+}
+
+// @REQ-TRK-004 @REQ-INT-001
+#[tokio::test]
+async fn publish_only_broker_gets_ordered_commits_without_any_subscribe() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let (tls, cert) = crate::test_tls("127.0.0.1");
+    let mut source = isolated(&listener, &cert, json!({"door":{"events":true}}));
+    let target = source.camera(&id("door")).expect("door");
+    let lease = admission();
+    let row = decoded();
+    let server = async {
+        let mut peer = login(&listener, &tls, false).await;
+        // A fresh receiver exists only after a clean CONNACK.
+        while !target.publish(&delivery(&lease, "ready", row)) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(received(&mut peer).await["after"]["id"], "ready");
+        let db = StorageDb::open_in_memory().expect("db");
+        let base = delivery(&lease, "tracked", row);
+        let batch = [
+            Transition::Visible,
+            Transition::EnteredZone { zone: "bay".into() },
+            Transition::Stationary,
+            Transition::Attribute {
+                sub_label: "parcel".into(),
+            },
+            Transition::Gone,
+        ]
+        .map(|transition| DomainEvent {
+            transition,
+            ..(*base.event).clone()
+        });
+        let bad = DomainEvent {
+            score: f32::NAN,
+            ..batch[0].clone()
+        };
+        assert!(
+            lease
+                .commit_objects(&db, &[batch[0].clone(), bad], Some(&target))
+                .is_err()
+        );
+        assert!(
+            db.timeline(&id("door"), &id("tracked"))
+                .expect("rollback")
+                .is_empty()
+        );
+        lease
+            .commit_objects(&db, &batch, Some(&target))
+            .expect("journal");
+        assert_eq!(
+            db.timeline(&id("door"), &id("tracked")).expect("read"),
+            batch
+        );
+        for (kind, event) in ["new", "update", "update", "update", "end"]
+            .into_iter()
+            .zip(batch)
+        {
+            assert_eq!(
+                received(&mut peer).await,
+                json!({"type":kind,"before":{},"after":event})
+            );
+        }
+    };
+    timeout(BUDGET, async {
+        let mut attempt = 0;
+        tokio::join!(server, source.run_once(&mut attempt));
+    })
+    .await
+    .expect("bounded");
+}
+
+// @REQ-TRK-004 @REQ-INT-001
+#[tokio::test]
+async fn mqtt_cannot_route_a_different_camera_through_an_exported_binding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let (_, cert) = crate::test_tls("127.0.0.1");
+    let source = control(&listener, &cert);
+    let mut rx = source.compat.as_ref().expect("mode").subscribe();
+    let lease = admission();
+    let mut other = delivery(&lease, "other", decoded());
+    Arc::make_mut(&mut other.event).camera = id("yard");
+    for name in ["door", "yard"] {
+        assert!(!source.camera(&id(name)).expect("grant").publish(&other));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
 }

@@ -181,6 +181,7 @@ pub type FrigateMqtt = Mqtt<FrigateBinding>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FrigateBinding {
+    #[serde(default)]
     pub motion_masks: std::collections::BTreeSet<CameraId>,
     #[serde(default)]
     pub events: bool,
@@ -220,7 +221,7 @@ impl<B> Mqtt<B> {
 impl FrigateBinding {
     fn permits(&self, camera: &CameraConfig) -> bool {
         camera.decode
-            && !self.motion_masks.is_empty()
+            && (self.events || !self.motion_masks.is_empty())
             && self
                 .motion_masks
                 .iter()

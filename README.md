@@ -209,8 +209,11 @@ Unix microseconds and the rolling score. `StorageDb::append_timeline` commits
 a batch atomically. `timeline(camera, id)` reads in commit order, even for
 identical timestamps. The journal retains the last 16,384 entries per camera
 (maximum 2 KiB JSON each), so older history can be partial. It does not pin
-recordings. The offline marker test exercises this path; no live detector,
-HTTP timeline route or automatic MQTT/WS object delivery is enabled by it.
+recordings. `Lease::commit_objects` is the single-writer entry point for
+persistence and optional [WebSocket](#websocket-subscriptions) and
+[isolated MQTT](#isolated-mask-controls) delivery. Run it in sample order
+on a blocking analysis worker, never on the ingest pump. `serve` still has
+no live detector or HTTP timeline route. Tests use offline or synthetic data.
 
 **Offline INT8 check (Unix).** `corvette-nvr model-check <directory>` opens only
 `marker.tflite` with its compiled SHA-256. From the workspace root:
@@ -477,7 +480,7 @@ upgrade closes the socket with code 1008 and reason `403 Forbidden`. Send a
 text frame to **replace** this socket's subscriptions, for example:
 
 ```json
-{"topic":"subscribe","payload":["stats","camera_activity","driveway/record/status","reviews"]}
+{"topic":"subscribe","payload":["stats","camera_activity","driveway/record/status","reviews","events"]}
 ```
 
 Use an empty array to unsubscribe. `{"topic":"onConnect","payload":""}`
@@ -487,6 +490,20 @@ snapshot and then changes. Reviews are future events only; there is no review
 producer in M1. The server closes malformed, duplicate, unknown or unauthorized
 subscriptions, lagging review consumers and revoked sessions. Limits: 32 sockets,
 4 KiB inbound messages, two seconds per write. No camera commands are accepted.
+
+`events` pushes future committed object transitions, **not** manual recording
+pins. Example decoded payload:
+
+```json
+{"camera":"driveway","id":"example_1","label":"car","time_us":1750000000000000,"score":0.75,"type":"entered_zone","zone":"gate"}
+```
+
+The socket subscribes only to granted cameras, in commit order per camera.
+Each camera has a 32-entry queue; lag closes the socket rather than silently
+skipping entries. Unsubscribing or reconnecting gives no replay. A privacy
+hold invalidates queued events for that generation, even after resume.
+A display-only visibility hint is not a hold. Neither transport can recall
+bytes already sent. The live analysis worker does not yet generate events.
 
 ## Local camera privacy
 
@@ -561,13 +578,20 @@ restarting RTSP, recording or analysis. They survive reconnects and decoder
 resets in memory; restarting Corvette restores YAML. Never use motion masks
 as privacy controls.
 
-`events: true` on a binding separately enables a **testable transport hook**
-for `frigate/events` (grant the NVR write only there). It includes camera ID,
-event ID, resolved label and confidence in a partial `new` payload. Only grant
-read access to clients allowed to see **all** exported cameras. At most 32
-pending events; old ones drop under load and none replay on reconnect. Live
-`serve` still runs motion only: it does not yet produce object events. This is
-not full Frigate event compatibility or the native HA integration.
+`events: true` separately enables non-retained QoS 0 publishing on
+`frigate/events`. For publish-only use `bindings: {door: {events: true}}`
+with a `decode: true` camera. No mask or command grants are needed; the NVR
+sends no SUBSCRIBE when all bindings are publish-only. Grant the NVR write
+only on that topic and restrict readers to clients allowed to see **all**
+exported cameras. When masks are also granted, delivery starts only after
+the broker acknowledges every requested subscription.
+
+The partial compatibility envelope uses `type: new` for `visible`, `end` for
+`gone` and `update` for other transitions. `before` is an empty object and
+`after` is the same object as the decoded WebSocket payload above, including
+`zone` for `entered_zone` and `sub_label` for `attribute`. At most 32 pending
+events across the broker connection; old ones drop under load. No replay on
+reconnect. This is not full Frigate compatibility or the native HA integration.
 
 ### MQTT-only privacy (preferred for the pilot)
 

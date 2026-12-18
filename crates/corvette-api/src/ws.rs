@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::Response,
 };
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -88,6 +89,7 @@ enum Command {
 }
 
 enum Source {
+    Events(crate::objects::Streams),
     Stats,
     Activity,
     Record(String),
@@ -112,6 +114,7 @@ fn subscribe(view: &Catalog, raw: &str) -> Option<Vec<Topic>> {
             return None;
         }
         let source = match name.as_str() {
+            "events" => Source::Events(view.objects()),
             "stats" => Source::Stats,
             "camera_activity" => Source::Activity,
             "reviews" => Source::Reviews(view.reviews()),
@@ -133,6 +136,7 @@ fn subscribe(view: &Catalog, raw: &str) -> Option<Vec<Topic>> {
 impl Topic {
     fn update(&mut self, view: &Catalog) -> Option<Message> {
         let payload = match &mut self.source {
+            Source::Events(_) => return None, // pushed independently of the stats timer
             Source::Reviews(events) => loop {
                 match events.try_recv() {
                     Ok((camera, event)) => {
@@ -154,10 +158,28 @@ impl Topic {
             }
             self.previous = Some(payload.clone());
         }
-        Some(Message::text(
-            json!({"topic":self.name,"payload":payload}).to_string(),
-        ))
+        Some(message(&self.name, payload))
     }
+}
+
+fn message(topic: &str, payload: String) -> Message {
+    Message::text(json!({"topic":topic,"payload":payload}).to_string())
+}
+
+async fn next_object(topics: &mut [Topic]) -> Option<crate::objects::Delivery> {
+    let Some(streams) = topics.iter_mut().find_map(|topic| match &mut topic.source {
+        Source::Events(streams) => Some(streams),
+        _ => None,
+    }) else {
+        return std::future::pending().await;
+    };
+    while let Some(next) = streams.next().await {
+        let item = next.ok()?; // close on lag rather than presenting an incomplete history
+        if !item.revoked.is_cancelled() {
+            return Some(item);
+        }
+    }
+    std::future::pending().await // no granted cameras
 }
 
 pub(crate) async fn write(socket: &mut WebSocket, message: Message) -> Option<()> {
@@ -167,6 +189,20 @@ pub(crate) async fn write(socket: &mut WebSocket, message: Message) -> Option<()
         .ok()
 }
 
+async fn send_object(
+    socket: &mut WebSocket,
+    session: &Session,
+    item: crate::objects::Delivery,
+) -> Option<()> {
+    if !session.valid().await {
+        return None;
+    }
+    let frame = message("events", serde_json::to_string(item.event.as_ref()).ok()?);
+    item.revoked
+        .run_until_cancelled(write(socket, frame))
+        .await?
+}
+
 async fn serve(socket: &mut WebSocket, view: &Catalog, session: &Session) -> Option<CloseFrame> {
     let mut topics = Vec::new();
     let mut tick = interval(Duration::from_secs(1));
@@ -174,6 +210,10 @@ async fn serve(socket: &mut WebSocket, view: &Catalog, session: &Session) -> Opt
     loop {
         tokio::select! {
             _ = tick.tick() => {},
+            event = next_object(&mut topics) => {
+                send_object(socket, session, event?).await?;
+                continue;
+            }
             inbound = socket.recv() => match inbound?.ok()? {
                 Message::Text(text) => {
                     let Some(replacement) = subscribe(view, &text) else {
@@ -368,6 +408,70 @@ mod tests {
                 .expect("map")
                 .len(),
             2
+        );
+    }
+    // @REQ-TRK-004 @REQ-ING-006 @REQ-INT-002
+    #[tokio::test]
+    async fn object_stream_rejects_cross_camera_batches_drops_revoked_and_closes_on_lag() {
+        use corvette_domain::{DomainEvent, Transition};
+        use futures_util::FutureExt;
+        let root = tempfile::tempdir().expect("root");
+        let door = CameraId::new("door").expect("id");
+        let yard = CameraId::new("yard").expect("id");
+        let config = restricted();
+        let https = config.https.as_ref().expect("https");
+        let cam = config.effective_camera_state(&door).expect("cam");
+        let mut view = Catalog::default();
+        let gate = |id| crate::Privacy::load(root.path(), id, true, false).expect("gate");
+        assert!(view.register(https, &cam, gate(&yard)).is_none());
+        let gate = gate(&door);
+        view.register(https, &cam, gate.clone()).expect("feed");
+        let mut topics =
+            subscribe(&view, r#"{"topic":"subscribe","payload":["events"]}"#).expect("topic");
+        let db = corvette_storage::StorageDb::open_in_memory().expect("db");
+        let lease = gate.acquire().expect("lease");
+        let e = DomainEvent {
+            camera: door.clone(),
+            id: CameraId::new("a").expect("id"),
+            time_us: 12,
+            label: "car".into(),
+            score: 1.,
+            transition: Transition::Visible,
+        };
+        let bad = DomainEvent {
+            camera: yard,
+            ..e.clone()
+        };
+        assert!(lease.commit_objects(&db, &[e.clone(), bad], None).is_err());
+        assert!(db.timeline(&door, &e.id).expect("none").is_empty());
+        assert!(next_object(&mut topics).now_or_never().is_none());
+        lease
+            .commit_objects(&db, std::slice::from_ref(&e), None)
+            .expect("commit");
+        let hold = gate.set(true, || {});
+        tokio::pin!(hold);
+        assert!(futures_util::poll!(&mut hold).is_pending());
+        assert!(
+            lease
+                .commit_objects(&db, std::slice::from_ref(&e), None)
+                .is_err()
+        );
+        drop(lease);
+        timeout(Duration::from_secs(2), hold)
+            .await
+            .expect("no pinned lease")
+            .expect("hold");
+        gate.set(false, || {}).await.expect("resume");
+        assert!(next_object(&mut topics).now_or_never().is_none());
+        let fresh = gate.acquire().expect("resume");
+        fresh
+            .commit_objects(&db, &vec![e; 33], None)
+            .expect("burst");
+        assert!(
+            timeout(Duration::from_secs(1), next_object(&mut topics))
+                .await
+                .expect("lag")
+                .is_none()
         );
     }
 }

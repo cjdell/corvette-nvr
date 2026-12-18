@@ -142,6 +142,9 @@ impl Catalog {
         cam: &EffectiveCameraConfig,
         privacy: Arc<Privacy>,
     ) -> Option<HealthFeed> {
+        if privacy.objects.camera != cam.id {
+            return None;
+        }
         if let Some(grants) = &https.allowed_cameras
             && !grants.contains(&cam.id)
         {
@@ -268,6 +271,15 @@ impl Catalog {
             }});
             let _ = self.reviews.send((camera.clone(), data.to_string()));
         }
+    }
+
+    // Subscribe only to granted cameras. Activity elsewhere must not even
+    // cause lag or disconnect a restricted client.
+    pub(crate) fn objects(&self) -> crate::objects::Streams {
+        self.cameras
+            .values()
+            .map(|cam| cam.privacy.objects.subscribe())
+            .collect()
     }
 
     pub(crate) fn reviews(&self) -> broadcast::Receiver<(CameraId, String)> {
