@@ -125,6 +125,31 @@ fn frigate_import_maps_objects_and_normalises_pixel_areas() {
 }
 // @REQ-TRK-002
 #[test]
+fn pixel_area_of_exactly_one_is_pixels_not_a_fraction() {
+    let yaml = "cameras:\n  main:\n    enabled: true\n    detect: {width: 1280, height: 720}\n    objects:\n      filters:\n        person:\n          min_area: 1\n          max_area: 921600\n    ffmpeg:\n      inputs:\n        - path: rtsp://10.0.0.1:554/main\n          roles: [record]\n";
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let filter = report
+        .config
+        .cameras
+        .get("main")
+        .expect("camera")
+        .objects
+        .filters
+        .get("person")
+        .expect("filter");
+    assert!(
+        filter
+            .min_area
+            .is_some_and(|v| (v - 1. / (1280. * 720.)).abs() < 1e-9),
+        "min_area of 1 means one pixel, not the whole frame"
+    );
+    assert!(
+        filter.max_area.is_some_and(|v| (v - 1.0).abs() < 1e-9),
+        "the full frame normalises to 1.0"
+    );
+}
+// @REQ-TRK-002
+#[test]
 fn frigate_import_maps_threshold_to_min_score_and_warns_on_unnormalisable_pixels() {
     let yaml = "cameras:\n  main:\n    enabled: true\n    objects:\n      filters:\n        person:\n          threshold: 0.65\n          min_area: 20000\n    ffmpeg:\n      inputs:\n        - path: rtsp://10.0.0.1:554/main\n          roles: [record]\n";
     let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
