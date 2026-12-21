@@ -204,20 +204,21 @@ pub fn import_frigate_yaml(
     collect_global_diagnostics(&raw, host_tier, &mut diagnostics);
 
     let defaults = build_global_defaults(&raw, host_tier);
-    let global_objects = to_objects(
-        &raw.objects,
-        raw.detect.as_ref(),
-        "global",
-        &mut diagnostics,
-    );
+    let global_filters = raw
+        .objects
+        .as_ref()
+        .map(|o| o.filters.clone())
+        .unwrap_or_default();
+    let global_objects = score_defaults(&global_filters);
     let mut cameras = BTreeMap::new();
     for (name, raw_cam) in raw.cameras {
         let cam = convert_camera(
             name.as_str(),
             raw_cam,
+            &global_filters,
             raw.detect.as_ref(),
             &mut diagnostics,
-        );
+        )?;
         cameras.insert(name, cam);
     }
 
@@ -357,21 +358,78 @@ fn convert_snapshots(raw: Option<&RawSnapshots>) -> SnapshotDefaults {
     out
 }
 
-fn frame_pixels(detect: Option<&RawDetect>) -> Option<f32> {
-    let d = detect?;
-    Some(d.width? as f32 * d.height? as f32)
+/// The frame a camera's detector actually runs on: camera dimensions where
+/// given, global dimensions otherwise. Frigate normalises every pixel bound
+/// against that frame, so a camera that overrides only `fps` still inherits the
+/// global width and height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DetectFrame {
+    width: f32,
+    height: f32,
+}
+
+/// What a global scope can carry is the frame independent part: the score floor
+/// and any area already given as a fraction. Area and ratio bounds are frame
+/// dependent, so they are resolved per camera against that camera's own frame.
+fn score_defaults(filters: &BTreeMap<String, RawObjectFilter>) -> ObjectsConfig {
+    let mut out = ObjectsConfig::default();
+    for (label, filter) in filters {
+        out.filters.insert(
+            label.clone(),
+            ObjectFilterConfig {
+                min_area: filter.min_area.filter(|v| *v < 1.0),
+                max_area: filter.max_area.filter(|v| *v < 1.0),
+                min_ratio: None,
+                max_ratio: None,
+                min_score: filter.threshold.or(filter.min_score),
+            },
+        );
+    }
+    out
+}
+
+fn detect_frame(camera: Option<&RawDetect>, global: Option<&RawDetect>) -> Option<DetectFrame> {
+    let width = camera
+        .and_then(|d| d.width)
+        .or(global.and_then(|d| d.width))?;
+    let height = camera
+        .and_then(|d| d.height)
+        .or(global.and_then(|d| d.height))?;
+    Some(DetectFrame {
+        width: width as f32,
+        height: height as f32,
+    })
+}
+
+/// Frigate merges global and camera filters field by field; a camera that sets
+/// only `min_area` still inherits the global score floor.
+fn merge_filters(
+    global: &BTreeMap<String, RawObjectFilter>,
+    camera: &BTreeMap<String, RawObjectFilter>,
+) -> BTreeMap<String, RawObjectFilter> {
+    let mut merged = global.clone();
+    for (label, over) in camera {
+        let entry = merged.entry(label.clone()).or_default();
+        entry.min_area = over.min_area.or(entry.min_area);
+        entry.max_area = over.max_area.or(entry.max_area);
+        entry.min_ratio = over.min_ratio.or(entry.min_ratio);
+        entry.max_ratio = over.max_ratio.or(entry.max_ratio);
+        entry.min_score = over.min_score.or(entry.min_score);
+        entry.threshold = over.threshold.or(entry.threshold);
+    }
+    merged
 }
 
 fn normalise_area(
     value: f32,
-    pixels: Option<f32>,
+    frame: Option<DetectFrame>,
     path: &str,
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) -> Option<f32> {
     if value < 1.0 {
         return Some(value);
     }
-    let Some(px) = pixels else {
+    let Some(frame) = frame else {
         diagnostics.push(ImportDiagnostic {
             severity: DiagnosticSeverity::Warning,
             path: path.to_owned(),
@@ -381,50 +439,99 @@ fn normalise_area(
         });
         return None;
     };
-    Some(value / px)
+    Some(value / (frame.width * frame.height))
+}
+
+/// Frigate ratios are pixel width over pixel height; Corvette ratios are the two
+/// independently normalised axes, so on a 1280x720 frame a square box has ratio
+/// 720/1280, not 1. Native Corvette ratios need no conversion.
+fn normalise_ratio(
+    value: f32,
+    frame: Option<DetectFrame>,
+    path: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> Option<f32> {
+    let Some(frame) = frame else {
+        diagnostics.push(ImportDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: path.to_owned(),
+            message: "aspect ratio bounds need detect.width and detect.height to convert from Frigate pixel ratios; ignored".to_owned(),
+        });
+        return None;
+    };
+    Some(value * frame.height / frame.width)
+}
+
+fn score_floor(
+    filter: &RawObjectFilter,
+    path: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> Option<f32> {
+    if filter.threshold.is_some() {
+        diagnostics.push(ImportDiagnostic {
+            severity: DiagnosticSeverity::Info,
+            path: format!("{path}.threshold"),
+            message: "Frigate track confirmation threshold maps to the tracker promotion floor (min_score)".to_owned(),
+        });
+    }
+    if filter.min_score.is_some() {
+        diagnostics.push(ImportDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: format!("{path}.min_score"),
+            message: if filter.threshold.is_some() {
+                "Frigate min_score gates single frames and threshold confirms the track; the tracker has one floor, so threshold is used".to_owned()
+            } else {
+                "Frigate min_score gates single frames; the tracker has no single-frame gate, so it is used as the promotion floor".to_owned()
+            },
+        });
+    }
+    filter.threshold.or(filter.min_score)
 }
 
 fn to_objects(
-    raw: &Option<RawObjects>,
-    detect: Option<&RawDetect>,
+    filters: &BTreeMap<String, RawObjectFilter>,
+    frame: Option<DetectFrame>,
     scope: &str,
     diagnostics: &mut Vec<ImportDiagnostic>,
-) -> ObjectsConfig {
+) -> Result<ObjectsConfig, ConfigError> {
     let mut out = ObjectsConfig::default();
-    let pixels = frame_pixels(detect);
-    for (label, filter) in raw.as_ref().map(|o| o.filters.clone()).unwrap_or_default() {
-        let path = format!("{scope}.objects.filters.{label}");
-        if filter.threshold.is_some() && filter.min_score.is_none() {
-            diagnostics.push(ImportDiagnostic {
-                severity: DiagnosticSeverity::Info,
-                path: format!("{path}.threshold"),
-                message: "Frigate detector threshold is mapped to min_score".to_owned(),
+    for (label, filter) in filters {
+        if !corvette_tracking::valid_class_name(label) {
+            return Err(ConfigError::InvalidObjectFilter {
+                scope: scope.to_owned(),
+                label: label.clone(),
             });
         }
+        let path = format!("{scope}.objects.filters.{label}");
         out.filters.insert(
             label.clone(),
             ObjectFilterConfig {
                 min_area: filter.min_area.and_then(|v| {
-                    normalise_area(v, pixels, &format!("{path}.min_area"), diagnostics)
+                    normalise_area(v, frame, &format!("{path}.min_area"), diagnostics)
                 }),
                 max_area: filter.max_area.and_then(|v| {
-                    normalise_area(v, pixels, &format!("{path}.max_area"), diagnostics)
+                    normalise_area(v, frame, &format!("{path}.max_area"), diagnostics)
                 }),
-                min_ratio: filter.min_ratio,
-                max_ratio: filter.max_ratio,
-                min_score: filter.min_score.or(filter.threshold),
+                min_ratio: filter.min_ratio.and_then(|v| {
+                    normalise_ratio(v, frame, &format!("{path}.min_ratio"), diagnostics)
+                }),
+                max_ratio: filter.max_ratio.and_then(|v| {
+                    normalise_ratio(v, frame, &format!("{path}.max_ratio"), diagnostics)
+                }),
+                min_score: score_floor(filter, &path, diagnostics),
             },
         );
     }
-    out
+    Ok(out)
 }
 
 fn convert_camera(
     name: &str,
     raw_cam: RawFrigateCamera,
+    global_filters: &BTreeMap<String, RawObjectFilter>,
     global_detect: Option<&RawDetect>,
     diagnostics: &mut Vec<ImportDiagnostic>,
-) -> CameraConfig {
+) -> Result<CameraConfig, ConfigError> {
     if let Some(snap) = &raw_cam.snapshots
         && snap.clean_copy.is_some()
     {
@@ -450,7 +557,7 @@ fn convert_camera(
         })
         .collect();
 
-    CameraConfig {
+    Ok(CameraConfig {
         enabled: raw_cam.enabled,
         privacy_hold: false,
         decode: false,
@@ -460,11 +567,11 @@ fn convert_camera(
         masks: Default::default(),
         zones: Default::default(),
         objects: to_objects(
-            &raw_cam.objects,
-            raw_cam.detect.as_ref().or(global_detect),
+            &merge_filters(global_filters, &raw_cam.objects.unwrap_or_default().filters),
+            detect_frame(raw_cam.detect.as_ref(), global_detect),
             name,
             diagnostics,
-        ),
+        )?,
         stationary: None,
         streams: Vec::new(),
         ffmpeg: raw_cam.ffmpeg,
@@ -476,7 +583,7 @@ fn convert_camera(
             .as_ref()
             .map(|s| convert_snapshots(Some(s))),
         profile_overrides,
-    }
+    })
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used)]
-use corvette_config::{ConfigError, CorvetteConfig, EffectiveCameraConfig, import_frigate_yaml};
+use corvette_config::{
+    ConfigError, CorvetteConfig, DiagnosticSeverity, EffectiveCameraConfig, import_frigate_yaml,
+};
 use corvette_domain::{BoundingBox, CameraId, HardwareTier};
 use corvette_tracking::{Detection, Tracker};
 
@@ -191,4 +193,216 @@ fn native_config_unknown_filter_keys_are_rejected_not_ignored() {
             "unknown native filter fields must fail: {fragment}"
         );
     }
+}
+
+// Frigate normalises a pixel floor against each camera's own detect frame, so an
+// inherited global floor means different pixels on a smaller camera. A camera that
+// overrides only fps still inherits the global dimensions.
+// @REQ-TRK-002
+#[test]
+fn inherited_pixel_bounds_are_resolved_against_each_camera_frame() {
+    let yaml = r#"
+detect: {width: 1280, height: 720}
+objects:
+  filters:
+    person: {min_area: 9216, max_area: 18432}
+cameras:
+  main: {enabled: false}
+  door: {enabled: false, detect: {width: 640, height: 360}}
+  yard: {enabled: false, detect: {fps: 10}}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let floor = |cam: &str| {
+        report
+            .config
+            .effective_camera_state(&CameraId::new(cam).expect("id"))
+            .expect("camera")
+            .objects
+            .filters
+            .get("person")
+            .expect("filter")
+            .min_area
+            .expect("floor")
+    };
+    assert!((floor("main") - 0.01).abs() < 1e-9);
+    assert!((floor("door") - 0.04).abs() < 1e-9);
+    assert!((floor("yard") - 0.01).abs() < 1e-9);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != DiagnosticSeverity::Warning),
+        "every camera here can resolve a frame, so nothing should warn"
+    );
+}
+
+// @REQ-TRK-002
+#[test]
+fn a_camera_frame_alone_resolves_an_inherited_pixel_floor() {
+    let yaml = r#"
+objects:
+  filters:
+    person: {min_area: 9216}
+cameras:
+  main: {enabled: false, detect: {width: 1920, height: 1080}}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let floor = report
+        .config
+        .effective_camera_state(&CameraId::new("main").expect("id"))
+        .expect("camera")
+        .objects
+        .filters
+        .get("person")
+        .expect("filter")
+        .min_area
+        .expect("floor");
+    assert!((floor - 9216.0 / (1920.0 * 1080.0)).abs() < 1e-9);
+}
+
+// Frigate ratios are pixel width over pixel height; Corvette ratios are the two
+// independently normalised axes, so a Frigate square is 0.5625 on a 1280x720 frame.
+// @REQ-TRK-002
+#[test]
+fn imported_ratio_bounds_are_converted_to_normalised_axes() {
+    let yaml = r#"
+detect: {width: 1280, height: 720}
+objects:
+  filters:
+    person: {min_ratio: 0.9, max_ratio: 1.1}
+cameras:
+  main: {enabled: false}
+  tall: {enabled: false, detect: {width: 720, height: 1280}}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let bounds = |cam: &str| {
+        let state = report
+            .config
+            .effective_camera_state(&CameraId::new(cam).expect("id"))
+            .expect("camera");
+        let f = state.objects.filters.get("person").expect("filter");
+        (f.min_ratio, f.max_ratio)
+    };
+    let (lo, hi) = bounds("main");
+    assert!((lo.expect("min ratio") - 0.9 * 720.0 / 1280.0).abs() < 1e-9);
+    assert!((hi.expect("max ratio") - 1.1 * 720.0 / 1280.0).abs() < 1e-9);
+    let (lo, hi) = bounds("tall");
+    assert!((lo.expect("min ratio") - 0.9 * 1280.0 / 720.0).abs() < 1e-9);
+    assert!((hi.expect("max ratio") - 1.1 * 1280.0 / 720.0).abs() < 1e-9);
+
+    let bound = report
+        .config
+        .effective_camera_state(&CameraId::new("main").expect("id"))
+        .expect("camera")
+        .tracker_filter("person")
+        .expect("bound");
+    // A 100x100 pixel box on a 1280x720 frame is 0.078 wide and 0.139 tall in
+    // normalised axes, so its ratio here is 0.5625, not Frigate's 1.0.
+    let square_in_pixels = Detection {
+        bbox: BoundingBox::new(0.1, 0.1, 0.178125, 0.238889).expect("bbox"),
+        class_id: 0,
+        label: "person",
+        confidence: 0.9,
+    };
+    let square_in_axes = Detection {
+        bbox: BoundingBox::new(0.1, 0.1, 0.2, 0.2).expect("bbox"),
+        class_id: 0,
+        label: "person",
+        confidence: 0.9,
+    };
+    let mut tracker = Tracker::new(3, 2, bound).expect("tracker");
+    tracker.tick(&[square_in_pixels, square_in_axes]);
+    assert_eq!(
+        tracker.active().len(),
+        1,
+        "the Frigate square is admitted, the axis-square is not"
+    );
+}
+
+// Frigate's `min_score` gates a single frame and `threshold` confirms the track.
+// The tracker has one floor, so `threshold` wins and the unused gate is reported.
+// @REQ-TRK-002
+#[test]
+fn threshold_wins_over_min_score_and_the_single_frame_gate_is_reported() {
+    let yaml = r#"
+detect: {width: 1280, height: 720}
+objects:
+  filters:
+    person: {min_score: 0.5, threshold: 0.8}
+cameras:
+  main: {enabled: false}
+  door:
+    enabled: false
+    objects:
+      filters:
+        person: {min_score: 0.9}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let floor = |cam: &str| {
+        report
+            .config
+            .effective_camera_state(&CameraId::new(cam).expect("id"))
+            .expect("camera")
+            .objects
+            .filters
+            .get("person")
+            .expect("filter")
+            .min_score
+            .expect("floor")
+    };
+    assert!((floor("main") - 0.8).abs() < 1e-9);
+    assert!(
+        (floor("door") - 0.8).abs() < 1e-9,
+        "threshold survives the merge"
+    );
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning && d.path.ends_with("min_score")),
+        "the dropped single-frame gate needs a diagnostic"
+    );
+}
+
+// @REQ-TRK-002
+#[test]
+fn a_min_score_alone_is_reported_as_a_promotion_floor_not_a_frame_gate() {
+    let yaml = r#"
+detect: {width: 1280, height: 720}
+objects:
+  filters:
+    person: {min_score: 0.7}
+cameras:
+  main: {enabled: false}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning && d.path.ends_with("min_score")),
+        "mapping a frame gate onto the tracker floor is a reinterpretation, not a copy"
+    );
+}
+
+// The global scope keeps only what is frame independent: the score floor and any
+// area already given as a fraction. A camera with no filters of its own inherits
+// exactly those.
+// @REQ-TRK-002
+#[test]
+fn a_global_fraction_and_score_floor_survive_without_a_frame() {
+    let yaml = r#"
+objects:
+  filters:
+    person: {min_area: 0.01, min_score: 0.6}
+cameras:
+  main: {enabled: false}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let state = report
+        .config
+        .effective_camera_state(&CameraId::new("main").expect("id"))
+        .expect("camera");
+    assert!((state.objects.filters["person"].min_area.expect("floor") - 0.01).abs() < 1e-9);
+    assert!((state.objects.filters["person"].min_score.expect("floor") - 0.6).abs() < 1e-9);
 }

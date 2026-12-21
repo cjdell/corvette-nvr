@@ -6,7 +6,6 @@ mod yaml;
 pub use yaml::{MAX_CONFIG_BYTES, read_config_text};
 
 use std::collections::BTreeMap;
-use std::ops::RangeInclusive;
 
 use corvette_domain::{CameraId, DomainError, StreamRole};
 use corvette_security::RedactedUrl;
@@ -515,32 +514,34 @@ fn merge_objects(global: &ObjectsConfig, camera: &ObjectsConfig) -> ObjectsConfi
     merged
 }
 
-fn bound_ok(value: Option<f32>, bounds: RangeInclusive<f32>) -> bool {
-    match value {
-        Some(v) => v.is_finite() && bounds.contains(&v),
-        None => true,
-    }
-}
-
-fn bounds_ordered(low: Option<f32>, high: Option<f32>) -> bool {
-    low.is_none() || high.is_none() || low <= high
+/// One translation from the config shape to the tracker bound. Validation and
+/// export share it, so the parser and the tracker cannot disagree about what a
+/// filter means.
+fn filter_bound(
+    scope: &str,
+    label: &str,
+    filter: &ObjectFilterConfig,
+) -> Result<corvette_tracking::Filter, ConfigError> {
+    corvette_tracking::Filter::new(
+        filter.min_area.unwrap_or(0.0)..=filter.max_area.unwrap_or(1.0),
+        filter.min_ratio.unwrap_or(0.0)..=filter.max_ratio.unwrap_or(f32::MAX),
+        filter.min_score.unwrap_or(0.0),
+    )
+    .map_err(|_| ConfigError::InvalidObjectFilter {
+        scope: scope.to_owned(),
+        label: label.to_owned(),
+    })
 }
 
 fn validate_objects(scope: &str, objects: &ObjectsConfig) -> Result<(), ConfigError> {
     for (label, filter) in &objects.filters {
-        let valid = bound_ok(filter.min_area, 0.0..=1.0)
-            && bound_ok(filter.max_area, 0.0..=1.0)
-            && bound_ok(filter.min_ratio, 0.0..=f32::MAX)
-            && bound_ok(filter.max_ratio, 0.0..=f32::MAX)
-            && bound_ok(filter.min_score, 0.0..=1.0)
-            && bounds_ordered(filter.min_area, filter.max_area)
-            && bounds_ordered(filter.min_ratio, filter.max_ratio);
-        if !valid {
+        if !corvette_tracking::valid_class_name(label) {
             return Err(ConfigError::InvalidObjectFilter {
                 scope: scope.to_owned(),
-                label: label.clone(),
+                label: label.to_owned(),
             });
         }
+        filter_bound(scope, label, filter)?;
     }
     Ok(())
 }
@@ -686,15 +687,7 @@ impl EffectiveCameraConfig {
     /// accepted by [`CorvetteConfig::from_yaml_str`] are validated at parse time.
     pub fn tracker_filter(&self, label: &str) -> Result<corvette_tracking::Filter, ConfigError> {
         let entry = self.objects.filters.get(label).cloned().unwrap_or_default();
-        corvette_tracking::Filter::new(
-            entry.min_area.unwrap_or(0.0)..=entry.max_area.unwrap_or(1.0),
-            entry.min_ratio.unwrap_or(0.0)..=entry.max_ratio.unwrap_or(f32::MAX),
-            entry.min_score.unwrap_or(0.0),
-        )
-        .map_err(|_| ConfigError::InvalidObjectFilter {
-            scope: self.id.as_str().to_owned(),
-            label: label.to_owned(),
-        })
+        filter_bound(self.id.as_str(), label, &entry)
     }
 }
 
