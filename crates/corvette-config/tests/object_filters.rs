@@ -434,3 +434,37 @@ cameras:
     assert!(state.objects.filters["person"].min_ratio.is_none());
     assert!(state.objects.filters["person"].max_ratio.is_none());
 }
+
+// Filter labels get the same bound the tracker and the zone/mask labels use, so
+// a label cannot reach a diagnostic path or the tracker unbounded.
+// @REQ-TRK-002
+#[test]
+fn filter_labels_are_bounded_and_rejected_when_unusable() {
+    let long = "x".repeat(129);
+    for fragment in [
+        "objects: {filters: {'': {min_area: 0.1}}}",
+        "objects: {filters: {\"a\\nb\": {min_area: 0.1}}}",
+        format!("objects: {{filters: {{\"{long}\": {{min_area: 0.1}}}}}}").as_str(),
+    ] {
+        let yaml = format!(
+            "{fragment}
+cameras:
+  door: {{enabled: false, {STREAM}}}
+"
+        );
+        let err = effective(&yaml).err();
+        assert!(
+            matches!(err, Some(ConfigError::InvalidObjectFilter { .. })),
+            "an unusable label must be rejected, not tracked: {fragment}"
+        );
+    }
+    let yaml = r#"
+objects:
+  filters:
+    person: {min_area: 0.1}
+cameras:
+  main: {enabled: false}
+"#;
+    let err = import_frigate_yaml(yaml, HardwareTier::Balanced).err();
+    assert!(err.is_none(), "a bounded label imports normally");
+}
