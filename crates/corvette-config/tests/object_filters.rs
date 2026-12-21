@@ -535,8 +535,17 @@ cameras:
 fn a_rejected_label_is_rendered_bounded_in_the_error() {
     let long = "x".repeat(129);
     let long_key = format!("objects: {{filters: {{\"{long}\": {{min_area: 0.1}}}}}}");
+    // Each arm of the escape match needs its own case: a control character that
+    // is not a line break still reaches the terminal unescaped if the general
+    // arm is dropped.
     let cases = [
         ("objects: {filters: {\"a\\nb\": {min_area: 0.1}}}", "a\\nb"),
+        ("objects: {filters: {\"a\\rb\": {min_area: 0.1}}}", "a\\rb"),
+        ("objects: {filters: {\"a\\tb\": {min_area: 0.1}}}", "a\\tb"),
+        (
+            "objects: {filters: {\"a\\u0001b\": {min_area: 0.1}}}",
+            "a\\x01b",
+        ),
         (long_key.as_str(), "…"),
     ];
     for (fragment, expected) in cases {
@@ -547,8 +556,8 @@ fn a_rejected_label_is_rendered_bounded_in_the_error() {
         };
         let rendered = err.to_string();
         assert!(
-            !rendered.contains("\n"),
-            "the rendered error must not carry a raw newline: {rendered}"
+            !rendered.contains(char::is_control),
+            "the rendered error must not carry a raw control character: {rendered}"
         );
         assert!(
             rendered.contains(expected),
