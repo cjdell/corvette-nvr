@@ -406,3 +406,31 @@ cameras:
     assert!((state.objects.filters["person"].min_area.expect("floor") - 0.01).abs() < 1e-9);
     assert!((state.objects.filters["person"].min_score.expect("floor") - 0.6).abs() < 1e-9);
 }
+
+// A ratio bound has no meaning without the frame it was measured on, so an
+// unresolvable frame drops it and says so.
+// @REQ-TRK-002
+#[test]
+fn ratio_bounds_without_a_frame_are_dropped_with_a_warning() {
+    let yaml = r#"
+objects:
+  filters:
+    person: {min_ratio: 0.9, max_ratio: 1.1}
+cameras:
+  main: {enabled: false}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == DiagnosticSeverity::Warning && d.path.ends_with("min_ratio")),
+        "an untranslatable ratio bound must be reported, not copied"
+    );
+    let state = report
+        .config
+        .effective_camera_state(&CameraId::new("main").expect("id"))
+        .expect("camera");
+    assert!(state.objects.filters["person"].min_ratio.is_none());
+    assert!(state.objects.filters["person"].max_ratio.is_none());
+}
