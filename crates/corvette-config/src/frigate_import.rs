@@ -211,8 +211,19 @@ pub fn import_frigate_yaml(
         .unwrap_or_default();
     // Every camera carries its own complete, frame-resolved filter set, so the
     // global scope holds nothing: a global fraction would resurrect a bound the
-    // camera replaced with a pixel value we could not resolve.
-    let global_objects = ObjectsConfig::default();
+    // camera replaced with a pixel value we could not resolve. With no camera to
+    // carry the filters, the global scope is the only place they can live, and an
+    // unusable one must fail here rather than vanish.
+    let global_objects = if raw.cameras.is_empty() {
+        to_objects(
+            &global_filters,
+            detect_frame(None, raw.detect.as_ref()),
+            "global",
+            &mut diagnostics,
+        )?
+    } else {
+        ObjectsConfig::default()
+    };
     let mut cameras = BTreeMap::new();
     for (name, raw_cam) in raw.cameras {
         let cam = convert_camera(

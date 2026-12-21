@@ -599,3 +599,16 @@ cameras:
     let err = import_frigate_yaml(yaml, HardwareTier::Balanced).err();
     assert!(err.is_none(), "a bounded label imports normally");
 }
+
+// A global filter with no camera to carry it is still a filter the operator
+// wrote, so an unusable label must fail at import, not disappear.
+// @REQ-TRK-002
+#[test]
+fn a_global_filter_with_no_camera_is_still_checked() {
+    let yaml = "objects: {filters: {\"a\\nb\": {min_area: 0.1}}}\ncameras: {}\n";
+    let err = import_frigate_yaml(yaml, HardwareTier::Balanced).err();
+    assert!(
+        matches!(err, Some(ConfigError::InvalidObjectFilter { .. })),
+        "a global-only filter must not be dropped silently: {err:?}"
+    );
+}
