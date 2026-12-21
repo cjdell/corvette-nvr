@@ -514,6 +514,26 @@ fn merge_objects(global: &ObjectsConfig, camera: &ObjectsConfig) -> ObjectsConfi
     merged
 }
 
+/// A rejected label is quoted straight into a terminal, so control characters
+/// are escaped and long labels are cut with an ellipsis before they are echoed.
+pub(crate) fn bounded_label(label: &str) -> String {
+    const MAX_CHARS: usize = 32;
+    let mut out = String::new();
+    for ch in label.chars().take(MAX_CHARS) {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    if label.chars().count() > MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
+
 /// One translation from the config shape to the tracker bound. Validation and
 /// export share it, so the parser and the tracker cannot disagree about what a
 /// filter means.
@@ -529,7 +549,7 @@ fn filter_bound(
     )
     .map_err(|_| ConfigError::InvalidObjectFilter {
         scope: scope.to_owned(),
-        label: label.to_owned(),
+        label: bounded_label(label),
     })
 }
 
@@ -538,7 +558,7 @@ fn validate_objects(scope: &str, objects: &ObjectsConfig) -> Result<(), ConfigEr
         if !corvette_tracking::valid_class_name(label) {
             return Err(ConfigError::InvalidObjectFilter {
                 scope: scope.to_owned(),
-                label: label.to_owned(),
+                label: bounded_label(label),
             });
         }
         filter_bound(scope, label, filter)?;

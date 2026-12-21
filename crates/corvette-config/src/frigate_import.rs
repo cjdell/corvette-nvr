@@ -209,7 +209,10 @@ pub fn import_frigate_yaml(
         .as_ref()
         .map(|o| o.filters.clone())
         .unwrap_or_default();
-    let global_objects = score_defaults(&global_filters);
+    // Every camera carries its own complete, frame-resolved filter set, so the
+    // global scope holds nothing: a global fraction would resurrect a bound the
+    // camera replaced with a pixel value we could not resolve.
+    let global_objects = ObjectsConfig::default();
     let mut cameras = BTreeMap::new();
     for (name, raw_cam) in raw.cameras {
         let cam = convert_camera(
@@ -368,26 +371,6 @@ struct DetectFrame {
     height: f32,
 }
 
-/// What a global scope can carry is the frame independent part: the score floor
-/// and any area already given as a fraction. Area and ratio bounds are frame
-/// dependent, so they are resolved per camera against that camera's own frame.
-fn score_defaults(filters: &BTreeMap<String, RawObjectFilter>) -> ObjectsConfig {
-    let mut out = ObjectsConfig::default();
-    for (label, filter) in filters {
-        out.filters.insert(
-            label.clone(),
-            ObjectFilterConfig {
-                min_area: filter.min_area.filter(|v| *v < 1.0),
-                max_area: filter.max_area.filter(|v| *v < 1.0),
-                min_ratio: None,
-                max_ratio: None,
-                min_score: filter.threshold.or(filter.min_score),
-            },
-        );
-    }
-    out
-}
-
 fn detect_frame(camera: Option<&RawDetect>, global: Option<&RawDetect>) -> Option<DetectFrame> {
     let width = camera
         .and_then(|d| d.width)
@@ -395,6 +378,11 @@ fn detect_frame(camera: Option<&RawDetect>, global: Option<&RawDetect>) -> Optio
     let height = camera
         .and_then(|d| d.height)
         .or(global.and_then(|d| d.height))?;
+    // A zero axis scales every bound to zero, so an unresolvable frame is
+    // reported instead of a filter that admits nothing.
+    if width == 0 || height == 0 {
+        return None;
+    }
     Some(DetectFrame {
         width: width as f32,
         height: height as f32,
@@ -499,7 +487,7 @@ fn to_objects(
         if !corvette_tracking::valid_class_name(label) {
             return Err(ConfigError::InvalidObjectFilter {
                 scope: scope.to_owned(),
-                label: label.clone(),
+                label: crate::bounded_label(label),
             });
         }
         let path = format!("{scope}.objects.filters.{label}");

@@ -435,6 +435,128 @@ cameras:
     assert!(state.objects.filters["person"].max_ratio.is_none());
 }
 
+// A frame axis of zero scales every bound to zero. The frame is unresolvable,
+// not degenerate, so the bounds are dropped and reported.
+// @REQ-TRK-002
+#[test]
+fn a_zero_axis_frame_is_unresolved_not_degenerate() {
+    for yaml in [
+        r#"
+detect: {width: 640, height: 0}
+objects:
+  filters:
+    person: {max_ratio: 2, min_area: 100}
+cameras:
+  door: {enabled: false}
+"#,
+        r#"
+detect: {width: 1280, height: 720}
+objects:
+  filters:
+    person: {max_ratio: 2, min_area: 100}
+cameras:
+  door: {enabled: false, detect: {width: 0, height: 720}}
+"#,
+    ] {
+        let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+        let state = report
+            .config
+            .effective_camera_state(&CameraId::new("door").expect("id"))
+            .expect("camera");
+        let f = &state.objects.filters["person"];
+        assert!(
+            f.max_ratio.is_none(),
+            "a zero axis cannot scale a ratio bound"
+        );
+        assert!(
+            f.min_area.is_none(),
+            "a zero axis cannot scale a pixel area"
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| {
+                d.severity == DiagnosticSeverity::Warning && d.path.ends_with("max_ratio")
+            }),
+            "the unresolvable frame must be reported for this camera"
+        );
+        let mut tracker =
+            Tracker::new(3, 2, state.tracker_filter("person").expect("bound")).expect("tracker");
+        tracker.tick(&[person(0.5, 0.9, 0.1)]);
+        assert!(
+            !tracker.active().is_empty(),
+            "an unresolvable bound must not admit nothing"
+        );
+    }
+}
+
+// Frigate's raw merge replaces the global bound with the camera's pixel bound.
+// When that pixel bound cannot be normalised, the global fraction must not come
+// back through the merge; a sibling camera with no override keeps it.
+// @REQ-TRK-002
+#[test]
+fn a_superseded_unresolvable_bound_does_not_restore_the_global_fraction() {
+    let yaml = r#"
+objects:
+  filters:
+    person: {min_area: 0.1}
+cameras:
+  door:
+    enabled: false
+    objects:
+      filters:
+        person: {min_area: 200}
+  hall: {enabled: false}
+"#;
+    let report = import_frigate_yaml(yaml, HardwareTier::Balanced).expect("import");
+    let floor = |cam: &str| {
+        report
+            .config
+            .effective_camera_state(&CameraId::new(cam).expect("id"))
+            .expect("camera")
+            .objects
+            .filters
+            .get("person")
+            .expect("filter")
+            .min_area
+    };
+    assert!(
+        floor("door").is_none(),
+        "the camera replaced the global fraction with an unresolvable pixel bound"
+    );
+    assert!(
+        (floor("hall").expect("inherited floor") - 0.1).abs() < 1e-9,
+        "a camera with no override still inherits the global fraction"
+    );
+}
+
+// A rejected label is quoted into the CLI, so control characters and very long
+// keys must not be echoed raw.
+// @REQ-TRK-002
+#[test]
+fn a_rejected_label_is_rendered_bounded_in_the_error() {
+    let long = "x".repeat(129);
+    let long_key = format!("objects: {{filters: {{\"{long}\": {{min_area: 0.1}}}}}}");
+    let cases = [
+        ("objects: {filters: {\"a\\nb\": {min_area: 0.1}}}", "a\\nb"),
+        (long_key.as_str(), "…"),
+    ];
+    for (fragment, expected) in cases {
+        let yaml = format!("{fragment}\ncameras:\n  door: {{enabled: false, {STREAM}}}\n");
+        let err = match effective(&yaml) {
+            Ok(_) => panic!("a rejected label must not import"),
+            Err(e) => e,
+        };
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("\n"),
+            "the rendered error must not carry a raw newline: {rendered}"
+        );
+        assert!(
+            rendered.contains(expected),
+            "the rendered error must show the bounded label: {rendered}"
+        );
+    }
+}
+
 // Filter labels get the same bound the tracker and the zone/mask labels use, so
 // a label cannot reach a diagnostic path or the tracker unbounded.
 // @REQ-TRK-002
