@@ -612,3 +612,25 @@ fn a_global_filter_with_no_camera_is_still_checked() {
         "a global-only filter must not be dropped silently: {err:?}"
     );
 }
+
+// @REQ-CFG-001 @REQ-TRK-002
+#[test]
+fn imported_camera_scope_is_validated_before_filter_diagnostics() {
+    for yaml_name in [r"bad\nname".to_owned(), "x".repeat(65)] {
+        let yaml = format!(
+            r#"cameras:
+  "{yaml_name}":
+    enabled: false
+    objects:
+      filters:
+        "": {{min_area: 0.1}}
+"#
+        );
+        let err = import_frigate_yaml(&yaml, HardwareTier::Balanced).expect_err("invalid id");
+        assert!(
+            matches!(err, ConfigError::Domain(_)),
+            "wrong error: {err:?}"
+        );
+        assert!(!err.to_string().contains(char::is_control));
+    }
+}

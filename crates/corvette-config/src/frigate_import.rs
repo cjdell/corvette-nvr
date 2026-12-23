@@ -226,6 +226,7 @@ pub fn import_frigate_yaml(
     };
     let mut cameras = BTreeMap::new();
     for (name, raw_cam) in raw.cameras {
+        corvette_domain::CameraId::new(&name)?;
         let cam = convert_camera(
             name.as_str(),
             raw_cam,
