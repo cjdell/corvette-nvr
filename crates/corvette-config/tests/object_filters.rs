@@ -566,6 +566,26 @@ fn a_rejected_label_is_rendered_bounded_in_the_error() {
     }
 }
 
+// Exactly 32 characters is the boundary, not a reason to add an ellipsis.
+// @REQ-TRK-002
+#[test]
+fn a_label_at_the_bounding_limit_does_not_gain_an_ellipsis() {
+    let label = "x".repeat(32);
+    let yaml = format!(
+        "objects:\n  filters:\n    \"{label}\": {{min_area: 2, max_area: 1}}\ncameras:\n  door: {{enabled: false, {STREAM}}}\n"
+    );
+    let err = effective(&yaml).expect_err("inverted bounds must be rejected");
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains(&label),
+        "the bounded label must remain readable: {rendered}"
+    );
+    assert!(
+        !rendered.contains('…'),
+        "a label at the limit must not gain an ellipsis: {rendered}"
+    );
+}
+
 // Filter labels get the same bound the tracker and the zone/mask labels use, so
 // a label cannot reach a diagnostic path or the tracker unbounded.
 // @REQ-TRK-002
