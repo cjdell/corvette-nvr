@@ -209,13 +209,14 @@ impl Cameras {
                 plans.push((plan, cam, feed, publisher, privacy, detection));
             }
         }
-        let requested = plans.iter().any(|(_, cam, ..)| cam.mobilenet);
+        let requested = plans.iter().filter(|(_, cam, ..)| cam.mobilenet).count();
+        let model_slots = profile.max_concurrent_inferences.min(requested);
         #[cfg(unix)]
-        let model = requested
-            .then(|| crate::analysis::live::load(base, profile.max_concurrent_inferences))
+        let model = (requested > 0)
+            .then(|| crate::analysis::live::load(base, model_slots))
             .transpose()?;
         #[cfg(not(unix))]
-        if requested {
+        if requested > 0 {
             return Err("MobileNet requires Unix");
         }
         // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
@@ -619,7 +620,7 @@ mod tests {
             model("yard").expect("yard")
         ));
         assert!(model("gate").is_none());
-        assert_eq!(model("door").expect("door").slot_count(), 4);
+        assert_eq!(model("door").expect("door").slot_count(), 2);
     }
 
     // @REQ-MOT-002 @REQ-INT-001

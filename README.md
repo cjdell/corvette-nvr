@@ -166,8 +166,9 @@ letterboxed crop covers the union of the planned regions, so small objects
 can lose detail. Motion and track requests both drive crops. Cameras share
 a bounded pool of independent model instances. EcoLegacy uses one, Balanced
 uses one to four, and HighThroughput uses two to sixteen, based on host cores.
-A sample uses a free slot and skips only when every slot is busy; pictures
-do not queue. Decode continues during inference. An already running CPU call can finish
+A sample uses a free slot and skips when its session already has an inference
+or every slot is busy; pictures do not queue. The pool is capped at the number
+of enabled MobileNet cameras. Decode continues during inference. An already running CPU call can finish
 after a hold, reconnect or gap, but its result does not transfer to the new
 session. Recording uses its own subscription to the original encoded video.
 CPU contention and slow software decode can still overflow the four-packet

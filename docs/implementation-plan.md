@@ -665,8 +665,9 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 - [PR #204: Bound live detector concurrency by hardware tier](https://github.com/luizbon/corvette-nvr/pull/204)
   tracks [#193](https://github.com/luizbon/corvette-nvr/issues/193) (`REQ-FND-001`).
   `RuntimeProfile` carries a bounded inference count. The live path shares independent
-  MobileNet instances across cameras and skips a crop only when every slot is busy.
-  Tests cover crop identity, admission, profile limits and shared camera plans.
+  MobileNet instances across cameras and skips a crop when its session already has an
+  inference or every slot is busy. The pool is capped at the enabled MobileNet camera
+  count. Tests cover crop identity, ordering, admission, profile limits and shared plans.
   Real-camera throughput, detection events and #170 field qualification remain open.
   See the PR for exact-head gates and merge status.
 
