@@ -306,7 +306,7 @@ and includes the last measured boxes in crop planning through short gaps.
 fresh tracker for each camera and stream generation when MobileNet is enabled.
 Motion-only sessions have no tracker.
 
-**Object timeline (library only).** Pair one `Lifecycle` with one tracker
+**Object timeline.** Pair one `Lifecycle` with one tracker
 per camera and stream generation. `tick` consumes resolved detections (including
 empty samples). Confirmed objects emit `visible`, `entered_zone`, `stationary`,
 `attribute` on a changed sub-label, and `gone` on expiry or `finish`. Use the
@@ -318,8 +318,11 @@ identical timestamps. The journal retains the last 16,384 entries per camera
 recordings. `Lease::commit_objects` is the single-writer entry point for
 persistence and optional [WebSocket](#websocket-subscriptions) and
 [isolated MQTT](#isolated-mask-controls) delivery. Run it in sample order
-on a blocking analysis worker, never on the ingest pump. `serve` still has
-no live object journal or HTTP timeline route. Tests use offline or synthetic data.
+on a blocking analysis worker, never on the ingest pump. `Catalog::commit_objects`
+applies the same admission gate in `serve`. The live session starts and finishes
+a lifecycle with its stream generation. Commits require an admitted camera and
+an attached recording index. SQLite commits run on a blocking worker. There is
+no HTTP timeline route. Live sub-label attribution and field qualification remain open.
 
 #### INT8 color crops
 
@@ -707,7 +710,10 @@ This does not start a recorder, bypass privacy or recover unavailable video.
 The event and protection expire after the camera's `alerts_days` at creation
 (positive, capped at 30 days) following the end. Normal retention still
 applies afterward. The reaper removes expired metadata. Limit: 4096 retained
-events per camera (429 when full). No automatic detection events yet.
+events per camera (429 when full). Live tracking writes visible, zone, stationary
+and gone transitions for an admitted camera with recording storage. A privacy hold
+or a missing index rejects the commit. Detection-only cameras without an index do
+not persist a timeline.
 
 #### WebSocket subscriptions
 

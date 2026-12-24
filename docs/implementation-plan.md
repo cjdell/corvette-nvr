@@ -671,6 +671,14 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   Real-camera throughput, detection events and #170 field qualification remain open.
   See the PR for exact-head gates and merge status.
 
+- [PR #205: Persist live object lifecycle transitions](https://github.com/luizbon/corvette-nvr/pull/205)
+  references [#60](https://github.com/luizbon/corvette-nvr/issues/60) (`REQ-TRK-004`).
+  Live sessions start and finish a lifecycle with each stream
+  generation. `Catalog::commit_objects` uses the existing privacy lease and
+  attached recording index. Tests cover visible transitions, reconnect `gone`,
+  admission failures and the existing custom-event window. Live sub-label
+  attribution and field qualification remain open.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

@@ -1,6 +1,7 @@
 //! Application wiring: one recorder subscription per effective recording source.
 use crate::analysis::Plan;
 use crate::recording::{Archive, Recording};
+#[cfg(test)]
 use corvette_api::DecodeStats;
 use corvette_api::restream::{Mounts, Publisher};
 use corvette_config::{CorvetteConfig, EffectiveCameraConfig};
@@ -14,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
@@ -136,27 +138,8 @@ impl Authority {
     }
 }
 
-fn decode_plan(
-    cam: &EffectiveCameraConfig,
-    tier: corvette_domain::HardwareTier,
-    slots: Arc<tokio::sync::Semaphore>,
-    feed: Option<&corvette_api::HealthFeed>,
-    authority: Option<&Authority>,
-    #[cfg(unix)] model: Option<&crate::analysis::live::Model>,
-) -> Result<Plan, &'static str> {
-    let stats = feed
-        .and_then(|f| f.decode.clone())
-        .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
-    let mut plan = Plan::new(cam, tier, stats, slots).map_err(|_| "invalid tracker policy")?;
-    #[cfg(unix)]
-    if cam.mobilenet {
-        plan.model = model.cloned();
-    }
-    if let Some(Authority::Broker(client)) = authority {
-        plan.controls = client.camera(&cam.id);
-    }
-    Ok(plan)
-}
+mod decode;
+use decode::decode_plan;
 
 impl Cameras {
     pub(crate) fn prepare(
@@ -230,6 +213,7 @@ impl Cameras {
         if let Some(store) = &archive {
             catalog.attach_recordings(store.db.clone());
         }
+        let catalog = Arc::new(catalog);
         let mut inputs = BTreeMap::new();
         let mut secondary = BTreeMap::new();
         let slots = Arc::new(tokio::sync::Semaphore::new(profile.max_concurrent_decodes));
@@ -243,6 +227,7 @@ impl Cameras {
                         slots.clone(),
                         feed.as_ref(),
                         authority.as_ref(),
+                        catalog.clone(),
                         #[cfg(unix)]
                         model.as_ref(),
                     )
@@ -307,7 +292,7 @@ impl Cameras {
             inputs,
             secondary: Workers(secondary),
             mounts: Arc::new(mounts),
-            catalog: Arc::new(catalog),
+            catalog,
         })
     }
 
