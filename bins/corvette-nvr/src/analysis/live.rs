@@ -206,7 +206,12 @@ mod tests {
                 entered.send(()).expect("signal");
                 Ok(hold.recv_timeout(Duration::from_secs(5)).expect("released"))
             }));
-            let start = || tokio::spawn(plan.clone().run(bus.subscribe_decode().expect("queue")));
+            let start = || {
+                tokio::spawn(
+                    plan.clone()
+                        .run(bus.subscribe_decode().expect("queue"), None),
+                )
+            };
             let mut task = start();
             let video = source();
             send(&bus, &video, 0);

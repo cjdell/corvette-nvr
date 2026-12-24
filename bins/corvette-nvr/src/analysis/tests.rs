@@ -75,7 +75,8 @@ fn first_frame_after_gap_is_a_fresh_reference() {
     let mut session = Session {
         camera: CameraId::new("door").expect("id"),
         lifecycle: None,
-        object_catalog: None,
+        object_writer: None,
+        last_pts_us: None,
         decoder: VideoDecoder::new(DecodeBackend::Cpu),
         feedback: Feedback {
             schedule: Schedule::new(true, 5),
@@ -147,7 +148,7 @@ async fn evicted_frames_are_not_counted_as_decoder_errors() {
         };
         assert_eq!(bus.publish(Arc::new(packet)).delivered, 1);
     }
-    let worker = tokio::spawn(plan.run(sub));
+    let worker = tokio::spawn(plan.run(sub, None));
     let final_stats = *tokio::time::timeout(
         std::time::Duration::from_secs(2),
         rx.wait_for(|s| s.errors == 4),
@@ -238,7 +239,7 @@ async fn inter_frame_queue_eviction_reports_drops_and_resets_references() {
         bus.publish(packet(idx, is_keyframe, nal));
     }
 
-    let worker = tokio::spawn(plan.run(sub));
+    let worker = tokio::spawn(plan.run(sub, None));
     let final_stats = *tokio::time::timeout(
         std::time::Duration::from_secs(2),
         rx.wait_for(|s| s.frames == 2),
@@ -289,7 +290,7 @@ async fn plan_reports_request_without_claiming_a_backend_before_the_first_packet
         Arc::new(Semaphore::new(1)),
     )
     .expect("plan");
-    let worker = tokio::spawn(plan.run(sub));
+    let worker = tokio::spawn(plan.run(sub, None));
     let initial = *tokio::time::timeout(
         std::time::Duration::from_secs(2),
         rx.wait_for(|s| s.requested.is_some()),

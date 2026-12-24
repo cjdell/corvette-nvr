@@ -321,8 +321,10 @@ persistence and optional [WebSocket](#websocket-subscriptions) and
 on a blocking analysis worker, never on the ingest pump. `Catalog::commit_objects`
 applies the same admission gate in `serve`. The live session starts and finishes
 a lifecycle with its stream generation. Commits require an admitted camera and
-an attached recording index. SQLite commits run on a blocking worker. There is
-no HTTP timeline route. Live sub-label attribution and field qualification remain open.
+an attached recording index. SQLite commits run on a blocking worker through the session's original
+`ObjectWriter` and admitted lease. Persistence does not depend on HTTPS or the
+catalog allowlist. There is no HTTP timeline route. Live sub-label attribution
+and field qualification remain open.
 
 #### INT8 color crops
 

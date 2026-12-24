@@ -13,14 +13,14 @@ pub(super) fn decode_plan(
     slots: Arc<tokio::sync::Semaphore>,
     feed: Option<&corvette_api::HealthFeed>,
     authority: Option<&Authority>,
-    catalog: Arc<corvette_api::Catalog>,
+    object_db: Option<Arc<corvette_storage::StorageDb>>,
     #[cfg(unix)] model: Option<&crate::analysis::live::Model>,
 ) -> Result<Plan, &'static str> {
     let stats = feed
         .and_then(|f| f.decode.clone())
         .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
     let mut plan = Plan::new(cam, tier, stats, slots).map_err(|_| "invalid tracker policy")?;
-    plan.object_catalog = Some(catalog);
+    plan.object_db = object_db;
     #[cfg(unix)]
     if cam.mobilenet {
         plan.model = model.cloned();

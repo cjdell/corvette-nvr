@@ -23,7 +23,7 @@ const LIVE_MAX_DISAPPEARED: u8 = 2;
 #[derive(Clone)]
 pub(crate) struct Plan {
     camera: CameraId,
-    pub(crate) object_catalog: Option<Arc<corvette_api::Catalog>>,
+    pub(crate) object_db: Option<Arc<corvette_storage::StorageDb>>,
     stats: watch::Sender<DecodeStats>,
     slots: Arc<Semaphore>,
     motion: Motion,
@@ -51,7 +51,7 @@ impl Plan {
         };
         Ok(Self {
             camera: cam.id.clone(),
-            object_catalog: None,
+            object_db: None,
             stats,
             slots,
             motion: cam.motion,
@@ -67,12 +67,18 @@ impl Plan {
         })
     }
 
+    #[cfg(test)]
     fn session(&self) -> Session {
+        self.session_with_writer(None)
+    }
+
+    fn session_with_writer(&self, writer: Option<corvette_api::ObjectWriter>) -> Session {
         let tracker = self.tracker.as_ref().map(|policy| policy.build());
         Session {
             camera: self.camera.clone(),
             lifecycle: None,
-            object_catalog: self.object_catalog.clone(),
+            object_writer: writer,
+            last_pts_us: None,
             decoder: VideoDecoder::new(self.hwaccel),
             feedback: Feedback {
                 schedule: Schedule::new(self.eco, self.fps),
@@ -87,8 +93,16 @@ impl Plan {
         }
     }
 
-    pub(crate) async fn run(self, sub: PacketSubscription) {
-        let mut state = self.session();
+    pub(crate) async fn run(self, sub: PacketSubscription, lease: Option<corvette_api::Lease>) {
+        let writer = match (self.object_db.clone(), lease) {
+            (Some(db), Some(lease)) => Some(corvette_api::ObjectWriter::new(
+                lease,
+                db,
+                self.controls.clone(),
+            )),
+            _ => None,
+        };
+        let mut state = self.session_with_writer(writer);
         let mut stats = DecodeStats {
             requested: Some(self.hwaccel),
             pending: true,
@@ -104,15 +118,17 @@ impl Plan {
                 return;
             };
             if dropped != stats.dropped || state.changed(&packet) {
-                let events = state.finish_lifecycle(&packet);
+                let pts_us = state.last_pts_us.unwrap_or(0);
+                let events = state.finish_lifecycle(pts_us);
                 state.commit_async(events).await;
-                let mut next = self.session();
-                next.decoder = state.decoder.after_loss(packet.video.as_ref());
+                let mut next = self.session_with_writer(state.object_writer.clone());
+                next.decoder = state.decoder_after_loss(packet.video.as_ref());
                 state = next;
                 stats.dropped = dropped;
                 stats.pending = true;
             }
             state.source.clone_from(&packet.video);
+            state.last_pts_us = Some(packet.pts_us);
             if state.start_lifecycle(packet.video.as_ref()).is_err() {
                 tracing::error!(camera = %state.camera, "cannot start object lifecycle");
                 return;
@@ -126,6 +142,7 @@ impl Plan {
                 return;
             };
             let policy = self.motion;
+            let next_writer = state.object_writer.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 stats.decode_wait_us = elapsed(queued);
@@ -153,7 +170,7 @@ impl Plan {
                     if let Ok(Err(evidence)) = failed {
                         stats.evidence = evidence;
                     }
-                    state = self.session();
+                    state = self.session_with_writer(next_writer);
                     stats.errors += 1;
                     stats.pending = true;
                 }
@@ -197,7 +214,8 @@ struct Crop {
 struct Session {
     camera: CameraId,
     lifecycle: Option<Lifecycle>,
-    object_catalog: Option<Arc<corvette_api::Catalog>>,
+    object_writer: Option<corvette_api::ObjectWriter>,
+    last_pts_us: Option<i64>,
     decoder: VideoDecoder,
     feedback: Feedback,
     previous: Option<Arc<Luma>>,
@@ -231,50 +249,49 @@ impl Session {
     }
 
     fn commit(&self, events: &[DomainEvent]) {
-        let Some(catalog) = &self.object_catalog else {
+        let Some(writer) = &self.object_writer else {
             return;
         };
         if events.is_empty() {
             return;
         }
-        if let Err(error) = catalog.commit_objects(&self.camera, events, self.controls.as_ref()) {
+        if let Err(error) = writer.commit(events) {
             tracing::error!(camera = %self.camera, %error, "object timeline commit failed");
         }
     }
 
     async fn commit_async(&mut self, events: Vec<DomainEvent>) {
-        let Some(catalog) = self.object_catalog.clone() else {
+        let Some(writer) = self.object_writer.clone() else {
             return;
         };
         if events.is_empty() {
             return;
         }
         let camera = self.camera.clone();
-        let controls = self.controls.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            catalog.commit_objects(&camera, &events, controls.as_ref())
-        })
-        .await;
+        let result = tokio::task::spawn_blocking(move || writer.commit(&events)).await;
         match result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::error!(camera = %self.camera, %error, "object timeline commit failed");
+                tracing::error!(camera = %camera, %error, "object timeline commit failed");
             }
             Err(error) => {
-                tracing::error!(camera = %self.camera, %error, "object timeline task failed");
+                tracing::error!(camera = %camera, %error, "object timeline task failed");
             }
         }
     }
 
-    fn finish_lifecycle(&mut self, packet: &EncodedPacket) -> Vec<DomainEvent> {
+    fn finish_lifecycle(&mut self, pts_us: i64) -> Vec<DomainEvent> {
         let Some(lifecycle) = self.lifecycle.take() else {
             return Vec::new();
         };
-        let start_us = self
-            .source
-            .as_ref()
-            .map_or(0, |stream| stream.start_unix_us);
-        lifecycle.finish(start_us.saturating_add(packet.pts_us))
+        let start_us = lifecycle.start_us();
+        lifecycle.finish(start_us.saturating_add(pts_us))
+    }
+
+    fn decoder_after_loss(&mut self, source: Option<&Arc<VideoStream>>) -> VideoDecoder {
+        let requested = self.decoder.active_backend();
+        let decoder = std::mem::replace(&mut self.decoder, VideoDecoder::new(requested));
+        decoder.after_loss(source)
     }
 
     fn changed(&self, packet: &EncodedPacket) -> bool {
@@ -288,6 +305,10 @@ impl Session {
         result: Option<Inference>,
     ) -> Vec<DomainEvent> {
         if let Some(run) = complete(stats, dropped, result) {
+            self.last_pts_us = Some(
+                self.last_pts_us
+                    .map_or(run.pts_us, |last| last.max(run.pts_us)),
+            );
             let count = run.rows.len();
             let rows = run
                 .rows
@@ -430,6 +451,28 @@ impl Session {
         };
         self.previous = Some(Arc::new(frame));
         area
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let pts_us = self.last_pts_us.unwrap_or(0);
+        let events = self.finish_lifecycle(pts_us);
+        if events.is_empty() {
+            return;
+        }
+        let Some(writer) = self.object_writer.clone() else {
+            return;
+        };
+        let camera = self.camera.clone();
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        drop(tokio::task::spawn_blocking(move || {
+            if let Err(error) = writer.commit(&events) {
+                tracing::error!(camera = %camera, %error, "object timeline commit failed");
+            }
+        }));
     }
 }
 
