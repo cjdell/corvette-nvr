@@ -58,9 +58,10 @@ outcomes on GitHub; keep watching the active implementation PR independently.
 
 ## Last verified product checkpoint · after #202
 
-- PR #180 merged at `40b149e5d7326342e08ee8876a07c88290e08bb1`. Issue #183
-  tracks the live per-label tracker work. The configuration contract is not
-  live pipeline evidence.
+- PR #180 merged at `40b149e5d7326342e08ee8876a07c88290e08bb1`. PR #203
+  applies the live per-label tracker work for #183. A quiet-frame stationary
+  regression is covered at the live boundary. The configuration contract is
+  not live pipeline evidence.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
   runs **v0.1.4** alongside Frigate. [#198](https://github.com/luizbon/corvette-nvr/issues/198)
   closed after the isolated alpha.19 trial and stable #201 backport of #200.

@@ -10,7 +10,7 @@ Corvette NVR is engineered to run reliably on **10+ year-old legacy hardware** (
 
 1. **Elastic Hardware Scaling (Legacy Floor → High-End Ceiling)**
    - **Luma (`Y`-plane) Runtime-SIMD Motion:** Operates directly on decoded `Y`-plane buffers with runtime SIMD dispatch (`SSE2` baseline, `SSE4.2`, `AVX2`, `AVX-512`, `NEON`) — zero mandatory `AVX2`, preventing `SIGILL` on older CPUs.
-   - **Adaptive Eco Keyframe Decode:** Idles on keyframe-only (`I`-frame) probing and bursts to `detect_fps` sampling on motion. Live track feedback is planned.
+   - **Adaptive Eco Keyframe Decode:** Idles on keyframe-only (`I`-frame) probing and bursts to `detect_fps` sampling on motion. Live track feedback also requests crops.
    - **Zero-Cost Disabled Subsystems:** Lazy-loaded AI enrichments (Face, LPR, Audio, Whisper, CLIP, GenAI) consume **0 MB RAM** when disabled, targeting a **< 50 MB idle RSS** baseline on core 4-camera deployments.
    - **High-End Acceleration:** Unlocks `NVDEC`, `QSV`, `VAAPI` (including Intel Battlemage), `VideoToolbox`, `TensorRT` CUDA Graphs, `OpenVINO` NPU, `CoreML`/ANE, and `ROCm` on modern hardware.
 
@@ -126,7 +126,7 @@ absolute Y difference exceeds `threshold` (0–255). Suppress a frame if at
 least `lightning_threshold` percent (1–100) changed. Keep up to 256 boxes
 from four-connected groups with at least `contour_area` pixels (positive).
 These are motion measurements, not objects, alerts or triggers for recording.
-Track feedback is not wired yet.
+Track feedback is available when MobileNet is enabled.
 
 **Optional VA-API hardware decode (Linux).** Set `hwaccel: vaapi` alongside
 `decode: true` on an enabled camera (default `cpu`). At runtime on Linux, the
@@ -163,12 +163,13 @@ to false, including on Frigate import; no camera downloads a model.
 Start with one low-resolution 8-bit 4:2:0 input and `detect_fps: 1` on
 older machines. The first sample establishes a reference. On motion, one
 letterboxed crop covers the union of the planned regions, so small objects
-can lose detail. Cameras share one model. A busy model skips the sample
-rather than queuing pictures. Decode continues during inference. An already
-running CPU call can finish after a hold, reconnect or gap, but its result
-does not transfer to the new session. Recording uses its own subscription
-to the original encoded video. CPU contention and slow software decode can
-still overflow the four-packet analysis queue. Lowering `detect_fps` limits
+can lose detail. Motion and track requests both drive crops. Cameras share
+one model. A busy model skips the sample rather than queuing pictures.
+Decode continues during inference. An already running CPU call can finish
+after a hold, reconnect or gap, but its result does not transfer to the new
+session. Recording uses its own subscription to the original encoded video.
+CPU contention and slow software decode can still overflow the four-packet
+analysis queue. Lowering `detect_fps` limits
 sampling, not the cost of decoding reference pictures in a burst. Check
 `decode_dropped` under motion before relying on analysis; prefer a smaller
 existing detect stream if the host cannot keep up.

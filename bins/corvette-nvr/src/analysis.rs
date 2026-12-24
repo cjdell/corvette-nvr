@@ -310,6 +310,12 @@ impl Session {
                     let regions =
                         self.feedback
                             .regions((frame.stride, frame.height), (1, 1), boxes);
+                    // A quiet frame has no completion to advance parked tracks.
+                    if regions.is_empty()
+                        && let Some(tracker) = self.feedback.tracker.as_mut()
+                    {
+                        tracker.tick_at(frame.pts_us, &[]);
+                    }
                     stats.regions += regions.len() as u64;
                     // One CPU pass per motion sample, covering every planned region.
                     regions.into_iter().reduce(corvette_tracking::Rect::union)
@@ -832,6 +838,75 @@ mod tests {
             1,
             "the empty sample advances, but does not erase, the person track"
         );
+    }
+
+    // @REQ-TRK-003
+    #[test]
+    fn quiet_frames_recheck_parked_tracks_on_deadline() {
+        for (yaml, crop_sample) in [
+            (
+                "cameras: {door: {enabled: false, decode: true, mobilenet: true, stationary: {threshold: 1, interval: 3, max_frames: 5}}}",
+                3,
+            ),
+            (
+                "cameras: {door: {enabled: false, decode: true, mobilenet: true, stationary: {threshold: 1, interval: 5, max_frames: 2}}}",
+                2,
+            ),
+        ] {
+            let id = CameraId::new("door").expect("id");
+            let cfg = CorvetteConfig::from_yaml_str(yaml).expect("config");
+            let cam = cfg.effective_camera_state(&id).expect("camera");
+            let plan = Plan::new(
+                &cam,
+                HardwareTier::EcoLegacy,
+                watch::channel(DecodeStats::default()).0,
+                Arc::new(Semaphore::new(1)),
+            )
+            .expect("plan");
+            let mut session = plan.session();
+            let mut stats = DecodeStats::default();
+            let generation = Arc::new(());
+            let frame = |pts_us| Luma {
+                camera_id: id.clone(),
+                generation: generation.clone(),
+                start_unix_us: 0,
+                pts_us,
+                stride: 8,
+                height: 4,
+                y: vec![0; 32],
+            };
+            session.observe(frame(0), Motion::default(), &mut stats);
+            let row = corvette_inference::OwnedDetection {
+                bbox: corvette_domain::BoundingBox::new(0.25, 0.25, 0.75, 0.75).expect("box"),
+                class_id: 0,
+                label: "person".to_owned(),
+                confidence: 1.,
+            };
+            session.apply_completion(
+                &mut stats,
+                0,
+                Some(super::Inference {
+                    rows: vec![row],
+                    elapsed_us: 1,
+                    pts_us: 0,
+                }),
+            );
+            assert!(session.feedback.tracker.as_ref().expect("tracker").active()[0].stationary());
+            let detections = stats.detections;
+            let inference_runs = stats.inference_runs;
+            for sample in 1..=crop_sample {
+                let area = session.observe(frame(sample as i64), Motion::default(), &mut stats);
+                if sample == crop_sample {
+                    assert!(area.is_some(), "the parked track needs a fresh crop");
+                    assert_eq!(stats.regions, 1);
+                } else {
+                    assert!(area.is_none(), "the parked track is still parked");
+                    assert_eq!(stats.regions, 0);
+                }
+            }
+            assert_eq!(stats.inference_runs, inference_runs);
+            assert_eq!(stats.detections, detections);
+        }
     }
 
     // @REQ-TRK-002
