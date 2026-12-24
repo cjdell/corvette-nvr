@@ -592,6 +592,17 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   on the old host before closing #186. No live qualification. See PR for
   exact-head CRAP, affected mutation, deduplication,
   [CI](https://github.com/luizbon/corvette-nvr/pull/188/checks) and merge status.
+- [PR 25 / #180](https://github.com/luizbon/corvette-nvr/pull/180) tracks
+  partial #58 (REQ-TRK-002) and #8 (EPIC-08): `objects.filters` in config
+  (global and per camera, validated at parse), Frigate importer mapping that
+  resolves pixel areas and pixel-space ratios against each camera's effective
+  detect frame and maps `threshold` to the tracker promotion floor, and
+  tracker-bound export (`EffectiveCameraConfig::tracker_filter`).
+  [Config regressions](../crates/corvette-config/tests/object_filters.rs).
+  See the PR for exact-head CRAP, affected mutation, deduplication,
+  [CI](https://github.com/luizbon/corvette-nvr/pull/180/checks) and merge status.
+  Wiring the merged bounds into tracker construction in the live path is
+  [#183](https://github.com/luizbon/corvette-nvr/issues/183).
 
 - [PR 24r / #190](https://github.com/luizbon/corvette-nvr/pull/190) tracks
   #189 (REQ-DET-003, related #186 and #170). Compare the six pinned MobileNet
