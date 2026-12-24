@@ -58,7 +58,7 @@ impl Worker {
             stats.inference_busy += 1;
             return;
         }
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
         for offset in 0..self.slots.len() {
             let index = (start + offset) % self.slots.len();
             let slot = self.slots[index].clone();
@@ -342,6 +342,32 @@ mod tests {
         });
         empty.submit(&mut jobs, crop(3, 0), &masks, &mut stats);
         assert_eq!(stats.inference_busy, 2);
+    }
+
+    // @REQ-FND-001
+    #[tokio::test]
+    async fn pool_skips_a_locked_slot_without_losing_the_crop() {
+        let first: Box<Detect> = Box::new(|_, _, _| Ok(rows(1)));
+        let second: Box<Detect> = Box::new(|_, _, _| Ok(rows(2)));
+        let worker = Arc::new(Worker {
+            load_us: 42,
+            slots: vec![Arc::new(Mutex::new(first)), Arc::new(Mutex::new(second))],
+            next: Default::default(),
+        });
+        let guard = worker.slots[0].clone().lock_owned().await;
+        worker.next.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut jobs = JoinSet::new();
+        let mut stats = DecodeStats::default();
+        worker.submit(&mut jobs, crop(4, 0), &Masks::default(), &mut stats);
+        let run = tokio::time::timeout(Duration::from_secs(2), jobs.join_next())
+            .await
+            .expect("job deadline")
+            .expect("job")
+            .expect("join")
+            .expect("inference");
+        assert_eq!((run.pts_us, run.rows.len()), (4, 2));
+        assert_eq!(stats.inference_busy, 0);
+        drop(guard);
     }
 
     // @REQ-DET-003
