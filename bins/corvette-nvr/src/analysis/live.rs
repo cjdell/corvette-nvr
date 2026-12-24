@@ -1,27 +1,31 @@
 //! One CPU model shared across cameras. Reserve it before handing off any planes.
 use super::{Arc, Crop, DecodeStats, Inference, JoinSet, Masks, elapsed};
-use corvette_inference::{I420, ModelError, legacy::MobileNet};
+use corvette_inference::{I420, ModelError, OwnedDetection, legacy::MobileNet};
 use corvette_tracking::Rect;
 use std::{path::Path, time::Instant};
 use tokio::sync::Mutex;
 
-type Count = dyn FnMut(&I420<'_>, Rect, &Masks) -> Result<usize, ModelError> + Send;
+type Detect = dyn FnMut(&I420<'_>, Rect, &Masks) -> Result<Vec<OwnedDetection>, ModelError> + Send;
 pub(crate) type Model = Arc<Worker>;
 
 pub(crate) struct Worker {
     pub(super) load_us: u64,
-    count: Arc<Mutex<Box<Count>>>,
+    detect: Arc<Mutex<Box<Detect>>>,
 }
 
 pub(crate) fn load(base: &Path) -> Result<Model, &'static str> {
     let start = Instant::now();
     let mut model =
         MobileNet::load(base, &[]).map_err(|_| "cannot load pinned mobilenet.tflite")?;
-    let count: Box<Count> =
-        Box::new(move |picture, area, masks| Ok(model.detect(picture, area, masks)?.count()));
+    let detect: Box<Detect> = Box::new(move |picture, area, masks| {
+        Ok(model
+            .detect(picture, area, masks)?
+            .map(OwnedDetection::from)
+            .collect())
+    });
     Ok(Arc::new(Worker {
         load_us: elapsed(start),
-        count: Arc::new(Mutex::new(count)),
+        detect: Arc::new(Mutex::new(detect)),
     }))
 }
 
@@ -33,7 +37,7 @@ impl Worker {
         masks: &Masks,
         stats: &mut DecodeStats,
     ) {
-        let Ok(mut count) = self.count.clone().try_lock_owned() else {
+        let Ok(mut detect) = self.detect.clone().try_lock_owned() else {
             stats.inference_busy += 1;
             return;
         };
@@ -44,9 +48,9 @@ impl Worker {
             let [u, v] = crop.chroma?;
             let picture =
                 I420::from_planes((frame.stride, frame.height), [&frame.y, &u, &v]).ok()?;
-            let boxes = count(&picture, crop.area, &masks).ok()?;
+            let rows = detect(&picture, crop.area, &masks).ok()?;
             Some(Inference {
-                boxes,
+                rows,
                 elapsed_us: elapsed(start),
                 pts_us: frame.pts_us,
             })
@@ -113,7 +117,18 @@ mod tests {
         assert_eq!((report.delivered, report.dropped_oldest), (1, 0));
     }
 
-    fn setup(count: Box<Count>) -> (Plan, PacketBus, watch::Receiver<DecodeStats>) {
+    fn rows(count: usize) -> Vec<OwnedDetection> {
+        (0..count)
+            .map(|_| OwnedDetection {
+                bbox: corvette_domain::BoundingBox::new(0., 0., 0.1, 0.1).expect("box"),
+                class_id: 0,
+                label: "person".to_owned(),
+                confidence: 1.,
+            })
+            .collect()
+    }
+
+    fn setup(detect: Box<Detect>) -> (Plan, PacketBus, watch::Receiver<DecodeStats>) {
         let id = CameraId::new("door").expect("id");
         let cfg =
             CorvetteConfig::from_yaml_str("cameras: {door: {enabled: false}}").expect("config");
@@ -123,10 +138,11 @@ mod tests {
             HardwareTier::EcoLegacy,
             tx,
             Arc::new(Semaphore::new(1)),
-        );
+        )
+        .expect("plan");
         plan.model = Some(Arc::new(Worker {
             load_us: 42,
-            count: Arc::new(Mutex::new(count)),
+            detect: Arc::new(Mutex::new(detect)),
         }));
         (plan, PacketBus::new(id), rx)
     }
@@ -188,9 +204,9 @@ mod tests {
             send(&bus, &new, 0);
             let fresh = wait(&mut rx, |s| s.frames == prior + 1).await;
             assert_eq!(fresh.samples, prior + 1);
-            release.send(99).expect("old inference");
-            drop(plan.model.as_ref().expect("model").count.lock().await);
-            release.send(2).expect("new inference");
+            release.send(rows(99)).expect("old inference");
+            drop(plan.model.as_ref().expect("model").detect.lock().await);
+            release.send(rows(2)).expect("new inference");
             send(&bus, &new, 1);
             let s = wait(&mut rx, |s| s.detections >= 2).await;
             assert_eq!(

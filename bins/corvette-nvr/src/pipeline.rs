@@ -143,11 +143,11 @@ fn decode_plan(
     feed: Option<&corvette_api::HealthFeed>,
     authority: Option<&Authority>,
     #[cfg(unix)] model: Option<&crate::analysis::live::Model>,
-) -> Plan {
+) -> Result<Plan, &'static str> {
     let stats = feed
         .and_then(|f| f.decode.clone())
         .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
-    let mut plan = Plan::new(cam, tier, stats, slots);
+    let mut plan = Plan::new(cam, tier, stats, slots).map_err(|_| "invalid tracker policy")?;
     #[cfg(unix)]
     if cam.mobilenet {
         plan.model = model.cloned();
@@ -155,7 +155,7 @@ fn decode_plan(
     if let Some(Authority::Broker(client)) = authority {
         plan.controls = client.camera(&cam.id);
     }
-    plan
+    Ok(plan)
 }
 
 impl Cameras {
@@ -232,17 +232,20 @@ impl Cameras {
         let mut secondary = BTreeMap::new();
         let slots = Arc::new(tokio::sync::Semaphore::new(profile.max_concurrent_decodes));
         for (plan, cam, feed, publisher, privacy, detection) in plans {
-            let mut decode = detection.as_ref().map(|_| {
-                decode_plan(
-                    &cam,
-                    profile.tier,
-                    slots.clone(),
-                    feed.as_ref(),
-                    authority.as_ref(),
-                    #[cfg(unix)]
-                    model.as_ref(),
-                )
-            });
+            let mut decode = detection
+                .as_ref()
+                .map(|_| {
+                    decode_plan(
+                        &cam,
+                        profile.tier,
+                        slots.clone(),
+                        feed.as_ref(),
+                        authority.as_ref(),
+                        #[cfg(unix)]
+                        model.as_ref(),
+                    )
+                })
+                .transpose()?;
             if let (Some(main), Some(config)) = (&plan, &detection)
                 && main.url != config.url
             {
@@ -969,7 +972,8 @@ cameras:
             corvette_domain::HardwareTier::EcoLegacy,
             tx,
             Arc::new(tokio::sync::Semaphore::new(1)),
-        );
+        )
+        .expect("plan");
         let task = tokio::spawn(plan.run(sub));
         tokio::time::timeout(Duration::from_secs(1), stats.wait_for(|s| s.errors == 4))
             .await

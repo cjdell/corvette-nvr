@@ -3,7 +3,7 @@
 mod lifecycle;
 pub use lifecycle::Lifecycle;
 mod tracks;
-pub use tracks::{Detection, Filter, MAX_DETECTIONS, Track, Tracker};
+pub use tracks::{Detection, Filter, MAX_DETECTIONS, Track, Tracker, TrackerPolicy};
 mod difference;
 mod polygon;
 /// Wire and model limits are in UTF-8 bytes, not character counts.

@@ -1,6 +1,35 @@
 //! Bounded crop planning, dispatch and model output decoding. Optional offline CPU inference.
 mod decode;
 pub use decode::{Decoder, Detection, Output};
+
+/// An owned detector row that can cross a worker-thread boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OwnedDetection {
+    pub bbox: BoundingBox,
+    pub class_id: usize,
+    pub label: String,
+    pub confidence: f32,
+}
+impl OwnedDetection {
+    pub fn as_detection(&self) -> Detection<'_> {
+        Detection {
+            bbox: self.bbox,
+            class_id: self.class_id,
+            label: &self.label,
+            confidence: self.confidence,
+        }
+    }
+}
+impl From<Detection<'_>> for OwnedDetection {
+    fn from(detection: Detection<'_>) -> Self {
+        Self {
+            bbox: detection.bbox,
+            class_id: detection.class_id,
+            label: detection.label.to_owned(),
+            confidence: detection.confidence,
+        }
+    }
+}
 mod batch;
 #[cfg(unix)]
 mod crop;
