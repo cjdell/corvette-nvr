@@ -54,6 +54,10 @@ impl Worker {
         masks: &Masks,
         stats: &mut DecodeStats,
     ) {
+        if !jobs.is_empty() {
+            stats.inference_busy += 1;
+            return;
+        }
         if self.slots.is_empty() {
             stats.inference_busy += 1;
             return;
@@ -307,10 +311,10 @@ mod tests {
         let mut session_b = plan.session();
         let mut session_c = plan.session();
         let mut stats = DecodeStats::default();
-        session_a.submit(&worker, crop(0, 0), &masks, &mut stats);
-        session_a.submit(&worker, crop(1, 1), &masks, &mut stats);
-        session_b.submit(&worker, crop(2, 1), &masks, &mut stats);
-        session_c.submit(&worker, crop(3, 0), &masks, &mut stats);
+        worker.submit(&mut session_a.jobs, crop(0, 0), &masks, &mut stats);
+        worker.submit(&mut session_a.jobs, crop(1, 1), &masks, &mut stats);
+        worker.submit(&mut session_b.jobs, crop(2, 1), &masks, &mut stats);
+        worker.submit(&mut session_c.jobs, crop(3, 0), &masks, &mut stats);
         assert_eq!(stats.inference_busy, 2);
         tokio::time::timeout(Duration::from_secs(2), started_a.recv())
             .await
@@ -381,8 +385,8 @@ mod tests {
         let first = crop(1_000_000, 0);
         let mut second = crop(2_000_000, 0);
         Arc::get_mut(&mut second.frame).expect("frame").generation = first.frame.generation.clone();
-        session.submit(&worker, first, &plan.masks, &mut stats);
-        session.submit(&worker, second, &plan.masks, &mut stats);
+        worker.submit(&mut session.jobs, first, &plan.masks, &mut stats);
+        worker.submit(&mut session.jobs, second, &plan.masks, &mut stats);
         assert_eq!(stats.inference_busy, 1);
         release.send(()).expect("release");
         let run = tokio::time::timeout(Duration::from_secs(3), session.jobs.join_next())

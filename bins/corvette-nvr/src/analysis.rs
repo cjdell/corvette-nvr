@@ -127,7 +127,7 @@ impl Plan {
                     #[cfg(unix)]
                     if let Some(model) = &self.model {
                         for crop in crops {
-                            state.submit(model, crop, &self.masks, &mut stats);
+                            model.submit(&mut state.jobs, crop, &self.masks, &mut stats);
                         }
                     }
                     #[cfg(not(unix))]
@@ -190,15 +190,6 @@ struct Session {
     controls: Option<corvette_api::MqttCamera>,
 }
 impl Session {
-    #[cfg(unix)]
-    fn submit(&mut self, model: &live::Model, crop: Crop, masks: &Masks, stats: &mut DecodeStats) {
-        if !self.jobs.is_empty() {
-            stats.inference_busy += 1;
-            return;
-        }
-        model.submit(&mut self.jobs, crop, masks, stats);
-    }
-
     fn changed(&self, packet: &EncodedPacket) -> bool {
         matches!((&self.source, &packet.video), (Some(a), Some(b)) if !Arc::ptr_eq(a, b))
     }
