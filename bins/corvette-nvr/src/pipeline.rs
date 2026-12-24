@@ -211,12 +211,13 @@ impl Cameras {
         }
         let requested = plans.iter().filter(|(_, cam, ..)| cam.mobilenet).count();
         let model_slots = profile.max_concurrent_inferences.min(requested);
+        let has_requested = requested > 0;
         #[cfg(unix)]
-        let model = (requested > 0)
+        let model = has_requested
             .then(|| crate::analysis::live::load(base, model_slots))
             .transpose()?;
         #[cfg(not(unix))]
-        if requested > 0 {
+        if has_requested {
             return Err("MobileNet requires Unix");
         }
         // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
@@ -589,7 +590,11 @@ mod tests {
             &yaml.replace("mobilenet: true", "mobilenet: true\n    enabled: false"),
         )
         .expect("disabled");
-        assert!(prepare(&inactive, root.path()).is_ok());
+        let inactive_cameras = prepare(&inactive, root.path()).expect("disabled");
+        let gate = inactive_cameras.inputs[&CameraId::new("gate").expect("id")]
+            .as_ref()
+            .expect("input");
+        assert!(gate.decode.as_ref().expect("plan").model.is_none());
         let cfg = CorvetteConfig::from_yaml_str(yaml).expect("opt-in");
         assert!(prepare(&cfg, root.path()).is_err());
         std::fs::write(root.path().join("mobilenet.tflite"), b"wrong").expect("file");
