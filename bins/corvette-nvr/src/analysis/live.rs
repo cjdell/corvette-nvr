@@ -1,8 +1,13 @@
-//! One CPU model shared across cameras. Reserve it before handing off any planes.
+//! A bounded CPU detector pool shared across cameras. Reserve a free slot
+//! before handing off any planes.
 use super::{Arc, Crop, DecodeStats, Inference, JoinSet, Masks, elapsed};
 use corvette_inference::{I420, ModelError, OwnedDetection, legacy::MobileNet};
 use corvette_tracking::Rect;
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
+};
 use tokio::sync::Mutex;
 
 type Detect = dyn FnMut(&I420<'_>, Rect, &Masks) -> Result<Vec<OwnedDetection>, ModelError> + Send;
@@ -10,26 +15,38 @@ pub(crate) type Model = Arc<Worker>;
 
 pub(crate) struct Worker {
     pub(super) load_us: u64,
-    detect: Arc<Mutex<Box<Detect>>>,
+    slots: Vec<Arc<Mutex<Box<Detect>>>>,
+    next: AtomicUsize,
 }
 
-pub(crate) fn load(base: &Path) -> Result<Model, &'static str> {
+pub(crate) fn load(base: &Path, count: usize) -> Result<Model, &'static str> {
     let start = Instant::now();
-    let mut model =
-        MobileNet::load(base, &[]).map_err(|_| "cannot load pinned mobilenet.tflite")?;
-    let detect: Box<Detect> = Box::new(move |picture, area, masks| {
-        Ok(model
-            .detect(picture, area, masks)?
-            .map(OwnedDetection::from)
-            .collect())
-    });
+    let count = count.max(1);
+    let mut slots = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut model =
+            MobileNet::load(base, &[]).map_err(|_| "cannot load pinned mobilenet.tflite")?;
+        let detect: Box<Detect> = Box::new(move |picture, area, masks| {
+            Ok(model
+                .detect(picture, area, masks)?
+                .map(OwnedDetection::from)
+                .collect())
+        });
+        slots.push(Arc::new(Mutex::new(detect)));
+    }
     Ok(Arc::new(Worker {
         load_us: elapsed(start),
-        detect: Arc::new(Mutex::new(detect)),
+        slots,
+        next: AtomicUsize::new(0),
     }))
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(super) fn submit(
         &self,
         jobs: &mut JoinSet<Option<Inference>>,
@@ -37,24 +54,34 @@ impl Worker {
         masks: &Masks,
         stats: &mut DecodeStats,
     ) {
-        let Ok(mut detect) = self.detect.clone().try_lock_owned() else {
+        if self.slots.is_empty() {
             stats.inference_busy += 1;
             return;
-        };
-        let masks = masks.clone();
-        jobs.spawn_blocking(move || {
-            let start = Instant::now();
-            let frame = crop.frame;
-            let [u, v] = crop.chroma?;
-            let picture =
-                I420::from_planes((frame.stride, frame.height), [&frame.y, &u, &v]).ok()?;
-            let rows = detect(&picture, crop.area, &masks).ok()?;
-            Some(Inference {
-                rows,
-                elapsed_us: elapsed(start),
-                pts_us: frame.pts_us,
-            })
-        });
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        for offset in 0..self.slots.len() {
+            let index = (start + offset) % self.slots.len();
+            let slot = self.slots[index].clone();
+            let Ok(mut detect) = slot.try_lock_owned() else {
+                continue;
+            };
+            let masks = masks.clone();
+            jobs.spawn_blocking(move || {
+                let start = Instant::now();
+                let frame = crop.frame;
+                let [u, v] = crop.chroma?;
+                let picture =
+                    I420::from_planes((frame.stride, frame.height), [&frame.y, &u, &v]).ok()?;
+                let rows = detect(&picture, crop.area, &masks).ok()?;
+                Some(Inference {
+                    rows,
+                    elapsed_us: elapsed(start),
+                    pts_us: frame.pts_us,
+                })
+            });
+            return;
+        }
+        stats.inference_busy += 1;
     }
 }
 
@@ -129,6 +156,10 @@ mod tests {
     }
 
     fn setup(detect: Box<Detect>) -> (Plan, PacketBus, watch::Receiver<DecodeStats>) {
+        setup_slots(vec![detect])
+    }
+
+    fn setup_slots(detects: Vec<Box<Detect>>) -> (Plan, PacketBus, watch::Receiver<DecodeStats>) {
         let id = CameraId::new("door").expect("id");
         let cfg =
             CorvetteConfig::from_yaml_str("cameras: {door: {enabled: false}}").expect("config");
@@ -142,7 +173,11 @@ mod tests {
         .expect("plan");
         plan.model = Some(Arc::new(Worker {
             load_us: 42,
-            detect: Arc::new(Mutex::new(detect)),
+            slots: detects
+                .into_iter()
+                .map(|detect| Arc::new(Mutex::new(detect)))
+                .collect(),
+            next: Default::default(),
         }));
         (plan, PacketBus::new(id), rx)
     }
@@ -205,7 +240,7 @@ mod tests {
             let fresh = wait(&mut rx, |s| s.frames == prior + 1).await;
             assert_eq!(fresh.samples, prior + 1);
             release.send(rows(99)).expect("old inference");
-            drop(plan.model.as_ref().expect("model").detect.lock().await);
+            drop(plan.model.as_ref().expect("model").slots[0].lock().await);
             release.send(rows(2)).expect("new inference");
             send(&bus, &new, 1);
             let s = wait(&mut rx, |s| s.detections >= 2).await;
@@ -220,6 +255,93 @@ mod tests {
             );
             task.abort();
         }
+    }
+
+    fn crop(pts_us: i64, left: usize) -> Crop {
+        let frame = corvette_media::decode::Luma {
+            camera_id: CameraId::new("door").expect("id"),
+            generation: Arc::new(()),
+            start_unix_us: 0,
+            pts_us,
+            stride: 2,
+            height: 2,
+            y: vec![0; 4],
+        };
+        Crop {
+            frame: Arc::new(frame),
+            chroma: Some([vec![0], vec![0]]),
+            area: Rect {
+                left,
+                top: 0,
+                right: left + 1,
+                bottom: 1,
+            },
+        }
+    }
+
+    // @REQ-FND-001
+    #[tokio::test]
+    async fn pool_preserves_crop_identity_and_bounds_admission() {
+        let (release_a, hold_a) = mpsc::channel();
+        let (release_b, hold_b) = mpsc::channel();
+        let (entered_a, mut started_a) = tokio::sync::mpsc::unbounded_channel();
+        let (entered_b, mut started_b) = tokio::sync::mpsc::unbounded_channel();
+        let first: Box<Detect> = Box::new(move |_, area, _| {
+            entered_a.send(()).expect("signal");
+            hold_a
+                .recv_timeout(Duration::from_secs(5))
+                .expect("released");
+            Ok(rows(if area.left == 0 { 1 } else { 2 }))
+        });
+        let second: Box<Detect> = Box::new(move |_, area, _| {
+            entered_b.send(()).expect("signal");
+            hold_b
+                .recv_timeout(Duration::from_secs(5))
+                .expect("released");
+            Ok(rows(if area.left == 0 { 1 } else { 2 }))
+        });
+        let worker = Arc::new(Worker {
+            load_us: 42,
+            slots: vec![Arc::new(Mutex::new(first)), Arc::new(Mutex::new(second))],
+            next: Default::default(),
+        });
+        let mut jobs = JoinSet::new();
+        let mut stats = DecodeStats::default();
+        let masks = Masks::default();
+        worker.submit(&mut jobs, crop(0, 0), &masks, &mut stats);
+        worker.submit(&mut jobs, crop(1, 1), &masks, &mut stats);
+        tokio::time::timeout(Duration::from_secs(2), started_a.recv())
+            .await
+            .expect("first worker")
+            .expect("first crop");
+        tokio::time::timeout(Duration::from_secs(2), started_b.recv())
+            .await
+            .expect("second worker")
+            .expect("second crop");
+        worker.submit(&mut jobs, crop(2, 0), &masks, &mut stats);
+        assert_eq!(stats.inference_busy, 1);
+        release_a.send(()).expect("release first");
+        release_b.send(()).expect("release second");
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let run = tokio::time::timeout(Duration::from_secs(3), jobs.join_next())
+                .await
+                .expect("job deadline")
+                .expect("job")
+                .expect("join")
+                .expect("inference");
+            seen.push((run.pts_us, run.rows.len()));
+        }
+        seen.sort();
+        assert_eq!(seen, vec![(0, 1), (1, 2)]);
+        assert!(jobs.is_empty());
+        let empty = Arc::new(Worker {
+            load_us: 0,
+            slots: Vec::new(),
+            next: Default::default(),
+        });
+        empty.submit(&mut jobs, crop(3, 0), &masks, &mut stats);
+        assert_eq!(stats.inference_busy, 2);
     }
 
     // @REQ-DET-003

@@ -40,6 +40,8 @@ pub struct RuntimeProfile {
     pub default_eco_keyframe_idle: bool,
     /// Maximum concurrent hardware/CPU decode workers.
     pub max_concurrent_decodes: usize,
+    /// Maximum concurrent live detector instances.
+    pub max_concurrent_inferences: usize,
 }
 
 impl RuntimeProfile {
@@ -52,18 +54,21 @@ impl RuntimeProfile {
                 worker_threads: logical_cores.clamp(1, 2),
                 default_eco_keyframe_idle: true,
                 max_concurrent_decodes: 1,
+                max_concurrent_inferences: 1,
             },
             HardwareTier::Balanced => Self {
                 tier,
                 worker_threads: logical_cores.clamp(1, 4),
                 default_eco_keyframe_idle: true,
                 max_concurrent_decodes: 2,
+                max_concurrent_inferences: logical_cores.clamp(1, 4),
             },
             HardwareTier::HighThroughput => Self {
                 tier,
                 worker_threads: logical_cores.max(1),
                 default_eco_keyframe_idle: false,
                 max_concurrent_decodes: logical_cores.clamp(2, 16),
+                max_concurrent_inferences: logical_cores.clamp(2, 16),
             },
         }
     }
@@ -189,16 +194,19 @@ mod tests {
         assert_eq!(eco.worker_threads, 2);
         assert!(eco.default_eco_keyframe_idle);
         assert_eq!(eco.max_concurrent_decodes, 1);
+        assert_eq!(eco.max_concurrent_inferences, 1);
 
         let balanced = RuntimeProfile::for_tier(HardwareTier::Balanced, 8);
         assert_eq!(balanced.worker_threads, 4);
         assert!(balanced.default_eco_keyframe_idle);
         assert_eq!(balanced.max_concurrent_decodes, 2);
+        assert_eq!(balanced.max_concurrent_inferences, 4);
 
         let high = RuntimeProfile::for_tier(HardwareTier::HighThroughput, 32);
         assert_eq!(high.worker_threads, 32);
         assert!(!high.default_eco_keyframe_idle);
         assert_eq!(high.max_concurrent_decodes, 16);
+        assert_eq!(high.max_concurrent_inferences, 16);
 
         assert_eq!(bytes_to_mib(8 * 1024 * 1024), 8);
         let host = probe_host_capabilities();
