@@ -488,3 +488,90 @@ fn no_orphan_events_for_tentative_or_malformed_detections() {
         assert!(life.finish(15).is_empty());
     }
 }
+
+// @REQ-TRK-002
+#[test]
+fn per_label_bounds_and_promotion_floors_are_independent() {
+    use corvette_tracking::{TrackerPolicy, Zones};
+    use std::collections::BTreeMap;
+
+    let default = Filter::new(0.0..=1.0, 0.0..=f32::MAX, 0.5).expect("default");
+    let mut filters = BTreeMap::new();
+    filters.insert(
+        "person".to_owned(),
+        Filter::new(0.2..=1.0, 0.0..=f32::MAX, 0.8).expect("person"),
+    );
+    filters.insert(
+        "car".to_owned(),
+        Filter::new(0.1..=0.4, 0.0..=f32::MAX, 0.6).expect("car"),
+    );
+    let policy =
+        TrackerPolicy::new(8, 2, default, filters, Zones::default(), None).expect("policy");
+    let mut t = policy.build();
+    let large = |label: &'static str, class_id: usize, score: f32| -> Detection<'static> {
+        Detection {
+            bbox: BoundingBox::new(0., 0., 0.5, 0.5).expect("large box"),
+            class_id,
+            label,
+            confidence: score,
+        }
+    };
+    let small_person = person(0., 0.9);
+    t.tick(&[small_person, large("car", 1, 0.9), large("person", 0, 0.3)]);
+    assert_eq!(t.active().len(), 2, "the rejected box seeds no track");
+    let person_track = t
+        .active()
+        .iter()
+        .find(|track| track.class_id() == 0)
+        .expect("person track");
+    assert!(!person_track.confirmed());
+    assert_eq!(person_track.score(), 0.3);
+    let id = person_track.id();
+
+    t.tick(&[large("person", 0, 0.9)]);
+    let track = t
+        .active()
+        .iter()
+        .find(|track| track.id() == id)
+        .expect("same person track");
+    assert!(
+        !track.confirmed(),
+        "the two-score median is below the floor"
+    );
+    t.tick(&[large("person", 0, 0.9)]);
+    let track = t
+        .active()
+        .iter()
+        .find(|track| track.id() == id)
+        .expect("same person track");
+    assert!(
+        track.confirmed(),
+        "only the person floor promotes this track"
+    );
+}
+
+// @REQ-TRK-002
+#[test]
+fn an_unconfigured_label_uses_the_default_filter() {
+    use corvette_tracking::{TrackerPolicy, Zones};
+    use std::collections::BTreeMap;
+
+    let default = Filter::new(0.0..=1.0, 0.0..=f32::MAX, 0.5).expect("default");
+    let policy =
+        TrackerPolicy::new(4, 2, default, BTreeMap::new(), Zones::default(), None).expect("policy");
+    let mut t = policy.build();
+    let dog = Detection {
+        bbox: BoundingBox::new(0., 0., 0.5, 0.5).expect("box"),
+        class_id: 2,
+        label: "dog",
+        confidence: 0.4,
+    };
+    t.tick(&[dog]);
+    assert_eq!(t.active().len(), 1);
+    assert!(!t.active()[0].confirmed());
+    t.tick(&[Detection {
+        confidence: 0.9,
+        ..dog
+    }]);
+    assert!(t.active()[0].confirmed());
+}

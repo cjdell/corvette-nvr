@@ -602,7 +602,8 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   See the PR for exact-head CRAP, affected mutation, deduplication,
   [CI](https://github.com/luizbon/corvette-nvr/pull/180/checks) and merge status.
   Wiring the merged bounds into tracker construction in the live path is
-  [#183](https://github.com/luizbon/corvette-nvr/issues/183).
+  [#183](https://github.com/luizbon/corvette-nvr/issues/183). Merged as
+  `40b149e5d7326342e08ee8876a07c88290e08bb1`; #183 remains open.
 
 - [PR 24r / #190](https://github.com/luizbon/corvette-nvr/pull/190) tracks
   #189 (REQ-DET-003, related #186 and #170). Compare the six pinned MobileNet
@@ -649,6 +650,16 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   late updates, isolation and bounded queues. See PR for exact-head CRAP,
   mutation, deduplication, [CI](https://github.com/luizbon/corvette-nvr/pull/202/checks)
   and merge outcome. Separate detect clocks and field comparison remain open.
+
+- [PR #203: Apply effective per-label filters in live camera analysis](https://github.com/luizbon/corvette-nvr/pull/203)
+  tracks [#183](https://github.com/luizbon/corvette-nvr/issues/183) (`REQ-TRK-002`)
+  and references #58, #57 and #170. `TrackerPolicy` carries default and per-label
+  bounds, zones and stationary policy. Live model completions own their rows,
+  tick the tracker once per result and start a fresh tracker after reconnect.
+  Tests cover two labels, two camera overrides, empty results, stale generations
+  and motion-only sessions. See the PR for exact-head CRAP, mutation,
+  deduplication, [CI](https://github.com/luizbon/corvette-nvr/pull/203/checks)
+  and merge status. Live field qualification and detection events remain open.
 
 ## After M2
 

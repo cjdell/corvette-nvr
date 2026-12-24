@@ -5,7 +5,7 @@ use crate::recording::{Observation, Reporter};
 use corvette_api::DecodeStats;
 use corvette_config::EffectiveCameraConfig;
 use corvette_domain::{DecodeBackend, HardwareTier};
-use corvette_inference::Feedback;
+use corvette_inference::{Feedback, OwnedDetection};
 use corvette_media::{
     EncodedPacket, PacketSubscription, VideoStream,
     decode::{Luma, VideoDecoder},
@@ -14,6 +14,9 @@ use corvette_tracking::{Detector, Masks, Motion, Schedule};
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
+
+const LIVE_MAX_ACTIVE_TRACKS: usize = 16;
+const LIVE_MAX_DISAPPEARED: u8 = 2;
 
 #[derive(Clone)]
 pub(crate) struct Plan {
@@ -25,6 +28,7 @@ pub(crate) struct Plan {
     pub(crate) model: Option<live::Model>,
     pub(crate) reporter: Reporter,
     pub(crate) controls: Option<corvette_api::MqttCamera>,
+    tracker: Option<corvette_tracking::TrackerPolicy>,
     eco: bool,
     fps: u8,
     hwaccel: DecodeBackend,
@@ -35,8 +39,13 @@ impl Plan {
         tier: HardwareTier,
         stats: watch::Sender<DecodeStats>,
         slots: Arc<Semaphore>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, corvette_config::ConfigError> {
+        let tracker = if cam.mobilenet {
+            Some(cam.tracker_policy(LIVE_MAX_ACTIVE_TRACKS, LIVE_MAX_DISAPPEARED)?)
+        } else {
+            None
+        };
+        Ok(Self {
             stats,
             slots,
             motion: cam.motion,
@@ -45,18 +54,20 @@ impl Plan {
             model: None,
             reporter: Default::default(),
             controls: None,
+            tracker,
             eco: tier == HardwareTier::EcoLegacy || cam.eco_keyframe_idle,
             fps: cam.detect_fps,
             hwaccel: cam.hwaccel,
-        }
+        })
     }
 
     fn session(&self) -> Session {
+        let tracker = self.tracker.as_ref().map(|policy| policy.build());
         Session {
             decoder: VideoDecoder::new(self.hwaccel),
             feedback: Feedback {
                 schedule: Schedule::new(self.eco, self.fps),
-                tracker: None,
+                tracker,
             },
             previous: None,
             source: None,
@@ -141,7 +152,7 @@ fn elapsed(start: Instant) -> u64 {
 }
 
 struct Inference {
-    boxes: usize,
+    rows: Vec<OwnedDetection>,
     elapsed_us: u64,
     pts_us: i64,
 }
@@ -154,7 +165,7 @@ fn complete(stats: &mut DecodeStats, dropped: u64, result: Option<Inference>) ->
     }
     if let Some(run) = &result {
         stats.inference_runs += 1;
-        stats.detections += run.boxes as u64;
+        stats.detections += run.rows.len() as u64;
         stats.inference_us = run.elapsed_us;
     } else {
         stats.inference_errors += 1;
@@ -183,6 +194,27 @@ impl Session {
         matches!((&self.source, &packet.video), (Some(a), Some(b)) if !Arc::ptr_eq(a, b))
     }
 
+    fn apply_completion(
+        &mut self,
+        stats: &mut DecodeStats,
+        dropped: u64,
+        result: Option<Inference>,
+    ) {
+        if let Some(run) = complete(stats, dropped, result) {
+            let count = run.rows.len();
+            if let Some(tracker) = self.feedback.tracker.as_mut() {
+                let rows = run
+                    .rows
+                    .iter()
+                    .map(OwnedDetection::as_detection)
+                    .collect::<Vec<_>>();
+                tracker.tick_at(run.pts_us, &rows);
+            }
+            self.reporter
+                .report(self.source.as_ref(), run.pts_us, Observation::Boxes(count));
+        }
+    }
+
     // Only the current decoder session can apply a completion. A gap, hold or
     // reconnect drops its JoinSet, even when the CPU call cannot be interrupted.
     async fn next(
@@ -195,9 +227,7 @@ impl Session {
             tokio::select! {
                 biased;
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                    if let Some(run) = complete(stats, sub.dropped_count(), result.ok().flatten()) {
-                        self.reporter.report(self.source.as_ref(), run.pts_us, Observation::Boxes(run.boxes));
-                    }
+                    self.apply_completion(stats, sub.dropped_count(), result.ok().flatten());
                     tx.send_replace(*stats);
                 }
                 packet = sub.recv_with_loss() => return packet,
@@ -365,8 +395,16 @@ mod tests {
     fn completions_are_cumulative_until_a_gap_invalidates_the_worker() {
         let mut stats = DecodeStats::default();
         let run = |boxes, elapsed_us| {
+            let rows = (0..boxes)
+                .map(|_| corvette_inference::OwnedDetection {
+                    bbox: corvette_domain::BoundingBox::new(0., 0., 0.1, 0.1).expect("box"),
+                    class_id: 0,
+                    label: "person".to_owned(),
+                    confidence: 1.,
+                })
+                .collect();
             Some(super::Inference {
-                boxes,
+                rows,
                 elapsed_us,
                 pts_us: 42,
             })
@@ -405,7 +443,8 @@ mod tests {
                 tier,
                 watch::channel(DecodeStats::default()).0,
                 Arc::new(Semaphore::new(1)),
-            );
+            )
+            .expect("plan");
             let mut session = plan.session();
             assert_eq!(session.feedback.decode(0, false), !eco);
             assert!(session.feedback.schedule.sample(0));
@@ -474,7 +513,8 @@ mod tests {
             HardwareTier::EcoLegacy,
             tx,
             Arc::new(Semaphore::new(1)),
-        );
+        )
+        .expect("plan");
         for pts_us in 0..6 {
             // Missing video parameters: every retained keyframe must fail independently.
             let packet = EncodedPacket {
@@ -526,7 +566,8 @@ mod tests {
             HardwareTier::HighThroughput,
             tx,
             Arc::new(Semaphore::new(1)),
-        );
+        )
+        .expect("plan");
 
         let sps = STANDARD
             .decode("Z0LACtkJbARAAAADAEAAAAMBA8SJkg==")
@@ -629,7 +670,8 @@ mod tests {
             HardwareTier::EcoLegacy,
             tx,
             Arc::new(Semaphore::new(1)),
-        );
+        )
+        .expect("plan");
         let worker = tokio::spawn(plan.run(sub));
         let initial = *tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -642,5 +684,169 @@ mod tests {
         assert_eq!(initial.requested, Some(DecodeBackend::Cpu));
         assert!(initial.pending);
         assert_eq!(initial.evidence, Default::default());
+    }
+
+    // @REQ-TRK-002
+    #[test]
+    fn live_completions_apply_label_bounds_and_start_fresh_generations() {
+        let id = CameraId::new("door").expect("id");
+        let cfg = CorvetteConfig::from_yaml_str(
+            "objects: {filters: {person: {min_area: 0.5, min_score: 0.8}}}\ncameras: {door: {enabled: false, decode: true, mobilenet: true, objects: {filters: {person: {min_area: 0.1}}}}, other: {enabled: false, decode: true, mobilenet: true}}\n",
+        )
+        .expect("config");
+        let cam = cfg.effective_camera_state(&id).expect("camera");
+        let plan = Plan::new(
+            &cam,
+            HardwareTier::EcoLegacy,
+            watch::channel(DecodeStats::default()).0,
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("plan");
+        let mut session = plan.session();
+        let mut stats = DecodeStats::default();
+        let row = |label: &'static str, class_id: usize, half: f32, score: f32| {
+            corvette_inference::OwnedDetection {
+                bbox: corvette_domain::BoundingBox::new(
+                    0.5 - half,
+                    0.5 - half,
+                    0.5 + half,
+                    0.5 + half,
+                )
+                .expect("box"),
+                class_id,
+                label: label.to_owned(),
+                confidence: score,
+            }
+        };
+        let completion = |rows, pts_us| super::Inference {
+            rows,
+            elapsed_us: 1,
+            pts_us,
+        };
+        session.apply_completion(
+            &mut stats,
+            0,
+            Some(completion(
+                vec![
+                    row("person", 0, 0.025, 0.9),
+                    row("person", 0, 0.25, 0.3),
+                    row("car", 1, 0.25, 0.9),
+                ],
+                0,
+            )),
+        );
+        let (person_id, confirmed, score) = {
+            let tracker = session.feedback.tracker.as_ref().expect("tracker");
+            assert_eq!(tracker.active().len(), 2, "the small box is rejected");
+            let track = tracker
+                .active()
+                .iter()
+                .find(|track| track.class_id() == 0)
+                .expect("person track");
+            (track.id(), track.confirmed(), track.score())
+        };
+        assert!(!confirmed);
+        assert_eq!(score, 0.3);
+
+        let other_id = CameraId::new("other").expect("other id");
+        let other_cam = cfg.effective_camera_state(&other_id).expect("other camera");
+        let other_plan = Plan::new(
+            &other_cam,
+            HardwareTier::EcoLegacy,
+            watch::channel(DecodeStats::default()).0,
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("other plan");
+        let mut other_session = other_plan.session();
+        let mut other_stats = DecodeStats::default();
+        other_session.apply_completion(
+            &mut other_stats,
+            0,
+            Some(completion(
+                vec![row("person", 0, 0.25, 0.9), row("car", 1, 0.25, 0.9)],
+                0,
+            )),
+        );
+        let other_tracker = other_session
+            .feedback
+            .tracker
+            .as_ref()
+            .expect("other tracker");
+        assert_eq!(other_tracker.active().len(), 1);
+        assert_eq!(other_tracker.active()[0].class_id(), 1);
+
+        session.apply_completion(
+            &mut stats,
+            0,
+            Some(completion(vec![row("person", 0, 0.25, 0.9)], 1)),
+        );
+        let track = session
+            .feedback
+            .tracker
+            .as_ref()
+            .expect("tracker")
+            .active()
+            .iter()
+            .find(|track| track.id() == person_id)
+            .expect("same track");
+        assert!(!track.confirmed(), "the median is below the label floor");
+        session.apply_completion(
+            &mut stats,
+            0,
+            Some(completion(vec![row("person", 0, 0.25, 0.9)], 2)),
+        );
+        let track = session
+            .feedback
+            .tracker
+            .as_ref()
+            .expect("tracker")
+            .active()
+            .iter()
+            .find(|track| track.id() == person_id)
+            .expect("same track");
+        assert!(track.confirmed());
+
+        let fresh = plan.session();
+        assert!(
+            fresh
+                .feedback
+                .tracker
+                .as_ref()
+                .expect("fresh tracker")
+                .active()
+                .is_empty()
+        );
+        let before = stats.detections;
+        session.apply_completion(&mut stats, 1, Some(completion(Vec::new(), 3)));
+        assert_eq!(stats.detections, before, "a stale generation is ignored");
+        session.apply_completion(&mut stats, 0, Some(completion(Vec::new(), 4)));
+        assert_eq!(stats.detections, before, "an empty result adds no boxes");
+        assert_eq!(
+            session
+                .feedback
+                .tracker
+                .as_ref()
+                .expect("tracker")
+                .active()
+                .len(),
+            1,
+            "the empty sample advances, but does not erase, the person track"
+        );
+    }
+
+    // @REQ-TRK-002
+    #[test]
+    fn motion_only_sessions_have_no_tracker() {
+        let id = CameraId::new("door").expect("id");
+        let cfg =
+            CorvetteConfig::from_yaml_str("cameras: {door: {enabled: false}}").expect("config");
+        let plan = Plan::new(
+            &cfg.effective_camera_state(&id).expect("camera"),
+            HardwareTier::EcoLegacy,
+            watch::channel(DecodeStats::default()).0,
+            Arc::new(Semaphore::new(1)),
+        )
+        .expect("plan");
+        assert!(plan.session().feedback.tracker.is_none());
     }
 }

@@ -709,6 +709,40 @@ impl EffectiveCameraConfig {
         let entry = self.objects.filters.get(label).cloned().unwrap_or_default();
         filter_bound(self.id.as_str(), label, &entry)
     }
+
+    /// Build one tracker policy from the effective global and camera filters.
+    /// The default filter handles labels without an explicit entry.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidObjectFilter`] for an invalid capacity or
+    /// a bound that the effective configuration cannot represent.
+    pub fn tracker_policy(
+        &self,
+        max_active_tracks: usize,
+        max_disappeared: u8,
+    ) -> Result<corvette_tracking::TrackerPolicy, ConfigError> {
+        let default = filter_bound(self.id.as_str(), "default", &ObjectFilterConfig::default())?;
+        let filters = self
+            .objects
+            .filters
+            .iter()
+            .map(|(label, filter)| {
+                filter_bound(self.id.as_str(), label, filter).map(|bound| (label.clone(), bound))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        corvette_tracking::TrackerPolicy::new(
+            max_active_tracks,
+            max_disappeared,
+            default,
+            filters,
+            self.zones.clone(),
+            self.stationary,
+        )
+        .map_err(|_| ConfigError::InvalidObjectFilter {
+            scope: self.id.as_str().to_owned(),
+            label: "tracker".to_owned(),
+        })
+    }
 }
 
 impl CorvetteConfig {

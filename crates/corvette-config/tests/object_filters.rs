@@ -654,3 +654,23 @@ fn imported_camera_scope_is_validated_before_filter_diagnostics() {
         assert!(!err.to_string().contains(char::is_control));
     }
 }
+
+// @REQ-TRK-002
+#[test]
+fn effective_tracker_policy_keeps_camera_overrides_separate() {
+    let yaml = "objects: {filters: {person: {min_area: 0.5}}}\ncameras:\n  door: {enabled: false, objects: {filters: {person: {min_area: 0.1}}}, streams: [{url: 'rtsp://10.0.0.1:554/main', roles: [record]}]}\n  other: {enabled: false, streams: [{url: 'rtsp://10.0.0.1:554/main', roles: [record]}]}\n";
+    let cfg = CorvetteConfig::from_yaml_str(yaml).expect("config");
+    let door = cfg
+        .effective_camera_state(&CameraId::new("door").expect("door id"))
+        .expect("door");
+    let other = cfg
+        .effective_camera_state(&CameraId::new("other").expect("other id"))
+        .expect("other");
+    let mut door_tracker = door.tracker_policy(4, 2).expect("door policy").build();
+    let mut other_tracker = other.tracker_policy(4, 2).expect("other policy").build();
+    let detection = person(0.5, 0.9, 0.25);
+    door_tracker.tick(&[detection]);
+    other_tracker.tick(&[detection]);
+    assert_eq!(door_tracker.active().len(), 1);
+    assert!(other_tracker.active().is_empty());
+}

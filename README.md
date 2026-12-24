@@ -233,8 +233,8 @@ label and the box's bottom-centre anchor; it does not affect motion. The live
 MobileNet path applies these label masks after projection. Native
 YAML only: no Frigate mask import or HA dependency. See [isolated mask controls](#isolated-mask-controls) for optional runtime overrides.
 
-The **offline tracker** accepts optional native camera `zones` and `stationary`
-settings. These do not enable a detector, alerts or recording in `serve`.
+The tracker accepts optional native camera `zones` and `stationary` settings.
+They do not enable a detector, alerts or recording by themselves.
 
 ```yaml
 zones:
@@ -285,7 +285,10 @@ stream generation, with a fixed class table. Pass up to 256 ranked, masked
 full-frame detections to `tick` per detector sample, including empty results.
 The decoder confidence floor should be lower than the promotion threshold
 so tentative detections reach the tracker. Geometry bounds are inclusive.
-Confirmation requires both the current score and the median of up to five
+Per-label `objects.filters` select geometry bounds and promotion floors.
+Unconfigured labels use the default bounds. The importer maps Frigate
+`threshold` to the promotion floor and reports an unrepresented `min_score`
+gate. Confirmation requires both the current score and the median of up to five
 observations to reach the floor; it lasts until expiry. Ignore tentative
 tracks for alerts, including those returned by `tick` on disappearance.
 IDs are local to the tracker, not persistent event IDs.
@@ -294,8 +297,10 @@ A steady-state Kalman filter predicts each bottom centre. One-to-one greedy
 matching uses class, distance and box overlap; the last 32 smoothed observations
 are available through `path`. `corvette_inference::Feedback` keeps Eco awake
 and includes the last measured boxes in crop planning through short gaps.
-[Fixture test](crates/corvette-inference/tests/legacy.rs) only: `serve` uses
-motion-only feedback even with MobileNet enabled.
+[Fixture test](crates/corvette-inference/tests/legacy.rs) and
+[live completion tests](bins/corvette-nvr/src/analysis.rs): `serve` creates a
+fresh tracker for each camera and stream generation when MobileNet is enabled.
+Motion-only sessions have no tracker.
 
 **Object timeline (library only).** Pair one `Lifecycle` with one tracker
 per camera and stream generation. `tick` consumes resolved detections (including

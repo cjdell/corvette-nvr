@@ -5,7 +5,7 @@ use super::{
     zones::{Visit, Visits},
 };
 use corvette_domain::BoundingBox;
-use std::ops::RangeInclusive;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 /// Detector output. Undo crop padding and apply masks before tracking.
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -18,6 +18,7 @@ pub struct Detection<'a> {
 
 /// Inclusive geometry bounds and promotion floor. A low score is still
 /// evidence for the rolling median, but cannot promote a track on its own.
+#[derive(Clone)]
 pub struct Filter {
     area: RangeInclusive<f32>,
     ratio: RangeInclusive<f32>,
@@ -205,12 +206,64 @@ struct Policy {
     stationary: Option<Stationary>,
     max_disappeared: u16,
 }
+
+/// Immutable construction policy for one camera and stream generation.
+/// Each build starts with no active tracks or departed tracks.
+#[derive(Clone)]
+pub struct TrackerPolicy {
+    max_active_tracks: usize,
+    max_disappeared: u8,
+    default_filter: Filter,
+    filters: BTreeMap<String, Filter>,
+    zones: Zones,
+    stationary: Option<Stationary>,
+}
+impl TrackerPolicy {
+    pub fn new(
+        max_active_tracks: usize,
+        max_disappeared: u8,
+        default_filter: Filter,
+        filters: BTreeMap<String, Filter>,
+        zones: Zones,
+        stationary: Option<Stationary>,
+    ) -> Result<Self, &'static str> {
+        if !matches!(max_active_tracks, 1..=MAX_DETECTIONS) {
+            return Err("expected 1..=256 tracks");
+        }
+        Ok(Self {
+            max_active_tracks,
+            max_disappeared,
+            default_filter,
+            filters,
+            zones,
+            stationary,
+        })
+    }
+    pub fn build(&self) -> Tracker {
+        Tracker {
+            max_active_tracks: self.max_active_tracks,
+            policy: Policy {
+                zones: self.zones.clone(),
+                stationary: self.stationary,
+                max_disappeared: self.max_disappeared.into(),
+            },
+            default_filter: self.default_filter.clone(),
+            filters: self.filters.clone(),
+            next: 1,
+            active: Vec::with_capacity(self.max_active_tracks),
+            gone: Vec::with_capacity(self.max_active_tracks),
+            candidates: Vec::with_capacity(self.max_active_tracks * MAX_DETECTIONS),
+        }
+    }
+}
+
 /// One tracker per camera and stream generation. All buffers reserved at
 /// construction; no label borrows survive a tick. IDs are local to this instance.
 pub struct Tracker {
     max_active_tracks: usize,
     policy: Policy,
-    filter: Filter,
+    default_filter: Filter,
+    filters: BTreeMap<String, Filter>,
     next: u64,
     active: Vec<Track>,
     gone: Vec<Track>,
@@ -237,25 +290,21 @@ impl Tracker {
         zones: Zones,
         stationary: Option<Stationary>,
     ) -> Result<Self, &'static str> {
-        if !matches!(max_active_tracks, 1..=MAX_DETECTIONS) {
-            return Err("expected 1..=256 tracks");
-        }
-        Ok(Self {
+        TrackerPolicy::new(
             max_active_tracks,
-            policy: Policy {
-                max_disappeared: max_disappeared.into(),
-                zones,
-                stationary,
-            },
+            max_disappeared,
             filter,
-            next: 1,
-            active: Vec::with_capacity(max_active_tracks),
-            gone: Vec::with_capacity(max_active_tracks),
-            candidates: Vec::with_capacity(max_active_tracks * MAX_DETECTIONS),
-        })
+            BTreeMap::new(),
+            zones,
+            stationary,
+        )
+        .map(|policy| policy.build())
     }
     pub fn active(&self) -> &[Track] {
         &self.active
+    }
+    fn filter_for(&self, label: &str) -> &Filter {
+        self.filters.get(label).unwrap_or(&self.default_filter)
     }
     /// Named zone state for an active or departed track of this tracker.
     pub fn visits<'a>(&'a self, track: &'a Track) -> impl Iterator<Item = (&'a str, &'a Visit)> {
@@ -295,7 +344,8 @@ impl Tracker {
                 break;
             }
             if free {
-                let mut t = Track::start(self.next, d, self.filter.min_score);
+                let floor = self.filter_for(d.label).min_score;
+                let mut t = Track::start(self.next, d, floor);
                 t.classify(d, &self.policy, pts);
                 self.active.push(t);
                 self.next += 1;
@@ -311,7 +361,7 @@ impl Tracker {
             t.missed += 1;
         }
         for (j, &d) in rows.iter().enumerate() {
-            if !self.filter.accepts(d) {
+            if !self.filter_for(d.label).accepts(d) {
                 continue;
             }
             available[j] = true;
@@ -325,9 +375,10 @@ impl Tracker {
         self.candidates
             .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
         for &(_, i, j) in &self.candidates {
+            let floor = self.filter_for(rows[j].label).min_score;
             let t = &mut self.active[i];
             if available[j] && t.missed != 0 {
-                t.observe(rows[j], self.filter.min_score);
+                t.observe(rows[j], floor);
                 t.classify(rows[j], &self.policy, pts);
                 available[j] = false;
             }
