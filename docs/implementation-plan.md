@@ -662,6 +662,15 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   [CI](https://github.com/luizbon/corvette-nvr/pull/203/checks) and merge status.
   Live field qualification and detection events remain open.
 
+- [PR #204: Bound live detector concurrency by hardware tier](https://github.com/luizbon/corvette-nvr/pull/204)
+  tracks [#193](https://github.com/luizbon/corvette-nvr/issues/193) (`REQ-FND-001`).
+  `RuntimeProfile` carries a bounded inference count. The live path shares independent
+  MobileNet instances across cameras and skips a crop when its session already has an
+  inference or every slot is busy. The pool is capped at the enabled MobileNet camera
+  count. Tests cover crop identity, ordering, admission, profile limits and shared plans.
+  Real-camera throughput, detection events and #170 field qualification remain open.
+  See the PR for exact-head gates and merge status.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

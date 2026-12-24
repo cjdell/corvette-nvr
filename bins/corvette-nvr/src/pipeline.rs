@@ -209,13 +209,15 @@ impl Cameras {
                 plans.push((plan, cam, feed, publisher, privacy, detection));
             }
         }
-        let requested = plans.iter().any(|(_, cam, ..)| cam.mobilenet);
+        let requested = plans.iter().filter(|(_, cam, ..)| cam.mobilenet).count();
+        let model_slots = profile.max_concurrent_inferences.min(requested);
+        let has_requested = requested > 0;
         #[cfg(unix)]
-        let model = requested
-            .then(|| crate::analysis::live::load(base))
+        let model = has_requested
+            .then(|| crate::analysis::live::load(base, model_slots))
             .transpose()?;
         #[cfg(not(unix))]
-        if requested {
+        if has_requested {
             return Err("MobileNet requires Unix");
         }
         // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
@@ -564,7 +566,7 @@ mod tests {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
     }
 
-    // @REQ-DET-003 @REQ-DET-001 @REQ-ING-003
+    // @REQ-DET-003 @REQ-DET-001 @REQ-ING-003 @REQ-FND-001
     #[cfg(unix)]
     #[test]
     fn only_opted_in_enabled_cameras_share_the_pinned_model() {
@@ -588,7 +590,11 @@ mod tests {
             &yaml.replace("mobilenet: true", "mobilenet: true\n    enabled: false"),
         )
         .expect("disabled");
-        assert!(prepare(&inactive, root.path()).is_ok());
+        let inactive_cameras = prepare(&inactive, root.path()).expect("disabled");
+        let gate = inactive_cameras.inputs[&CameraId::new("gate").expect("id")]
+            .as_ref()
+            .expect("input");
+        assert!(gate.decode.as_ref().expect("plan").model.is_none());
         let cfg = CorvetteConfig::from_yaml_str(yaml).expect("opt-in");
         assert!(prepare(&cfg, root.path()).is_err());
         std::fs::write(root.path().join("mobilenet.tflite"), b"wrong").expect("file");
@@ -598,7 +604,12 @@ mod tests {
             root.path().join("mobilenet.tflite"),
         )
         .expect("pinned");
-        let cameras = prepare(&cfg, root.path()).expect("model");
+        let cameras = Cameras::prepare(
+            &cfg,
+            root.path(),
+            corvette_runtime::RuntimeProfile::for_tier(corvette_domain::HardwareTier::Balanced, 8),
+        )
+        .expect("model");
         let model = |name: &str| {
             cameras.inputs[&CameraId::new(name).expect("id")]
                 .as_ref()
@@ -614,6 +625,7 @@ mod tests {
             model("yard").expect("yard")
         ));
         assert!(model("gate").is_none());
+        assert_eq!(model("door").expect("door").slot_count(), 2);
     }
 
     // @REQ-MOT-002 @REQ-INT-001
