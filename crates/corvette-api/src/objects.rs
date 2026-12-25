@@ -90,7 +90,7 @@ impl ObjectWriter {
         {
             let _ = gate.entered.send(());
             if let Ok(release) = gate.release.lock() {
-                let _ = release.recv();
+                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
             }
         }
         self.lease
@@ -192,10 +192,12 @@ mod tests {
             let event = old_event.clone();
             tokio::task::spawn_blocking(move || writer.commit(std::slice::from_ref(&event)))
         };
-        tokio::task::spawn_blocking(move || entered_rx.recv())
-            .await
-            .expect("gate task")
-            .expect("commit entered");
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(2))
+        })
+        .await
+        .expect("gate task")
+        .expect("commit entered");
         old_lease.revoked.cancel();
 
         let new_gate = Privacy::load(root.path(), &id, true, false).expect("new policy");

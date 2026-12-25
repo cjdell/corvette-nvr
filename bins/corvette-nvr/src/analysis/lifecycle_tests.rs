@@ -196,7 +196,7 @@ async fn cancelled_commit_preserves_visible_before_gone_and_reconnect_gets_a_new
         }
     });
     started_rx.await.expect("session started");
-    tokio::task::spawn_blocking(move || entered_rx.recv())
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(std::time::Duration::from_secs(2)))
         .await
         .expect("gate task")
         .expect("commit entered");
