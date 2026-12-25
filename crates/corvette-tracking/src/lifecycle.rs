@@ -137,6 +137,11 @@ impl Lifecycle {
         ))
     }
 
+    /// The stream clock used by every event from this lifecycle.
+    pub fn start_us(&self) -> i64 {
+        self.start_us
+    }
+
     /// Close remaining confirmed objects on a stream discontinuity.
     pub fn finish(self, time_us: i64) -> Vec<DomainEvent> {
         self.objects

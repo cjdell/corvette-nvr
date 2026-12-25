@@ -601,6 +601,7 @@ dependencies = [
  "hyper-util",
  "memmap2",
  "rcgen",
+ "rusqlite",
  "rustix",
  "safetensors",
  "serde_json",

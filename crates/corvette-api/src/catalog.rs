@@ -448,3 +448,24 @@ async fn hold_erases_decoder_history_before_re_admission() {
         }
     }
 }
+
+// @REQ-SEC-006
+#[test]
+#[allow(clippy::expect_used)]
+fn https_allowlist_keeps_excluded_camera_out_of_catalog() {
+    let root = tempfile::tempdir().expect("root");
+    let id = CameraId::new("door").expect("camera");
+    let config = corvette_config::CorvetteConfig::from_yaml_str(
+        "https: {port: 9443, certificate: cert.pem, private_key: key.pem, allowed_cameras: []}\ncameras: {door: {enabled: false}}",
+    )
+    .expect("config");
+    let cam = config.effective_camera_state(&id).expect("state");
+    let gate = Privacy::load_policy(root.path(), &id, true, false, false).expect("policy");
+    let mut catalog = Catalog::default();
+    assert!(
+        catalog
+            .register(config.https.as_ref().expect("https"), &cam, gate)
+            .is_none()
+    );
+    assert!(catalog.authorize(&id).is_err());
+}

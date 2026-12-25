@@ -482,7 +482,7 @@ fn recorded_tiers(root: &std::path::Path) -> Vec<(u32, u32, bool, bool, u16)> {
 
 const QUIET: (u32, u32, bool, bool, u16) = (0, 0, false, false, 1);
 
-// @REQ-DET-003 @REQ-DET-001 @REQ-ING-006 @REQ-REC-001 @REQ-REC-002
+// @REQ-DET-003 @REQ-DET-001 @REQ-ING-006 @REQ-REC-001 @REQ-REC-002 @REQ-TRK-004
 #[tokio::test]
 async fn mobilenet_runs_on_shared_rtsp_without_changing_recording() {
     timeout(Duration::from_secs(90), async {
@@ -540,6 +540,24 @@ async fn mobilenet_runs_on_shared_rtsp_without_changing_recording() {
                 assert_eq!(door["inference_busy"], 0);
                 assert_eq!(door["detections"], 2, "{door}");
                 assert!(door["inference_us"].as_u64().expect("elapsed") > 0);
+                let timeline = {
+                    let conn =
+                        rusqlite::Connection::open(root.path().join("recordings/index.sqlite"))
+                            .expect("index");
+                    let mut stmt = conn
+                        .prepare("select payload from object_timeline order by seq")
+                        .expect("timeline");
+                    let rows = stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .expect("rows");
+                    rows.map(|row| {
+                        serde_json::from_str::<corvette_domain::DomainEvent>(&row.expect("row"))
+                            .expect("event")
+                    })
+                    .collect::<Vec<_>>()
+                };
+                assert!(!timeline.is_empty(), "live timeline");
+                assert_eq!(timeline[0].transition, corvette_domain::Transition::Visible);
                 break;
             }
             sleep(Duration::from_millis(500)).await;

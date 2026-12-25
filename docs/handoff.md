@@ -56,11 +56,14 @@ Review new or changed external heads against their issues and prior feedback.
 Coordinate conflicts without modifying the contributor's branch. Track review
 outcomes on GitHub; keep watching the active implementation PR independently.
 
-## Current product checkpoint · PR #204
+## Current product checkpoint · PR #205
 
-- PR #203 merged at `27b7c3e3d3c52482def7c5977e2ab1c8ab0bc701`; #183 closed.
-  PR #204 adds a bounded live detector pool for #193. It is not a release or
-  field qualification. Real-camera throughput, detection events and #170 remain open.
+- PR #204 merged at `6d6d093237841b7867a126aded054baa1786014c`; #193 and #170
+  remain open. PR #205 adds live timeline commits through a per-session
+  `ObjectWriter` bound to the original privacy lease and recording index. The
+  current revision serializes teardown behind in-flight writes and removes the
+  catalog commit path. It is not a release or field qualification. Real-camera
+  throughput, live sub-label attribution and #170 remain open.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
   runs **v0.1.4** alongside Frigate. [#198](https://github.com/luizbon/corvette-nvr/issues/198)
   closed after the isolated alpha.19 trial and stable #201 backport of #200.

@@ -9,6 +9,7 @@ mod mqtt;
 pub use mqtt::{MqttCamera, MqttSource};
 mod objects;
 mod privacy;
+pub use objects::ObjectWriter;
 pub use privacy::{Lease, Privacy};
 mod rest;
 pub mod restream;

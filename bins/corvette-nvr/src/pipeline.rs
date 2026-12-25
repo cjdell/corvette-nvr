@@ -1,6 +1,7 @@
 //! Application wiring: one recorder subscription per effective recording source.
 use crate::analysis::Plan;
 use crate::recording::{Archive, Recording};
+#[cfg(test)]
 use corvette_api::DecodeStats;
 use corvette_api::restream::{Mounts, Publisher};
 use corvette_config::{CorvetteConfig, EffectiveCameraConfig};
@@ -14,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(test)]
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
@@ -136,27 +138,8 @@ impl Authority {
     }
 }
 
-fn decode_plan(
-    cam: &EffectiveCameraConfig,
-    tier: corvette_domain::HardwareTier,
-    slots: Arc<tokio::sync::Semaphore>,
-    feed: Option<&corvette_api::HealthFeed>,
-    authority: Option<&Authority>,
-    #[cfg(unix)] model: Option<&crate::analysis::live::Model>,
-) -> Result<Plan, &'static str> {
-    let stats = feed
-        .and_then(|f| f.decode.clone())
-        .unwrap_or_else(|| watch::channel(DecodeStats::default()).0);
-    let mut plan = Plan::new(cam, tier, stats, slots).map_err(|_| "invalid tracker policy")?;
-    #[cfg(unix)]
-    if cam.mobilenet {
-        plan.model = model.cloned();
-    }
-    if let Some(Authority::Broker(client)) = authority {
-        plan.controls = client.camera(&cam.id);
-    }
-    Ok(plan)
-}
+mod decode;
+use decode::decode_plan;
 
 impl Cameras {
     pub(crate) fn prepare(
@@ -230,6 +213,7 @@ impl Cameras {
         if let Some(store) = &archive {
             catalog.attach_recordings(store.db.clone());
         }
+        let catalog = Arc::new(catalog);
         let mut inputs = BTreeMap::new();
         let mut secondary = BTreeMap::new();
         let slots = Arc::new(tokio::sync::Semaphore::new(profile.max_concurrent_decodes));
@@ -243,6 +227,7 @@ impl Cameras {
                         slots.clone(),
                         feed.as_ref(),
                         authority.as_ref(),
+                        archive.as_ref().map(|store| store.db.clone()),
                         #[cfg(unix)]
                         model.as_ref(),
                     )
@@ -307,7 +292,7 @@ impl Cameras {
             inputs,
             secondary: Workers(secondary),
             mounts: Arc::new(mounts),
-            catalog: Arc::new(catalog),
+            catalog,
         })
     }
 
@@ -400,7 +385,7 @@ impl Input {
                 () = cancel.cancelled() => return Ok(()),
                 lease = self.privacy.admitted() => lease,
             };
-            let result = self.session(&cancel, &lease.revoked).await;
+            let result = self.session(&cancel, &lease).await;
             if !lease.revoked.is_cancelled() {
                 return result;
             }
@@ -420,8 +405,9 @@ impl Input {
     async fn session(
         &self,
         cancel: &CancellationToken,
-        revoked: &CancellationToken,
+        lease: &corvette_api::Lease,
     ) -> Result<(), RuntimeError> {
+        let revoked = &lease.revoked;
         self.finalize().await?;
         let bus = Arc::new(PacketBus::scoped(
             self.config.camera_id.clone(),
@@ -431,7 +417,7 @@ impl Input {
         let mut relay = JoinSet::new();
         if let Some(plan) = &self.decode {
             let detect = bus.subscribe_decode().map_err(media_failure)?;
-            relay.spawn(plan.clone().run(detect));
+            relay.spawn(plan.clone().run(detect, Some(lease.clone())));
         }
         if let Some(feed) = &self.feed
             && self.config.role != StreamRole::Detect
@@ -626,6 +612,57 @@ mod tests {
         ));
         assert!(model("gate").is_none());
         assert_eq!(model("door").expect("door").slot_count(), 2);
+    }
+
+    // @REQ-TRK-004 @REQ-SEC-006
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn object_storage_is_independent_of_https_visibility() {
+        for allowed in [false, true] {
+            let root = tempfile::tempdir().expect("root");
+            std::fs::copy(
+                "../../crates/corvette-inference/fixtures/coral/mobilenet.tflite",
+                root.path().join("mobilenet.tflite"),
+            )
+            .expect("pinned model");
+            let https = if allowed {
+                "https: {port: 9443, certificate: chain.pem, private_key: key.pem, allowed_cameras: []}\n"
+            } else {
+                ""
+            };
+            let cfg = CorvetteConfig::from_yaml_str(&format!(
+                "{https}cameras:\n  door:\n    decode: true\n    mobilenet: true\n    record: {{enabled: true, continuous_days: 1}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record, detect]}}]"
+            ))
+            .expect("config");
+            let cameras = prepare(&cfg, root.path()).expect("prepared");
+            let id = CameraId::new("door").expect("id");
+            let input = cameras.inputs[&id].as_ref().expect("input");
+            // No feed means the admin catalog has no entry for this camera.
+            assert!(input.feed.is_none());
+            let db = input
+                .decode
+                .as_ref()
+                .expect("plan")
+                .object_db
+                .clone()
+                .expect("storage");
+            let lease = input.privacy.admitted().await;
+            let writer = corvette_api::ObjectWriter::new(lease, db.clone(), None);
+            let event = corvette_domain::DomainEvent {
+                camera: id.clone(),
+                id: CameraId::new("car_1").expect("object"),
+                label: "car".into(),
+                score: 0.75,
+                time_us: 1,
+                transition: corvette_domain::Transition::Visible,
+            };
+            writer
+                .commit(std::slice::from_ref(&event))
+                .expect("admitted commit");
+            let timeline = db.timeline(&id, &event.id).expect("timeline");
+            assert_eq!(timeline.len(), 1);
+            assert_eq!(timeline[0].transition, corvette_domain::Transition::Visible);
+        }
     }
 
     // @REQ-MOT-002 @REQ-INT-001
@@ -986,7 +1023,7 @@ cameras:
             Arc::new(tokio::sync::Semaphore::new(1)),
         )
         .expect("plan");
-        let task = tokio::spawn(plan.run(sub));
+        let task = tokio::spawn(plan.run(sub, None));
         tokio::time::timeout(Duration::from_secs(1), stats.wait_for(|s| s.errors == 4))
             .await
             .expect("decode deadline")
