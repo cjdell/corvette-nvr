@@ -63,6 +63,18 @@ impl ObjectWriter {
         self
     }
 
+    /// Test-only subscription for ordered fan-out assertions.
+    #[cfg(feature = "test-util")]
+    pub fn subscribe_events(&self) -> BoxStream<'static, DomainEvent> {
+        self.lease
+            .objects
+            .subscribe()
+            .filter_map(
+                |item| async move { item.ok().map(|delivery| delivery.event.as_ref().clone()) },
+            )
+            .boxed()
+    }
+
     pub fn commit(&self, batch: &[DomainEvent]) -> Result<(), StorageError> {
         #[cfg(any(test, feature = "test-util"))]
         if let Some(gate) = &self.gate

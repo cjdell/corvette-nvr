@@ -5,6 +5,7 @@ use corvette_config::CorvetteConfig;
 use corvette_domain::{BoundingBox, DomainEvent, Transition};
 use corvette_media::{MediaCodec, StreamDescriptor, VideoStream};
 use corvette_storage::StorageDb;
+use futures_util::StreamExt;
 use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
@@ -178,6 +179,7 @@ async fn cancelled_commit_preserves_visible_before_gone_and_reconnect_gets_a_new
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let writer =
         ObjectWriter::new(lease, db.clone(), None).with_commit_gate(entered_tx, release_rx);
+    let mut deliveries = writer.subscribe_events();
     let mut session = session_with_lifecycle(&plan, &id, 10_000);
     session.object_writer = Some(writer);
     let visible = session.tick(1_000, &[row()]);
@@ -218,6 +220,19 @@ async fn cancelled_commit_preserves_visible_before_gone_and_reconnect_gets_a_new
     assert_eq!(timeline[1].transition, Transition::Gone);
     assert_eq!(timeline[0].time_us, 11_000);
     assert_eq!(timeline[1].time_us, 12_000);
+    let visible_delivery =
+        tokio::time::timeout(std::time::Duration::from_secs(1), deliveries.next())
+            .await
+            .expect("visible delivery")
+            .expect("delivery");
+    let gone_delivery = tokio::time::timeout(std::time::Duration::from_secs(1), deliveries.next())
+        .await
+        .expect("gone delivery")
+        .expect("delivery");
+    assert_eq!(visible_delivery.transition, Transition::Visible);
+    assert_eq!(gone_delivery.transition, Transition::Gone);
+    assert_eq!(visible_delivery.time_us, 11_000);
+    assert_eq!(gone_delivery.time_us, 12_000);
 
     let mut next = session_with_lifecycle(&plan, &id, 20_000);
     let fresh = next.tick(1_000, &[row()]);
