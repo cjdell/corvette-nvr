@@ -682,6 +682,15 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   teardown, in-flight cancellation and storage without HTTPS visibility or
   catalog access. Live sub-label attribution and field qualification remain open.
 
+- [PR #206: Synchronize Eco readiness with recorder health](https://github.com/luizbon/corvette-nvr/pull/206)
+  references [#192](https://github.com/luizbon/corvette-nvr/issues/192)
+  (`REQ-ING-002`) and keeps [#184](https://github.com/luizbon/corvette-nvr/issues/184)
+  separate. The serve fixture waits for both the expected Eco counter and a
+  positive recorder packet count before asserting `online`. Controlled snapshots
+  cover decode-first, recorder-first, both prerequisites and missing recorder
+  health. No production status publisher or deadline changed. See the PR for
+  exact-head gates and merge status.
+
 ## After M2
 
 - **M3:** Build on #26 with session hardening and auditing. Use tracked events for review aggregation, complete MQTT parity and add notifications. Add previews, exports, cases, media reconciliation, WebRTC and Birdseye. Verify Home Assistant contracts and that referenced recordings survive retention.

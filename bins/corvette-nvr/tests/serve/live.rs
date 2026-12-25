@@ -327,6 +327,15 @@ async fn masked_motion_does_not_wake_eco_or_change_recording() {
         .expect("masked deadline");
 }
 
+/// Eco and recorder health are published by different workers. Readiness
+/// requires both observed counters; the caller still asserts `online`.
+fn eco_ready(door: &serde_json::Value, skipped: u64) -> bool {
+    door["eco_skipped"].as_u64() == Some(skipped)
+        && door["packets_received"]
+            .as_u64()
+            .is_some_and(|received| received > 0)
+}
+
 async fn decode_source(roles: &str, masked: bool) {
     let root = tempfile::tempdir().expect("root");
     let main = listener().await;
@@ -372,7 +381,7 @@ async fn decode_source(roles: &str, masked: bool) {
         let stats = rest.get("stats", &cookie, 200).await;
         let door = &stats["cameras"]["door"];
         assert!(tokio::time::Instant::now() < deadline, "idle: {door}");
-        if door["eco_skipped"] == 1 {
+        if eco_ready(door, 1) {
             assert_eq!(door["decoded_frames"], 1);
             assert_eq!(door["keyframe_frames"], 1);
             assert_eq!(door["inter_frames"], 0);
@@ -631,7 +640,7 @@ async fn hd_1080p_inter_frame_separates_decode_motion_skips_and_recording() {
             let stats = rest.get("stats", &cookie, 200).await;
             let door = &stats["cameras"]["door"];
             assert!(tokio::time::Instant::now() < deadline, "1080p idle: {door}");
-            if door["eco_skipped"] == 2 {
+            if eco_ready(door, 2) {
                 assert_eq!(door["keyframe_frames"], 1);
                 assert_eq!(door["inter_frames"], 0);
                 assert_eq!(door["decoded_frames"], 1);
@@ -734,4 +743,47 @@ async fn hd_1080p_inter_frame_separates_decode_motion_skips_and_recording() {
     })
     .await
     .expect("1080p inter-frame deadline");
+}
+
+#[cfg(test)]
+mod eco_readiness_tests {
+    use super::eco_ready;
+    use serde_json::json;
+
+    // @REQ-ING-002
+    #[test]
+    fn decode_first_without_recorder_health_waits() {
+        let door = json!({"eco_skipped": 1, "packets_received": 0, "status": "offline"});
+        assert!(!eco_ready(&door, 1));
+    }
+
+    // @REQ-ING-002
+    #[test]
+    fn recorder_first_without_decode_waits() {
+        let door = json!({"eco_skipped": 0, "packets_received": 2, "status": "offline"});
+        assert!(!eco_ready(&door, 1));
+        assert!(!eco_ready(&door, 2));
+    }
+
+    // @REQ-ING-002
+    #[test]
+    fn both_prerequisites_enter_the_ready_block() {
+        let door = json!({"eco_skipped": 1, "packets_received": 2, "status": "offline"});
+        assert!(eco_ready(&door, 1));
+        assert!(!eco_ready(&door, 2));
+        let door = json!({"eco_skipped": 2, "packets_received": 2, "status": "offline"});
+        assert!(eco_ready(&door, 2));
+    }
+
+    // @REQ-ING-002
+    #[test]
+    fn missing_recorder_health_never_enters_the_ready_block() {
+        for door in [
+            json!({"eco_skipped": 1}),
+            json!({"eco_skipped": 1, "packets_received": null}),
+            json!({"eco_skipped": 1, "packets_received": 0}),
+        ] {
+            assert!(!eco_ready(&door, 1));
+        }
+    }
 }
