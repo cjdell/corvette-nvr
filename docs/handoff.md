@@ -60,9 +60,10 @@ outcomes on GitHub; keep watching the active implementation PR independently.
 
 - PR #204 merged at `6d6d093237841b7867a126aded054baa1786014c`; #193 and #170
   remain open. PR #205 adds live timeline commits through a per-session
-  `ObjectWriter` bound to the original privacy lease and recording index. It is
-  not a release or field qualification. Real-camera throughput, live sub-label
-  attribution and #170 remain open.
+  `ObjectWriter` bound to the original privacy lease and recording index. The
+  current revision serializes teardown behind in-flight writes and removes the
+  catalog commit path. It is not a release or field qualification. Real-camera
+  throughput, live sub-label attribution and #170 remain open.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
   runs **v0.1.4** alongside Frigate. [#198](https://github.com/luizbon/corvette-nvr/issues/198)
   closed after the isolated alpha.19 trial and stable #201 backport of #200.

@@ -675,10 +675,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   references [#60](https://github.com/luizbon/corvette-nvr/issues/60) (`REQ-TRK-004`).
   Live sessions start and finish a lifecycle with each stream generation.
   `ObjectWriter` binds the original privacy lease and attached recording index
-  to quiet-frame and completion commits. Teardown closes active objects once,
-  using the retiring stream clock. Tests cover visible transitions, reconnect
-  `gone`, revoked writers, abort teardown and storage without HTTPS visibility.
-  Live sub-label attribution and field qualification remain open.
+  to quiet-frame, completion and teardown commits. A blocking commit retains
+  session ownership, so cancellation cannot reorder `gone` before `visible`.
+  Teardown closes active objects once, using the retiring stream clock. Tests
+  cover visible transitions, reconnect `gone`, delayed revoke/resume, worker
+  teardown, in-flight cancellation and storage without HTTPS visibility or
+  catalog access. Live sub-label attribution and field qualification remain open.
 
 ## After M2
 

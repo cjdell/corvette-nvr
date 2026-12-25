@@ -318,13 +318,14 @@ identical timestamps. The journal retains the last 16,384 entries per camera
 recordings. `Lease::commit_objects` is the single-writer entry point for
 persistence and optional [WebSocket](#websocket-subscriptions) and
 [isolated MQTT](#isolated-mask-controls) delivery. Run it in sample order
-on a blocking analysis worker, never on the ingest pump. `Catalog::commit_objects`
-applies the same admission gate in `serve`. The live session starts and finishes
-a lifecycle with its stream generation. Commits require an admitted camera and
-an attached recording index. SQLite commits run on a blocking worker through the session's original
-`ObjectWriter` and admitted lease. Persistence does not depend on HTTPS or the
-catalog allowlist. There is no HTTP timeline route. Live sub-label attribution
-and field qualification remain open.
+on a blocking analysis worker, never on the ingest pump. The live session starts
+and finishes a lifecycle with its stream generation. A blocking commit retains
+session ownership, so a cancelled waiter cannot publish `gone` before `visible`.
+Teardown finalizes active objects once on decoder workers and async teardown.
+Commits require an admitted camera and an attached recording index. SQLite
+commits run through the session's original `ObjectWriter` and admitted lease.
+Persistence does not depend on HTTPS or the catalog allowlist. There is no HTTP
+timeline route. Live sub-label attribution and field qualification remain open.
 
 #### INT8 color crops
 

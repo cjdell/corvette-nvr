@@ -221,25 +221,6 @@ impl Catalog {
         self.recordings = Some(index);
     }
 
-    /// Commit one admitted camera batch to the attached index and its subscribers.
-    pub fn commit_objects(
-        &self,
-        camera: &CameraId,
-        batch: &[corvette_domain::DomainEvent],
-        mqtt: Option<&crate::MqttCamera>,
-    ) -> Result<(), corvette_storage::StorageError> {
-        let camera = self
-            .camera(camera)
-            .map_err(|_| corvette_storage::StorageError::InvalidConfig("unknown camera".into()))?;
-        let lease = camera.privacy.acquire().ok_or_else(|| {
-            corvette_storage::StorageError::InvalidConfig("camera is not admitted".into())
-        })?;
-        let db = self.recordings.clone().ok_or_else(|| {
-            corvette_storage::StorageError::InvalidConfig("recording storage is unavailable".into())
-        })?;
-        lease.commit_objects(&db, batch, mqtt)
-    }
-
     fn camera(&self, id: &CameraId) -> Result<&Arc<Camera>, StatusCode> {
         self.cameras.get(id.as_str()).ok_or(StatusCode::FORBIDDEN)
     }
@@ -468,46 +449,23 @@ async fn hold_erases_decoder_history_before_re_admission() {
     }
 }
 
-// @REQ-TRK-004
+// @REQ-SEC-006
 #[test]
 #[allow(clippy::expect_used)]
-fn committed_objects_require_admission_and_recording_storage() {
+fn https_allowlist_keeps_excluded_camera_out_of_catalog() {
     let root = tempfile::tempdir().expect("root");
     let id = CameraId::new("door").expect("camera");
     let config = corvette_config::CorvetteConfig::from_yaml_str(
-        "https: {port: 9443, certificate: cert.pem, private_key: key.pem}\ncameras: {door: {enabled: false}}",
+        "https: {port: 9443, certificate: cert.pem, private_key: key.pem, allowed_cameras: []}\ncameras: {door: {enabled: false}}",
     )
     .expect("config");
     let cam = config.effective_camera_state(&id).expect("state");
-    let event = corvette_domain::DomainEvent {
-        camera: id.clone(),
-        id: CameraId::new("car_1").expect("id"),
-        label: "car".into(),
-        score: 0.75,
-        time_us: 1,
-        transition: corvette_domain::Transition::Visible,
-    };
-    let batch = std::slice::from_ref(&event);
-    let mut catalog = Catalog::default();
     let gate = Privacy::load_policy(root.path(), &id, true, false, false).expect("policy");
-    catalog
-        .register(config.https.as_ref().expect("https"), &cam, gate)
-        .expect("feed");
-    assert!(catalog.commit_objects(&id, batch, None).is_err());
-    let db = Arc::new(StorageDb::open_in_memory().expect("db"));
-    catalog.attach_recordings(db.clone());
-    let unknown = CameraId::new("yard").expect("camera");
-    assert!(catalog.commit_objects(&unknown, batch, None).is_err());
-    catalog.commit_objects(&id, batch, None).expect("commit");
-    let timeline = db.timeline(&id, &event.id).expect("timeline");
-    assert_eq!(timeline.len(), 1);
-    assert_eq!(timeline[0].transition, corvette_domain::Transition::Visible);
-    assert_eq!(timeline[0].id, event.id);
-    let held = Privacy::load_policy(root.path(), &id, false, false, false).expect("policy");
-    let mut private = Catalog::default();
-    private
-        .register(config.https.as_ref().expect("https"), &cam, held)
-        .expect("feed");
-    private.attach_recordings(db);
-    assert!(private.commit_objects(&id, batch, None).is_err());
+    let mut catalog = Catalog::default();
+    assert!(
+        catalog
+            .register(config.https.as_ref().expect("https"), &cam, gate)
+            .is_none()
+    );
+    assert!(catalog.authorize(&id).is_err());
 }

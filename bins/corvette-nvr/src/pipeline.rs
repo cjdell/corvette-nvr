@@ -616,8 +616,8 @@ mod tests {
 
     // @REQ-TRK-004 @REQ-SEC-006
     #[cfg(unix)]
-    #[test]
-    fn object_storage_is_independent_of_https_visibility() {
+    #[tokio::test]
+    async fn object_storage_is_independent_of_https_visibility() {
         for allowed in [false, true] {
             let root = tempfile::tempdir().expect("root");
             std::fs::copy(
@@ -635,11 +635,33 @@ mod tests {
             ))
             .expect("config");
             let cameras = prepare(&cfg, root.path()).expect("prepared");
-            let input = cameras.inputs[&CameraId::new("door").expect("id")]
-                .as_ref()
-                .expect("input");
+            let id = CameraId::new("door").expect("id");
+            let input = cameras.inputs[&id].as_ref().expect("input");
+            // No feed means the admin catalog has no entry for this camera.
             assert!(input.feed.is_none());
-            assert!(input.decode.as_ref().expect("plan").object_db.is_some());
+            let db = input
+                .decode
+                .as_ref()
+                .expect("plan")
+                .object_db
+                .clone()
+                .expect("storage");
+            let lease = input.privacy.admitted().await;
+            let writer = corvette_api::ObjectWriter::new(lease, db.clone(), None);
+            let event = corvette_domain::DomainEvent {
+                camera: id.clone(),
+                id: CameraId::new("car_1").expect("object"),
+                label: "car".into(),
+                score: 0.75,
+                time_us: 1,
+                transition: corvette_domain::Transition::Visible,
+            };
+            writer
+                .commit(std::slice::from_ref(&event))
+                .expect("admitted commit");
+            let timeline = db.timeline(&id, &event.id).expect("timeline");
+            assert_eq!(timeline.len(), 1);
+            assert_eq!(timeline[0].transition, corvette_domain::Transition::Visible);
         }
     }
 

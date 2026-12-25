@@ -31,6 +31,7 @@ tokio-util = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+corvette-api = { workspace = true, features = ["test-util"] }
 futures-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

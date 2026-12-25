@@ -120,7 +120,9 @@ impl Plan {
             if dropped != stats.dropped || state.changed(&packet) {
                 let pts_us = state.last_pts_us.unwrap_or(0);
                 let events = state.finish_lifecycle(pts_us);
-                state.commit_async(events).await;
+                if !state.commit_async(events).await {
+                    return;
+                }
                 let mut next = self.session_with_writer(state.object_writer.clone());
                 next.decoder = state.decoder_after_loss(packet.video.as_ref());
                 state = next;
@@ -226,6 +228,28 @@ struct Session {
     controls: Option<corvette_api::MqttCamera>,
 }
 impl Session {
+    /// Keep the real session in the blocking commit. The placeholder has no
+    /// writer or lifecycle, so dropping it cannot emit or duplicate events.
+    fn placeholder(&self) -> Session {
+        Session {
+            camera: self.camera.clone(),
+            lifecycle: None,
+            object_writer: None,
+            last_pts_us: None,
+            decoder: VideoDecoder::new(self.decoder.active_backend()),
+            feedback: Feedback {
+                schedule: Schedule::new(false, 1),
+                tracker: None,
+            },
+            previous: None,
+            source: None,
+            jobs: JoinSet::new(),
+            detector: Detector::default(),
+            reporter: self.reporter.clone(),
+            controls: self.controls.clone(),
+        }
+    }
+
     fn start_lifecycle(&mut self, video: Option<&Arc<VideoStream>>) -> Result<(), &'static str> {
         if self.lifecycle.is_none() && self.feedback.tracker.is_some() {
             let start_us = video.map_or(0, |stream| stream.start_unix_us);
@@ -260,22 +284,37 @@ impl Session {
         }
     }
 
-    async fn commit_async(&mut self, events: Vec<DomainEvent>) {
+    /// The blocking task owns the real session until the write finishes. If
+    /// this future is cancelled, its placeholder is dropped instead; the real
+    /// session is finalized by that task after the earlier write completes.
+    async fn commit_async(&mut self, events: Vec<DomainEvent>) -> bool {
         let Some(writer) = self.object_writer.clone() else {
-            return;
+            return true;
         };
         if events.is_empty() {
-            return;
+            return true;
         }
         let camera = self.camera.clone();
-        let result = tokio::task::spawn_blocking(move || writer.commit(&events)).await;
+        let placeholder = self.placeholder();
+        let owned = std::mem::replace(self, placeholder);
+        let result = tokio::task::spawn_blocking(move || {
+            let result = writer.commit(&events);
+            (owned, result)
+        })
+        .await;
         match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
+            Ok((session, Ok(()))) => {
+                *self = session;
+                true
+            }
+            Ok((session, Err(error))) => {
                 tracing::error!(camera = %camera, %error, "object timeline commit failed");
+                *self = session;
+                true
             }
             Err(error) => {
                 tracing::error!(camera = %camera, %error, "object timeline task failed");
+                false
             }
         }
     }
@@ -329,9 +368,9 @@ impl Session {
         stats: &mut DecodeStats,
         dropped: u64,
         result: Option<Inference>,
-    ) {
+    ) -> bool {
         let events = self.apply_completion(stats, dropped, result);
-        self.commit_async(events).await;
+        self.commit_async(events).await
     }
 
     // Only the current decoder session can apply a completion. A gap, hold or
@@ -346,8 +385,12 @@ impl Session {
             tokio::select! {
                 biased;
                 Some(result) = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                    self.apply_completion_async(stats, sub.dropped_count(), result.ok().flatten())
-                        .await;
+                    if !self
+                        .apply_completion_async(stats, sub.dropped_count(), result.ok().flatten())
+                        .await
+                    {
+                        return None;
+                    }
                     tx.send_replace(*stats);
                 }
                 packet = sub.recv_with_loss() => return packet,
@@ -454,6 +497,12 @@ impl Session {
     }
 }
 
+fn commit_detached(writer: corvette_api::ObjectWriter, events: &[DomainEvent], camera: &CameraId) {
+    if let Err(error) = writer.commit(events) {
+        tracing::error!(camera = %camera, %error, "object timeline commit failed");
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let pts_us = self.last_pts_us.unwrap_or(0);
@@ -465,14 +514,15 @@ impl Drop for Session {
             return;
         };
         let camera = self.camera.clone();
-        if tokio::runtime::Handle::try_current().is_err() {
-            return;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(tokio::task::spawn_blocking(move || {
+                commit_detached(writer, &events, &camera);
+            }));
+        } else {
+            // A decoder worker has no async pump to protect. Commit there
+            // instead of losing teardown when no runtime handle is available.
+            commit_detached(writer, &events, &camera);
         }
-        drop(tokio::task::spawn_blocking(move || {
-            if let Err(error) = writer.commit(&events) {
-                tracing::error!(camera = %camera, %error, "object timeline commit failed");
-            }
-        }));
     }
 }
 
