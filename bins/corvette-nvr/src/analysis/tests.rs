@@ -540,7 +540,7 @@ fn motion_only_sessions_have_no_tracker() {
     assert!(session.lifecycle.is_none());
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod admission_reset_tests {
     use super::*;
     use crate::recording::{Archive, Recording};
