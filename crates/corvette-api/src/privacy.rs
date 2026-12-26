@@ -397,6 +397,7 @@ async fn external_hold_drains_before_resume_and_never_clears_local_holds() -> io
         }
         let active =
             tokio::time::timeout(std::time::Duration::from_secs(1), gate.admitted()).await?;
+        assert_eq!(active.generation(), 1);
         gate.external(Clear, None);
         assert!(!active.revoked.is_cancelled());
         gate.external(On, None);
@@ -404,7 +405,9 @@ async fn external_hold_drains_before_resume_and_never_clears_local_holds() -> io
         gate.external(Clear, None);
         assert!(gate.acquire().is_none());
         drop(active);
-        tokio::time::timeout(std::time::Duration::from_secs(1), gate.admitted()).await?;
+        let resumed =
+            tokio::time::timeout(std::time::Duration::from_secs(1), gate.admitted()).await?;
+        assert_eq!(resumed.generation(), 2);
         assert_eq!(gate.generation(), Some(2));
     }
     Ok(())
