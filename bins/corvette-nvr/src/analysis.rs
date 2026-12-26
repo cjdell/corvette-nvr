@@ -132,7 +132,9 @@ impl Plan {
                 if !state.commit_async(events).await {
                     return;
                 }
+                let admission = state.admission;
                 let mut next = self.session_with_writer(state.object_writer.clone());
+                next.admission = admission;
                 next.decoder = state.decoder_after_loss(packet.video.as_ref());
                 state = next;
                 stats.dropped = dropped;
@@ -155,6 +157,7 @@ impl Plan {
             };
             let policy = self.motion;
             let next_writer = state.object_writer.clone();
+            let admission = state.admission;
             let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 stats.decode_wait_us = elapsed(queued);
@@ -183,6 +186,7 @@ impl Plan {
                         stats.evidence = evidence;
                     }
                     state = self.session_with_writer(next_writer);
+                    state.admission = admission;
                     stats.errors += 1;
                     stats.pending = true;
                 }
