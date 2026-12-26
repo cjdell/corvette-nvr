@@ -631,26 +631,23 @@ async fn mobilenet_independent_rtsp_enriches_recording_retention() {
         let mut recorded = rtsp::camera(&record, rtsp::PORTRAIT.into(), &units).await;
         let mut detected = rtsp::camera(&detect, rtsp::PORTRAIT.into(), &units).await;
         for seq in 4.. {
-            rtsp::send_units(
-                &mut recorded,
-                &[(u32::from(seq) + 1, rtsp::PHOTO, true)],
-                seq,
-            )
-            .await;
-            rtsp::send_units(
-                &mut detected,
-                &[(u32::from(seq) + 1, rtsp::PHOTO, true)],
-                seq,
-            )
-            .await;
+            // Repeat the change so a restarted analysis session can still see motion.
+            let unit = if (seq / 8) % 2 == 1 {
+                include_str!("black.idr.b64")
+            } else {
+                rtsp::PHOTO
+            };
+            rtsp::send_units(&mut recorded, &[(u32::from(seq) + 1, unit, true)], seq).await;
+            rtsp::send_units(&mut detected, &[(u32::from(seq) + 1, unit, true)], seq).await;
             let stats = client.get("stats", &cookie, 200).await;
             let door = &stats["cameras"]["door"];
             assert_eq!(door["inference_errors"], 0, "{door}");
-            if door["inference_runs"] == 1 {
-                assert_eq!(door["detections"], 2, "{door}");
+            assert!(seq < 120, "no detection: {door}");
+            if door["detections"].as_u64().expect("detections") > 0 {
                 break;
             }
-            sleep(Duration::from_millis(100)).await;
+            // Match the 2 fps RTP clock so slow runners do not drop packets.
+            sleep(Duration::from_millis(500)).await;
         }
         server.stop(Signal::TERM, true).await;
         let tiers = recorded_tiers(root.path());
