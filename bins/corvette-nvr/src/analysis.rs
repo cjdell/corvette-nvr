@@ -95,10 +95,12 @@ impl Plan {
             detector: Detector::default().with_masks(self.masks.clone()),
             reporter: self.reporter.clone(),
             controls: self.controls.clone(),
+            admission: 0,
         }
     }
 
     pub(crate) async fn run(self, sub: PacketSubscription, lease: Option<corvette_api::Lease>) {
+        let admission = lease.as_ref().map_or(0, |lease| lease.generation());
         let writer = match (self.object_db.clone(), lease) {
             (Some(db), Some(lease)) => Some(corvette_api::ObjectWriter::new(
                 lease,
@@ -108,6 +110,7 @@ impl Plan {
             _ => None,
         };
         let mut state = self.session_with_writer(writer);
+        state.admission = admission;
         let mut stats = DecodeStats {
             requested: Some(self.hwaccel),
             pending: true,
@@ -134,6 +137,7 @@ impl Plan {
                 stats.dropped = dropped;
                 stats.pending = true;
             }
+            self.reporter.observe(packet.video.as_ref(), admission);
             state.source.clone_from(&packet.video);
             state.last_pts_us = Some(packet.pts_us);
             if state.start_lifecycle(packet.video.as_ref()).is_err() {
@@ -240,6 +244,7 @@ struct Session {
     reporter: Reporter,
     detector: Detector,
     controls: Option<corvette_api::MqttCamera>,
+    admission: u64,
 }
 impl Session {
     /// Keep the real session in the blocking commit. The placeholder has no
@@ -263,6 +268,7 @@ impl Session {
             detector: Detector::default(),
             reporter: self.reporter.clone(),
             controls: self.controls.clone(),
+            admission: self.admission,
         }
     }
 
@@ -391,6 +397,7 @@ impl Session {
         self.reporter.report(
             self.source.as_ref(),
             run.pts_us,
+            self.admission,
             Observation::Boxes(rows.len()),
         );
         events
@@ -534,6 +541,7 @@ impl Session {
                         self.reporter.report(
                             self.source.as_ref(),
                             frame.pts_us,
+                            self.admission,
                             Observation::Motion,
                         );
                     }
