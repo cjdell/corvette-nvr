@@ -56,14 +56,25 @@ Review new or changed external heads against their issues and prior feedback.
 Coordinate conflicts without modifying the contributor's branch. Track review
 outcomes on GitHub; keep watching the active implementation PR independently.
 
-## Current product checkpoint · detector scaling and #191
+## Current product checkpoint · detector scaling and #191 review
 
-- [#65](https://github.com/luizbon/corvette-nvr/issues/65) closed after the
-  [isolated alpha.21 trial](https://github.com/luizbon/corvette-nvr/issues/65#issuecomment-8090324728).
-  It used the public fixture, not real feeds. See [clean snapshots](../README.md#clean-snapshots).
+- [PR #209](https://github.com/luizbon/corvette-nvr/pull/209) implements
+  independent record/detect URL alignment with admission generations and
+  checked absolute intervals. Late independent reports cannot replace the
+  current source, and flush or gap boundaries do not invent coverage. It is not
+  deployed; field comparison and release validation remain separate. Do not
+  infer live qualification (#170) or multi-camera throughput (#193) from a
+  synthetic lifecycle fixture.
 - [#193](https://github.com/luizbon/corvette-nvr/issues/193): the detector pool
   shares one compiled graph. Use the [offline comparison](../README.md#offline-detector-scaling-193)
   for throughput and memory. Live load evidence is still needed; keep #170 separate.
+- [#65](https://github.com/luizbon/corvette-nvr/issues/65): PR #208 merged the
+  clean WebP library at `6240123`. The follow-up on `feature/65-live-capture`
+  wires it into `serve` with a shared memory budget, original-admission checks,
+  an index and expiry. See [clean snapshots](../README.md#clean-snapshots).
+  Next: the authorised, bounded JPEG route with `X-Frame-Time`. Keep it closed
+  until camera grants and rendering limits are enforced. Refresh notices for the
+  WebP codec and its transitive dependencies before the next release.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - PR #207 merged at `c9976462bdb30d5188f7b332048ec0259c7332b9`; #60 is closed.
@@ -72,9 +83,6 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   actual merge, release and isolated validation status. Do not infer live
   qualification (#170), multi-camera throughput (#193), or cross-stream
   retention (#191) from a synthetic lifecycle fixture.
-- The #191 draft implements independent record/detect URL alignment with
-  admission generations and checked absolute intervals. It is not deployed;
-  field comparison and release validation remain separate.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
   runs **v0.1.4** alongside Frigate. [#198](https://github.com/luizbon/corvette-nvr/issues/198)
   closed after the isolated alpha.19 trial and stable #201 backport of #200.

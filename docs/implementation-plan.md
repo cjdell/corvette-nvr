@@ -701,6 +701,14 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   exact-head gates, merge and `v0.2.0-alpha.20` preview evidence. No automatic
   identity recognition, pilot detection enablement or Frigate replacement.
 
+- [PR #209: Independent record/detect URL alignment](https://github.com/luizbon/corvette-nvr/pull/209)
+  references [#191](https://github.com/luizbon/corvette-nvr/issues/191)
+  (`REQ-REC-001/002`). Keep shared-source pointer and relative-PTS matching.
+  Independent sources use checked absolute microsecond intervals, admission
+  generations, stream epochs and exclusive rotation boundaries. Missing or
+  overflowing clocks do not match. Stale, cancelled, discontinuous, dropped or
+  replacement evidence does not enrich a new recording. See the PR for exact-head CRAP,
+  mutation, deduplication, CI and merge status. Field comparison remains open.
 - [PR #208: Clean WebP snapshot storage](https://github.com/luizbon/corvette-nvr/pull/208)
   references [#65](https://github.com/luizbon/corvette-nvr/issues/65) (`REQ-REC-004`).
   [Storage tests](../crates/corvette-storage/tests/snapshot.rs) exercise best-frame
@@ -735,15 +743,6 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   shared and independent graphs at fixed worker counts and verifies each result
   against its serial run. Live busy skips, decode drops and recording continuity
   under load remain open. See the PR for measurements, gates and merge status.
-
-- [Draft PR: independent record/detect URL alignment](https://github.com/luizbon/corvette-nvr/issues/191)
-  references [#191](https://github.com/luizbon/corvette-nvr/issues/191)
-  (`REQ-REC-001/002`). Keep shared-source pointer and relative-PTS matching.
-  Independent sources use checked absolute microsecond intervals, admission
-  generations, stream epochs and exclusive rotation boundaries. Missing or
-  overflowing clocks do not match. Stale, cancelled, discontinuous, dropped or
-  replacement evidence does not enrich a new recording. See the PR for exact-head CRAP,
-  mutation, deduplication, CI and merge status. Field comparison remains open.
 
 ## After M2
 
