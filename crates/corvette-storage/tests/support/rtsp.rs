@@ -1,7 +1,14 @@
 //! Shared synthetic camera for storage and binary-level tests.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
 
 pub fn h264() -> String {
     format!("H264/90000\r\na=fmtp:96 packetization-mode=1;sprop-parameter-sets={SPS},{PPS}")
@@ -120,22 +127,108 @@ pub fn append_rtp(bytes: &mut Vec<u8>, seq: u16, ticks: u32, marker: bool, nal: 
     bytes.extend_from_slice(nal);
 }
 
+fn keepalive(socket: TcpStream) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut io = BufReader::new(socket);
+        loop {
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                if io.read_line(&mut request).await.expect("request") == 0 {
+                    return;
+                }
+            }
+            let method = request.split_whitespace().next().unwrap_or("");
+            let seq = request.lines().find_map(|line| line.strip_prefix("CSeq: "));
+            let length = request
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if length > 0 {
+                let mut body = vec![0; length];
+                if io.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+            }
+            let Some(seq) = seq else {
+                continue;
+            };
+            let response = format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nSession: test\r\nContent-Length: 0\r\n\r\n"
+            );
+            if io.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+            if method == "TEARDOWN" {
+                return;
+            }
+        }
+    })
+}
+
+pub struct CameraStream {
+    socket: TcpStream,
+    keepalive: JoinHandle<()>,
+}
+
+impl Drop for CameraStream {
+    fn drop(&mut self) {
+        self.keepalive.abort();
+    }
+}
+
+impl AsyncWrite for CameraStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 pub async fn camera(
     listener: &TcpListener,
     format: String,
     units: &[(u32, &str, bool)],
-) -> TcpStream {
-    let mut socket = open(listener, &format).await.into_inner();
-    send_units(&mut socket, units, 1).await;
-    socket
+) -> CameraStream {
+    let socket = open(listener, &format)
+        .await
+        .into_inner()
+        .into_std()
+        .expect("std camera");
+    let reader = socket.try_clone().expect("clone camera");
+    let keepalive = keepalive(TcpStream::from_std(reader).expect("tokio camera"));
+    let socket = TcpStream::from_std(socket).expect("tokio camera");
+    let mut stream = CameraStream { socket, keepalive };
+    send_units(&mut stream, units, 1).await;
+    stream
 }
 
-pub async fn send_units(socket: &mut TcpStream, units: &[(u32, &str, bool)], first: u16) {
+pub async fn send_units<S: AsyncWrite + Unpin>(
+    socket: &mut S,
+    units: &[(u32, &str, bool)],
+    first: u16,
+) {
     send_units_at_rate(socket, units, first, 45_000).await;
 }
 
-pub async fn send_units_at_rate(
-    socket: &mut TcpStream,
+pub async fn send_units_at_rate<S: AsyncWrite + Unpin>(
+    socket: &mut S,
     units: &[(u32, &str, bool)],
     first: u16,
     ticks_per_frame: u32,
