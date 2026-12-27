@@ -424,6 +424,98 @@ mod tests {
         assert_eq!(Arc::strong_count(&video), 1);
     }
 
+    // @REQ-REC-001 @REQ-REC-002
+    #[test]
+    fn absent_source_without_a_change_keeps_the_epoch() {
+        let mut tx = Reporter::default();
+        let mut activity = tx.subscribe(2, true);
+        tx.observe(None, 0);
+        activity.collect();
+        assert_eq!(activity.epoch, 0);
+    }
+
+    // @REQ-REC-002 @REQ-ING-006
+    #[test]
+    fn direct_invalidation_drops_pending_independent_evidence() {
+        let mut tx = Reporter::default();
+        let mut activity = tx.subscribe(2, true);
+        activity.admit(1);
+        let record = video_at(1_000_000);
+        let detect = video_at(2_000_000);
+        report(&tx, Some(&detect), 500_000, 1, Motion);
+        activity.collect();
+        activity.invalidate();
+        let row = activity.close(
+            SampleSpan {
+                video: Arc::downgrade(&record),
+                pts: 0..=1_000_000,
+                absolute: Some(1_000_000..3_000_000),
+            },
+            segment("direct-invalidation"),
+        );
+        assert_eq!(row.motion_count, 0);
+    }
+
+    // @REQ-REC-002 @REQ-ING-006
+    #[test]
+    fn following_a_new_recording_source_drops_pending_independent_evidence() {
+        let mut tx = Reporter::default();
+        let mut activity = tx.subscribe(2, true);
+        activity.admit(1);
+        let first = video_at(1_000_000);
+        let second = video_at(10_000_000);
+        let detect = video_at(2_000_000);
+        report(&tx, Some(&detect), 9_000_000, 1, Motion);
+        activity.collect();
+        activity.follow(&first);
+        activity.follow(&second);
+        let row = activity.close(
+            SampleSpan {
+                video: Arc::downgrade(&second),
+                pts: 0..=1_000_000,
+                absolute: Some(10_000_000..12_000_000),
+            },
+            segment("new-source"),
+        );
+        assert_eq!(row.motion_count, 0);
+    }
+
+    // @REQ-REC-002 @REQ-ING-006
+    #[test]
+    fn zero_clock_cannot_become_an_absolute_match() {
+        let mut tx = Reporter::default();
+        let mut activity = tx.subscribe(2, true);
+        activity.admit(1);
+        let record = video_at(1_000_000);
+        let detect = video_at(0);
+        report(&tx, Some(&detect), 1_000_000, 1, Motion);
+        activity.collect();
+        let row = activity.close(
+            SampleSpan {
+                video: Arc::downgrade(&record),
+                pts: 0..=1_000_000,
+                absolute: Some(1_000_000..2_000_000),
+            },
+            segment("zero-clock"),
+        );
+        assert_eq!(row.motion_count, 0);
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn close_drops_samples_whose_video_was_dropped() {
+        let mut tx = Reporter::default();
+        let mut activity = tx.subscribe(2, true);
+        activity.admit(1);
+        let record = video_at(1_000_000);
+        let detect = video_at(2_000_000);
+        report(&tx, Some(&detect), 100, 1, Motion);
+        activity.collect();
+        drop(detect);
+        activity.close(span(&record, 0..=0), segment("dropped-video"));
+        assert!(activity.waiting.is_empty());
+    }
+
     // @REQ-REC-002
     #[test]
     fn independent_sources_use_checked_absolute_microseconds() {

@@ -339,5 +339,6 @@ mod tests {
     fn absolute_span_rejects_missing_and_overflowing_clocks() {
         assert_eq!(absolute_span(&video(0), 0, 1), None);
         assert_eq!(absolute_span(&video(i64::MAX), 0, 1), None);
+        assert_eq!(absolute_span(&video(1_000_000), 1_000_000, 999_999), None);
     }
 }

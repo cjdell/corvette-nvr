@@ -86,6 +86,15 @@ fn retention(policy: &RecordDefaults) -> RetentionConfig {
     }
 }
 
+fn extend_absolute_end(absolute: &mut std::ops::Range<i64>, end: i64) -> bool {
+    if absolute.start < end {
+        absolute.end = end;
+        true
+    } else {
+        false
+    }
+}
+
 fn available(root: &Path) -> std::io::Result<u64> {
     #[cfg(unix)]
     {
@@ -179,12 +188,10 @@ impl Writer {
                 let mut span = span
                     .ok_or_else(|| StorageError::InvalidConfig("missing recording span".into()))?;
                 let rotation_end = packet.and_then(|packet| recorder.rotation_end(packet, &span));
-                if let (Some(absolute), Some(end)) = (span.absolute.as_mut(), rotation_end) {
-                    if absolute.start < end {
-                        absolute.end = end;
-                    } else {
-                        span.absolute = None;
-                    }
+                if let (Some(absolute), Some(end)) = (span.absolute.as_mut(), rotation_end)
+                    && !extend_absolute_end(absolute, end)
+                {
+                    span.absolute = None;
                 }
                 row = activity.close(span, row);
             }
@@ -360,6 +367,14 @@ mod tests {
 
     // @REQ-REC-002
     #[test]
+    fn empty_rotation_boundary_is_not_extended() {
+        let mut absolute = 1_000_000..1_000_000;
+        assert!(!extend_absolute_end(&mut absolute, 1_000_000));
+        assert_eq!(absolute, 1_000_000..1_000_000);
+    }
+
+    // @REQ-REC-002
+    #[test]
     fn rotation_uses_an_exclusive_absolute_boundary() {
         for (rotation_pts, detect_pts, expected) in [
             (1_000_000, 1_000_000, 1),
@@ -462,6 +477,102 @@ mod tests {
             recorder.rotation_end(&packet(&record, 2_000_000), &span),
             None
         );
+        let mut non_keyframe = packet(&record, 1_000_000);
+        Arc::get_mut(&mut non_keyframe)
+            .expect("unique packet")
+            .is_keyframe = false;
+        assert_eq!(recorder.rotation_end(&non_keyframe, &span), None);
+        let offset_span = SampleSpan {
+            video: Arc::downgrade(&record),
+            pts: 1_000_000..=1_000_000,
+            absolute: None,
+        };
+        assert_eq!(
+            recorder.rotation_end(&packet(&record, 2_000_000), &offset_span),
+            Some(3_000_000)
+        );
+    }
+
+    // @REQ-REC-001 @REQ-REC-002
+    #[test]
+    fn recording_invalidate_clears_independent_pending_evidence() {
+        let dir = tempfile::tempdir().expect("root");
+        let config = StorageConfig::default();
+        let archive = Archive::open(dir.path(), &config, 0).expect("archive");
+        let camera = CameraId::new("door").expect("camera");
+        let segment = |name: &str| NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: format!("door/{name}.mp4"),
+            start_time_s: 1,
+            end_time_s: 2,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            protected: false,
+            segment_size_bytes: 1,
+        };
+        let stream = |start_unix_us| {
+            Arc::new(VideoStream {
+                parameters: None,
+                start_unix_us,
+                descriptor: StreamDescriptor {
+                    codec: MediaCodec::H264,
+                    dimensions: Some(VideoDimensions::new(32, 32).expect("dimensions")),
+                    clock_rate: 90_000,
+                    extradata: vec![1, 66, 0, 10].into(),
+                },
+            })
+        };
+        let record = stream(1_000_000);
+        let detect = stream(2_000_000);
+        let mut reporter = Reporter::default();
+        let activity = reporter.subscribe(2, true);
+        let recording = Recording::recover(
+            archive,
+            camera.clone(),
+            &RecordDefaults::default(),
+            &config,
+            Some(activity),
+        )
+        .expect("recording");
+        recording.admit(1);
+        reporter.observe(Some(&detect), 1);
+        reporter.report(Some(&detect), 500_000, 1, Observation::Motion);
+        let first = recording
+            .0
+            .lock()
+            .expect("writer")
+            .activity
+            .as_mut()
+            .expect("activity")
+            .close(
+                SampleSpan {
+                    video: Arc::downgrade(&record),
+                    pts: 0..=1_000_000,
+                    absolute: Some(1_000_000..3_000_000),
+                },
+                segment("first"),
+            );
+        assert_eq!(first.motion_count, 1);
+        reporter.report(Some(&detect), 500_000, 1, Observation::Motion);
+        recording.invalidate();
+        let row = recording
+            .0
+            .lock()
+            .expect("writer")
+            .activity
+            .as_mut()
+            .expect("activity")
+            .close(
+                SampleSpan {
+                    video: Arc::downgrade(&record),
+                    pts: 0..=1_000_000,
+                    absolute: Some(1_000_000..3_000_000),
+                },
+                segment("second"),
+            );
+        assert_eq!(row.motion_count, 0);
     }
 
     // @REQ-REC-002 @REQ-ING-006

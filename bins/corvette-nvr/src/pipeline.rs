@@ -584,6 +584,24 @@ mod tests {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
     }
 
+    // @REQ-REC-001 @REQ-REC-002
+    #[test]
+    fn source_independence_compares_record_and_detect_urls() {
+        let endpoint = |url: &str, role| RtspIngestConfig {
+            camera_id: CameraId::new("door").expect("camera"),
+            role,
+            url: corvette_security::RedactedUrl::parse(url).expect("endpoint"),
+            max_payload_bytes: 1024,
+        };
+        let record = endpoint("rtsp://192.0.2.1/video", StreamRole::Record);
+        let shared_detect = endpoint("rtsp://192.0.2.1/video", StreamRole::Detect);
+        let separate_detect = endpoint("rtsp://192.0.2.2/video", StreamRole::Detect);
+        assert!(!independent_sources(Some(&record), Some(&shared_detect)));
+        assert!(independent_sources(Some(&record), Some(&separate_detect)));
+        assert!(!independent_sources(None, Some(&separate_detect)));
+        assert!(!independent_sources(Some(&record), None));
+    }
+
     // @REQ-DET-003 @REQ-DET-001 @REQ-ING-003 @REQ-FND-001
     #[cfg(unix)]
     #[test]
