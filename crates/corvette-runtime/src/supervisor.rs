@@ -185,6 +185,7 @@ async fn run_camera_loop(
     config: SupervisorConfig,
 ) -> u32 {
     let mut restarts: u32 = 0;
+    let mut backoff_attempt: u32 = 0;
 
     loop {
         if cancel.is_cancelled() {
@@ -193,25 +194,37 @@ async fn run_camera_loop(
         let child_cancel = cancel.child_token();
         let w = Arc::clone(&worker);
         let cam = camera_id.clone();
+        let started = Instant::now();
         let outcome = tokio::spawn(async move { w.run(cam, child_cancel).await }).await;
 
         if cancel.is_cancelled() {
             return restarts;
         }
 
+        // A run that survived the longest backoff interval was healthy. Start
+        // the next failure sequence at the initial delay instead of carrying
+        // the old restart count into a later outage.
+        backoff_attempt =
+            backoff_attempt_after_run(backoff_attempt, started.elapsed(), config.backoff.max);
+
         log_worker_exit(&camera_id, &outcome);
         if config.max_restarts.is_some_and(|max| restarts >= max) {
             return restarts;
         }
 
-        let delay = config.backoff.delay_for_attempt(restarts);
+        let delay = config.backoff.delay_for_attempt(backoff_attempt);
         restarts = restarts.saturating_add(1);
+        backoff_attempt = backoff_attempt.saturating_add(1);
 
         tokio::select! {
             () = cancel.cancelled() => return restarts,
             () = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+fn backoff_attempt_after_run(attempt: u32, elapsed: Duration, max_delay: Duration) -> u32 {
+    if elapsed >= max_delay { 0 } else { attempt }
 }
 
 fn log_worker_exit(
@@ -279,6 +292,88 @@ async fn run_flush_hooks(hooks: &[Arc<dyn FlushHook>], deadline: Instant) -> (us
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    // @REQ-FND-001
+    #[test]
+    fn backoff_attempt_after_run_only_resets_after_the_max_delay() {
+        let max = Duration::from_millis(800);
+        assert_eq!(
+            backoff_attempt_after_run(3, Duration::from_millis(799), max),
+            3
+        );
+        assert_eq!(backoff_attempt_after_run(3, max, max), 0);
+    }
+
+    struct HealthyThenFailingWorker {
+        attempts: Arc<Mutex<Vec<Instant>>>,
+        ready: Arc<Notify>,
+    }
+
+    impl CameraWorker for HealthyThenFailingWorker {
+        fn run(
+            &self,
+            _camera_id: CameraId,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'static, Result<(), RuntimeError>> {
+            let attempts = Arc::clone(&self.attempts);
+            let ready = Arc::clone(&self.ready);
+            Box::pin(async move {
+                let attempt = {
+                    let mut guard = attempts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let attempt = guard.len();
+                    guard.push(Instant::now());
+                    attempt
+                };
+                if attempt == 2 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                if attempt == 3 {
+                    ready.notify_one();
+                    cancel.cancelled().await;
+                    return Ok(());
+                }
+                Err(RuntimeError::WorkerFailed("test failure".to_owned()))
+            })
+        }
+    }
+
+    // @REQ-FND-001
+    #[tokio::test(start_paused = true)]
+    async fn healthy_run_resets_restart_backoff() {
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let ready = Arc::new(Notify::new());
+        let worker = Arc::new(HealthyThenFailingWorker {
+            attempts: Arc::clone(&attempts),
+            ready: Arc::clone(&ready),
+        });
+        let cancel = CancellationToken::new();
+        let config = SupervisorConfig {
+            backoff: BackoffPolicy::new(Duration::from_millis(200), Duration::from_millis(800), 2)
+                .expect("valid backoff"),
+            shutdown_timeout: Duration::from_secs(1),
+            max_restarts: None,
+        };
+        let task = tokio::spawn(run_camera_loop(
+            CameraId::new("camera").expect("valid camera"),
+            cancel.clone(),
+            worker.clone() as Arc<dyn CameraWorker>,
+            config,
+        ));
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("fourth attempt");
+        cancel.cancel();
+        assert_eq!(task.await.expect("camera loop"), 3);
+        let times = attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(times.len(), 4);
+        assert_eq!(times[3] - times[2], Duration::from_millis(1200));
+    }
 
     // @REQ-FND-001
     #[tokio::test]

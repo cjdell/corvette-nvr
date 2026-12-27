@@ -750,6 +750,12 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   inter-frames whose references were skipped. A live-worker regression covers the
   late result, the wait and the track-driven burst. Field qualification stays in #170.
 
+- [PR #221: Reset camera backoff after a healthy run](https://github.com/luizbon/corvette-nvr/pull/221)
+  references [#193](https://github.com/luizbon/corvette-nvr/issues/193) (`REQ-FND-001`).
+  A run that lasts at least the maximum backoff interval starts the next failure
+  sequence at the initial delay. Total restart counting is unchanged. Paused-time
+  and boundary tests cover the reset; live continuity evidence remains open.
+
 ## Next work
 
 **Roadmap re-evaluation, 2026-12-27.** Adds `REQ-REC-008` (recording playback),
