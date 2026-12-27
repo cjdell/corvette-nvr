@@ -73,6 +73,11 @@ outcomes on GitHub; keep watching the active implementation PR independently.
 - [#193](https://github.com/luizbon/corvette-nvr/issues/193): the detector pool
   shares one compiled graph. Use the [offline comparison](../README.md#offline-detector-scaling-193)
   for throughput and memory. Live load evidence is still needed; keep #170 separate.
+- [PR #209](https://github.com/luizbon/corvette-nvr/pull/209) implements
+  independent record/detect URL alignment with admission generations and
+  checked absolute intervals. Late independent reports cannot replace the
+  current source, and flush or gap boundaries do not invent coverage. It is not
+  deployed; field comparison and release validation remain separate.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot

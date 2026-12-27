@@ -73,6 +73,16 @@ fn source(
     .map(Some)
 }
 
+fn independent_sources(
+    record: Option<&RtspIngestConfig>,
+    detect: Option<&RtspIngestConfig>,
+) -> bool {
+    match (record, detect) {
+        (Some(record), Some(detect)) => record.url != detect.url,
+        _ => false,
+    }
+}
+
 fn detect(cam: &EffectiveCameraConfig) -> Result<Option<RtspIngestConfig>, &'static str> {
     if !cam.decode {
         return Ok(None);
@@ -234,6 +244,11 @@ impl Cameras {
                     )
                 })
                 .transpose()?;
+            let independent = independent_sources(plan.as_ref(), detection.as_ref());
+            let activity = decode.as_mut().map(|plan| {
+                plan.reporter
+                    .subscribe(cfg.storage.queue_packets, independent)
+            });
             if let (Some(main), Some(config)) = (&plan, &detection)
                 && main.url != config.url
             {
@@ -262,10 +277,8 @@ impl Cameras {
                             cam.id.clone(),
                             &cam.record,
                             &cfg.storage,
-                            // A separate detect URL has its own media clock and bus.
-                            decode
-                                .as_mut()
-                                .map(|plan| plan.reporter.subscribe(cfg.storage.queue_packets)),
+                            // Separate detect URLs share evidence, not a media clock.
+                            activity,
                         )
                     })
                     .transpose()
@@ -417,6 +430,9 @@ impl Input {
     ) -> Result<(), RuntimeError> {
         let revoked = &lease.revoked;
         self.finalize().await?;
+        if let Some(recording) = &self.recording {
+            recording.admit(lease.generation());
+        }
         let bus = Arc::new(PacketBus::scoped(
             self.config.camera_id.clone(),
             revoked.clone(),
@@ -505,6 +521,7 @@ impl Input {
         .map_err(media_failure)?;
         let mut check = tokio::time::interval(Duration::from_secs(1));
         let mut retention = tokio::time::interval(Duration::from_secs(60));
+        let mut dropped = 0;
         loop {
             tokio::select! {
                 biased;
@@ -515,8 +532,15 @@ impl Input {
                     // The video queue only closes on DisconnectSlow eviction.
                     let packet = packet.ok_or_else(|| input_error("video queue overflow"))?;
                     let now = Instant::now().into_std();
+                    let lost = sub.dropped_count();
+                    if dropped != lost {
+                        if let Some(recording) = &self.recording {
+                            recording.invalidate();
+                        }
+                        dropped = lost;
+                    }
                     let (count, last_pts) = self.batch(packet, sub).await?;
-                    let (snapshot, change) = health.record_batch(now, count, sub.dropped_count());
+                    let (snapshot, change) = health.record_batch(now, count, lost);
                     if let Some(feed) = &self.feed {
                         feed.publish(snapshot, last_pts);
                     }
@@ -558,6 +582,24 @@ mod tests {
 
     fn config(policy: &str) -> CorvetteConfig {
         CorvetteConfig::from_yaml_str(&format!("cameras:\n  door:\n    record: {{{policy}}}\n    streams: [{{url: 'rtsp://192.0.2.1/video', roles: [record]}}]\n")).expect("config")
+    }
+
+    // @REQ-REC-001 @REQ-REC-002
+    #[test]
+    fn source_independence_compares_record_and_detect_urls() {
+        let endpoint = |url: &str, role| RtspIngestConfig {
+            camera_id: CameraId::new("door").expect("camera"),
+            role,
+            url: corvette_security::RedactedUrl::parse(url).expect("endpoint"),
+            max_payload_bytes: 1024,
+        };
+        let record = endpoint("rtsp://192.0.2.1/video", StreamRole::Record);
+        let shared_detect = endpoint("rtsp://192.0.2.1/video", StreamRole::Detect);
+        let separate_detect = endpoint("rtsp://192.0.2.2/video", StreamRole::Detect);
+        assert!(!independent_sources(Some(&record), Some(&shared_detect)));
+        assert!(independent_sources(Some(&record), Some(&separate_detect)));
+        assert!(!independent_sources(None, Some(&separate_detect)));
+        assert!(!independent_sources(Some(&record), None));
     }
 
     // @REQ-DET-003 @REQ-DET-001 @REQ-ING-003 @REQ-FND-001

@@ -91,6 +91,7 @@ fn first_frame_after_gap_is_a_fresh_reference() {
         detector: Detector::default(),
         reporter: Default::default(),
         controls: None,
+        admission: 0,
     };
     let mut stats = DecodeStats::default();
     let source = Arc::new(());
@@ -537,4 +538,176 @@ fn motion_only_sessions_have_no_tracker() {
     assert!(session.feedback.tracker.is_none());
     session.start_lifecycle(None).expect("start");
     assert!(session.lifecycle.is_none());
+}
+
+#[cfg(test)]
+mod admission_reset_tests {
+    use super::*;
+    use crate::recording::{Archive, Recording};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use corvette_api::Privacy;
+    use corvette_media::{
+        EncodedPacket, MediaCodec, PacketBus, StreamDescriptor, VideoDimensions, VideoStream,
+    };
+    use std::time::Duration;
+
+    const BLACK: &str = include_str!("../../tests/serve/black.idr.b64");
+    const PHOTO: &str =
+        include_str!("../../../../crates/corvette-storage/tests/support/hopper.idr.b64");
+
+    fn stream() -> Arc<VideoStream> {
+        let sps = STANDARD
+            .decode("Z0LAFtkAoDOhAAADAAEAAAMABA8WLkg=")
+            .expect("sps");
+        let pps = STANDARD.decode("aMuAjLI=").expect("pps");
+        let mut extradata = vec![1, 66, 192, 10, 255, 225, 0, sps.len() as u8];
+        extradata.extend(sps);
+        extradata.extend([1, 0, pps.len() as u8]);
+        extradata.extend(pps);
+        Arc::new(VideoStream {
+            parameters: None,
+            start_unix_us: 1_000_000,
+            descriptor: StreamDescriptor {
+                codec: MediaCodec::H264,
+                dimensions: Some(VideoDimensions::new(640, 400).expect("dimensions")),
+                clock_rate: 90_000,
+                extradata: extradata.into(),
+            },
+        })
+    }
+
+    fn packet(
+        id: &CameraId,
+        video: &Arc<VideoStream>,
+        pts_us: i64,
+        payload: &[u8],
+    ) -> Arc<EncodedPacket> {
+        let mut framed = (payload.len() as u32).to_be_bytes().to_vec();
+        framed.extend_from_slice(payload);
+        Arc::new(EncodedPacket {
+            camera_id: id.clone(),
+            role: corvette_domain::StreamRole::Detect,
+            codec: MediaCodec::H264,
+            video: Some(video.clone()),
+            pts_us,
+            dts_us: pts_us,
+            is_keyframe: true,
+            payload: framed.into(),
+        })
+    }
+
+    async fn motion_after_reset(lost_packet: bool) {
+        for independent in [false, true] {
+            let root = tempfile::tempdir().expect("root");
+            let id = CameraId::new("door").expect("id");
+            let cfg = CorvetteConfig::from_yaml_str(
+                "storage: {directory: media, segment_seconds: 60}\ncameras: {door: {enabled: false, eco_keyframe_idle: false}}",
+            )
+            .expect("config");
+            let gate = Privacy::load_policy(root.path(), &id, true, false, false).expect("gate");
+            let lease = gate.admitted().await;
+            assert_eq!(lease.generation(), 1);
+            let archive = Archive::open(root.path(), &cfg.storage, 0).expect("archive");
+            let bus = PacketBus::new(id.clone());
+            let sub = bus.subscribe_decode().expect("subscription");
+            let (tx, mut rx) = watch::channel(DecodeStats::default());
+            let mut plan = Plan::new(
+                &cfg.effective_camera_state(&id).expect("camera"),
+                HardwareTier::HighThroughput,
+                tx,
+                Arc::new(Semaphore::new(1)),
+            )
+            .expect("plan");
+            let activity = plan.reporter.subscribe(8, independent);
+            let recording = Recording::recover(
+                archive.clone(),
+                id.clone(),
+                &cfg.defaults.record,
+                &cfg.storage,
+                Some(activity),
+            )
+            .expect("recording");
+            recording.admit(lease.generation());
+            let record_video = stream();
+            let detect_video = if independent {
+                stream()
+            } else {
+                record_video.clone()
+            };
+            let black = STANDARD.decode(BLACK).expect("black");
+            let photo = STANDARD.decode(PHOTO).expect("photo");
+            recording
+                .write(vec![packet(&id, &record_video, 0, &black)])
+                .await
+                .expect("initial recording");
+
+            if lost_packet {
+                // Fill and overflow the decode queue before the worker starts.
+                for index in 0..6 {
+                    bus.publish(packet(&id, &detect_video, index * 200_000, &black));
+                }
+            }
+            let worker = tokio::spawn(plan.run(sub, Some(lease)));
+            if lost_packet {
+                tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.dropped > 0))
+                    .await
+                    .expect("packet-loss deadline")
+                    .expect("stats");
+            } else {
+                bus.publish(packet(&id, &detect_video, 0, &[]));
+                tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.errors > 0))
+                    .await
+                    .expect("decode-error deadline")
+                    .expect("stats");
+            }
+
+            for (pts_us, nal) in [(2_000_000, black.as_slice()), (3_000_000, photo.as_slice())] {
+                bus.publish(packet(&id, &detect_video, pts_us, nal));
+                recording
+                    .write(vec![packet(&id, &record_video, pts_us, nal)])
+                    .await
+                    .expect("recording packet");
+            }
+            let mut motion_rx = rx.clone();
+            let stats = match tokio::time::timeout(
+                Duration::from_secs(5),
+                motion_rx.wait_for(|s| s.motion > 0),
+            )
+            .await
+            {
+                Ok(result) => result.expect("stats"),
+                Err(_) => {
+                    let stats = rx.borrow();
+                    panic!(
+                        "motion deadline: frames={} errors={} dropped={} motion={}",
+                        stats.frames, stats.errors, stats.dropped, stats.motion
+                    );
+                }
+            };
+            assert!(stats.motion > 0);
+            worker.abort();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            recording.finish().await.expect("finish recording");
+            let rows = archive
+                .db
+                .list_segments_for_camera(&id)
+                .expect("recording rows");
+            assert!(
+                rows.iter().any(|row| row.motion_count > 0),
+                "lost_packet={lost_packet}, independent={independent}: {rows:?}"
+            );
+        }
+    }
+
+    // @REQ-ING-003 @REQ-REC-002
+    #[tokio::test]
+    async fn lost_packet_preserves_admission_for_motion() {
+        motion_after_reset(true).await;
+    }
+
+    // @REQ-ING-003 @REQ-REC-002
+    #[tokio::test]
+    async fn decode_error_preserves_admission_for_motion() {
+        motion_after_reset(false).await;
+    }
 }
