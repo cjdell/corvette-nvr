@@ -295,6 +295,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::sync::Notify;
 
+    // @REQ-FND-001
     #[test]
     fn backoff_attempt_after_run_only_resets_after_the_max_delay() {
         let max = Duration::from_millis(800);
@@ -340,6 +341,7 @@ mod tests {
         }
     }
 
+    // @REQ-FND-001
     #[tokio::test(start_paused = true)]
     async fn healthy_run_resets_restart_backoff() {
         let attempts = Arc::new(Mutex::new(Vec::new()));
