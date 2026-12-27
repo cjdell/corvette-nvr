@@ -525,6 +525,7 @@ mod tests {
             })
         };
         let record = stream(1_000_000);
+        let next_record = stream(10_000_000);
         let detect = stream(2_000_000);
         let mut reporter = Reporter::default();
         let activity = reporter.subscribe(2, true);
@@ -538,6 +539,21 @@ mod tests {
         .expect("recording");
         recording.admit(1);
         reporter.observe(Some(&detect), 1);
+        let _ = recording
+            .0
+            .lock()
+            .expect("writer")
+            .activity
+            .as_mut()
+            .expect("activity")
+            .close(
+                SampleSpan {
+                    video: Arc::downgrade(&record),
+                    pts: 0..=1_000_000,
+                    absolute: None,
+                },
+                segment("sync"),
+            );
         reporter.report(Some(&detect), 500_000, 1, Observation::Motion);
         let first = recording
             .0
@@ -555,7 +571,7 @@ mod tests {
                 segment("first"),
             );
         assert_eq!(first.motion_count, 1);
-        reporter.report(Some(&detect), 500_000, 1, Observation::Motion);
+        reporter.report(Some(&detect), 9_000_000, 1, Observation::Motion);
         recording.invalidate();
         let row = recording
             .0
@@ -566,9 +582,9 @@ mod tests {
             .expect("activity")
             .close(
                 SampleSpan {
-                    video: Arc::downgrade(&record),
+                    video: Arc::downgrade(&next_record),
                     pts: 0..=1_000_000,
-                    absolute: Some(1_000_000..3_000_000),
+                    absolute: Some(10_000_000..12_000_000),
                 },
                 segment("second"),
             );
