@@ -760,12 +760,13 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   completes [#226](https://github.com/luizbon/corvette-nvr/issues/226) (`REQ-DET-003`).
   They could crash the NVR on Intel hosts with AMX. Released in v0.2.0-alpha.23.
 
-- **Record without gaps between sparse keyframes** references
+- [PR #229: Record without gaps between sparse keyframes](https://github.com/luizbon/corvette-nvr/pull/229) references
   [#224](https://github.com/luizbon/corvette-nvr/issues/224) (`REQ-REC-001`, `REQ-REC-002`,
   `REQ-REC-008`). At a time, size or sample limit the recorder continues in a
   `cv1c_` file instead of discarding frames until the next keyframe. Playback loads
   from the last keyframe and retention keeps what a kept segment needs. See the PR
-  for gates and merge status. Field confirmation and a stable backport remain open.
+  for gates and merge status. It passed on two real
+  cameras; #231 backports it to stable. H.265 and Safari checks remain open.
 
 - [PR #230: Retry occupied serve fixture ports](https://github.com/luizbon/corvette-nvr/pull/230) references [#227](https://github.com/luizbon/corvette-nvr/issues/227) (`REQ-SEC-002`, `REQ-STR-005`). Test-only startup retries select a fresh port for the failed HTTPS or restream listener. Readiness requires a trusted TLS handshake or an RTSP reply, with a bounded probe deadline. Regressions cover occupied ports, a one-second slow start and a two-port fixture. Production NVR behavior is unchanged. See the PR for exact-head gates; mutation is N/A.
 
