@@ -147,3 +147,33 @@ test('footage with a keyframe each minute plays, seeks and crosses the hour', as
     await fixture.stop();
   }
 });
+
+// @REQ-REC-008
+test('a late listing does not overwrite an edited time', async () => {
+  test.setTimeout(90000);
+  const fixture = await start('recordings_fixture');
+  const browser = await launch(fixture.pin, false);
+  try {
+    const page = await browser.newPage();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/api/door/recordings*', async route => {
+      await gate;
+      await route.continue();
+    });
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    const field = page.getByLabel('Date and time');
+    await field.waitFor({ timeout: 15000 });
+    const entered = '2026-01-02T03:04:05';
+    await field.fill(entered);
+    const loaded = page.waitForResponse(response => response.url().includes('/api/door/recordings?start='), { timeout: 15000 });
+    release();
+    await loaded;
+    await expect(field).toHaveValue(entered);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
