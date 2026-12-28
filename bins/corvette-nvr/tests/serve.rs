@@ -9,7 +9,7 @@ use corvette_storage::{RecordingSegment, StorageDb};
 use rustix::process::{Pid, Signal, kill_process};
 use std::fs;
 use std::future::Future;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -66,6 +66,7 @@ impl Server {
         let mut child = command
             .env("RUST_LOG", "info")
             .env("FRIGATE_TEST_PASS", "camera-secret")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -286,6 +287,8 @@ async fn startup_waits_for_a_slow_tls_listener() {
     let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("port");
     let occupied_port = occupied.local_addr().expect("address").port();
     let path = dir.join("config.yml");
+    let stdin_config = dir.join("stdin-config.yml");
+    std::os::unix::fs::symlink("/dev/stdin", &stdin_config).expect("stdin config");
     fs::write(
         &path,
         format!(
@@ -297,8 +300,20 @@ async fn startup_waits_for_a_slow_tls_listener() {
     roots.add(pair.cert.der().clone()).expect("trust fixture");
     let ip = std::net::Ipv4Addr::LOCALHOST;
     let start = |path: &Path| {
-        std::thread::sleep(Duration::from_secs(1));
-        Server::start(path)
+        let mut server = Server::start_command(server_command(&stdin_config));
+        let mut stdin = server
+            .0
+            .as_mut()
+            .expect("child")
+            .stdin
+            .take()
+            .expect("stdin");
+        let config = fs::read(path).expect("config");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            stdin.write_all(&config).expect("config input");
+        });
+        server
     };
     let (server, ports) = Server::start_with_retry_using(
         &path,

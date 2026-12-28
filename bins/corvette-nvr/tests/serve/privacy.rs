@@ -145,6 +145,7 @@ async fn exercise_hold(phase: &Cell<&'static str>) {
     let path = root.path().join("config.yml");
     bootstrap(&path, PASSWORD, true);
     let server = client.start(&path).await;
+    let addr = client.restream.get().expect("restream address");
     let mut active = rtsp::open(&door, &rtsp::h264()).await.into_inner();
     let mut sibling = rtsp::open(&yard, &rtsp::h264()).await.into_inner();
     let admin = client.session().await;
