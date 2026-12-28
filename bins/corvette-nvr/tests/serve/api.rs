@@ -16,7 +16,7 @@ type Ws = WebSocketStream<TlsStream<TcpStream>>;
 struct Rest(http2::SendRequest<Full<Bytes>>);
 impl Client {
     async fn rest(&self) -> Rest {
-        let tls = connect_alpn(self.addr, &self.roots, &version::TLS13, b"h2").await;
+        let tls = connect_alpn(self.addr.get(), &self.roots, &version::TLS13, b"h2").await;
         let (sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
             .await
             .expect("h2");
@@ -35,7 +35,7 @@ impl Client {
         self.upgrade(cookie, origin, "/ws").await
     }
     async fn upgrade(&self, cookie: &str, origin: &str, path: &str) -> Result<Ws, u16> {
-        let tls = connect(self.addr, &self.roots, &version::TLS13).await;
+        let tls = connect(self.addr.get(), &self.roots, &version::TLS13).await;
         let mut req = format!("wss://localhost{path}")
             .into_client_request()
             .expect("ws request");

@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
@@ -45,30 +46,49 @@ fn initialize(command: &str, config: &Path, viewer: Option<&str>, password: &str
 }
 
 struct Client {
-    addr: SocketAddr,
+    addr: Cell<SocketAddr>,
+    restream: Cell<Option<SocketAddr>>,
     roots: RootCertStore,
 }
 impl Client {
     async fn start(&self, config: &Path) -> Server {
-        let mut server = Server::start(config);
-        while TcpStream::connect(self.addr).await.is_err() {
-            assert!(
-                server
-                    .0
-                    .as_mut()
-                    .expect("server")
-                    .try_wait()
-                    .expect("status")
-                    .is_none(),
-                "server exited during startup"
-            );
-            sleep(Duration::from_millis(20)).await;
-        }
+        let ip = self.addr.get().ip();
+        let restream_ip = self.restream.get().map(|addr| addr.ip());
+        let roots = self.roots.clone();
+        let ports = FixturePorts {
+            https: Some(self.addr.get().port()),
+            restream: self.restream.get().map(|addr| addr.port()),
+        };
+        let (server, ports) = Server::start_with_retry(config, ports, move |ports| {
+            let roots = roots.clone();
+            async move {
+                let https_ready = ready(
+                    SocketAddr::new(ip, ports.https.expect("HTTPS port")),
+                    &roots,
+                )
+                .await;
+                let restream_ready = match (restream_ip, ports.restream) {
+                    (Some(ip), Some(port)) => {
+                        crate::restream::ready(SocketAddr::new(ip, port), "door").await
+                    }
+                    _ => true,
+                };
+                https_ready && restream_ready
+            }
+        })
+        .await;
+        self.addr.set(SocketAddr::new(
+            self.addr.get().ip(),
+            ports.https.expect("HTTPS port"),
+        ));
+        self.restream.set(ports.restream.map(|port| {
+            SocketAddr::new(self.restream.get().expect("restream address").ip(), port)
+        }));
         server
     }
 
     async fn request(&self, path: &str, cookie: &str, body: &str, expected: u16) -> String {
-        let mut tls = connect(self.addr, &self.roots, &version::TLS13).await;
+        let mut tls = connect(self.addr.get(), &self.roots, &version::TLS13).await;
         let method = if path == "profile" { "GET" } else { "POST" };
         let req = format!(
             "{method} /api/{path} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-User: admin\r\nX-Forwarded-For: 203.0.113.42\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -214,10 +234,25 @@ async fn fixture(dir: &Path, yaml: impl FnOnce(u16) -> String) -> Client {
     let pair = identity();
     fs::write(dir.join("chain.pem"), pair.cert.pem()).expect("cert");
     fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).expect("key");
-    fs::write(dir.join("config.yml"), yaml(addr.port())).expect("config");
+    let text = yaml(addr.port());
+    fs::write(dir.join("config.yml"), &text).expect("config");
+    let restream = text
+        .split_once("restream:")
+        .and_then(|(_, section)| section.split_once("port:"))
+        .and_then(|(_, port)| {
+            port.trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+        })
+        .and_then(|port| port.parse().ok())
+        .map(|port| SocketAddr::new(addr.ip(), port));
     let mut roots = RootCertStore::empty();
     roots.add(pair.cert.der().clone()).expect("trust fixture");
-    Client { addr, roots }
+    Client {
+        addr: Cell::new(addr),
+        restream: Cell::new(restream),
+        roots,
+    }
 }
 
 #[path = "api.rs"]
