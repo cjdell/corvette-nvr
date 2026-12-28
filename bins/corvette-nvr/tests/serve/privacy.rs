@@ -10,6 +10,32 @@ async fn no_attempt(camera: &TcpListener, wait: Duration) {
     );
 }
 
+// @REQ-SEC-002 @REQ-STR-005
+#[tokio::test]
+async fn startup_retries_only_the_occupied_restream_port() {
+    let root = tempfile::tempdir().expect("root");
+    let door = listener().await;
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("port");
+    let occupied_port = occupied.local_addr().expect("address").port();
+    let client = fixture(root.path(), |port| {
+        let base = config(port, door.local_addr().expect("door"), "");
+        format!(
+            "{base}restream:\n  port: {occupied_port}\n  streams: {{door: {}}}\n",
+            crate::restream::PASSWORD
+        )
+    })
+    .await;
+    let https_port = client.addr.get().port();
+    let server = client.start(&root.path().join("config.yml")).await;
+    assert_eq!(client.addr.get().port(), https_port);
+    assert_ne!(
+        client.restream.get().expect("restream address").port(),
+        occupied_port
+    );
+    drop(occupied);
+    server.stop(Signal::TERM, true).await;
+}
+
 // @REQ-ING-006 @REQ-UI-009 @REQ-INT-006
 #[tokio::test]
 async fn private_during_backoff_and_restart() {

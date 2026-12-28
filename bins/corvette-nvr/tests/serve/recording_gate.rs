@@ -1,10 +1,10 @@
 //! Release-only workload, separate from the NVR process and its memory budget.
-use super::{Server, listener, recorded_payload, restream, rtsp};
+use super::{FixturePorts, Server, listener, recorded_payload, restream, rtsp};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use corvette_domain::CameraId;
 use corvette_storage::StorageDb;
 use rustix::process::Signal;
-use std::{fs, path::Path, time::Duration};
+use std::{fs, net::SocketAddr, path::Path, time::Duration};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -152,7 +152,7 @@ async fn trial(seconds: u32, viewers: bool) {
         ));
         sources.spawn(stream(socket, camera, seconds));
     }
-    let addr = if viewers {
+    let mut addr = if viewers {
         let addr = restream::local_addr().await;
         yaml.push_str(&format!(
             "restream: {{port: {}, streams: {{cam1: {}}}}}\n",
@@ -164,7 +164,27 @@ async fn trial(seconds: u32, viewers: bool) {
         None
     };
     fs::write(&config, yaml).expect("yaml");
-    let server = Server::start(&config);
+    let server = if let Some(address) = addr {
+        let (server, ports) = Server::start_with_retry(
+            &config,
+            FixturePorts::restream(address.port()),
+            move |ports| async move {
+                restream::ready(
+                    SocketAddr::new(address.ip(), ports.restream.expect("restream port")),
+                    "cam1",
+                )
+                .await
+            },
+        )
+        .await;
+        addr = Some(SocketAddr::new(
+            address.ip(),
+            ports.restream.expect("restream port"),
+        ));
+        server
+    } else {
+        Server::start(&config)
+    };
     let clients = addr.map(|addr| tokio::spawn(restream::exercise_viewers(addr)));
     let pid = Pid::from_u32(server.0.as_ref().expect("child").id());
     let mut system = System::new().expect("process sampler");

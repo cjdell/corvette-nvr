@@ -69,12 +69,12 @@ async fn connect(
     connect_alpn(addr, roots, version, b"http/1.1").await
 }
 
-async fn connect_alpn(
+async fn try_connect_alpn(
     addr: SocketAddr,
     roots: &RootCertStore,
     version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
     protocol: &[u8],
-) -> TlsStream<TcpStream> {
+) -> Result<TlsStream<TcpStream>, String> {
     // Fresh client config for a full authenticated handshake, not a resumed session.
     let mut config = ClientConfig::builder_with_provider(Arc::new(
         tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
@@ -86,13 +86,30 @@ async fn connect_alpn(
     config.alpn_protocols = vec![protocol.to_vec()];
     let tcp = TcpStream::connect(addr)
         .await
-        .expect("local HTTPS listener");
+        .map_err(|error| error.to_string())?;
     let tls = TlsConnector::from(Arc::new(config))
         .connect("localhost".try_into().expect("DNS name"), tcp)
         .await
-        .expect("TLS handshake");
+        .map_err(|error| error.to_string())?;
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(protocol));
-    tls
+    Ok(tls)
+}
+
+async fn connect_alpn(
+    addr: SocketAddr,
+    roots: &RootCertStore,
+    version: &'static tokio_rustls::rustls::SupportedProtocolVersion,
+    protocol: &[u8],
+) -> TlsStream<TcpStream> {
+    try_connect_alpn(addr, roots, version, protocol)
+        .await
+        .expect("local HTTPS listener or TLS handshake")
+}
+
+pub(super) async fn ready(addr: SocketAddr, roots: &RootCertStore) -> bool {
+    try_connect_alpn(addr, roots, &version::TLS13, b"http/1.1")
+        .await
+        .is_ok()
 }
 
 async fn denied(mut tls: TlsStream<TcpStream>) {
@@ -127,8 +144,20 @@ async fn tls_rotation_preserves_connections_and_the_same_recording_session() {
     fs::write(&key, old.signing_key.serialize_pem()).expect("initial key");
     drop(api);
     timeout(Duration::from_secs(8), async {
-        let (server, port) = Server::start_with_retry(&config, addr.port()).await;
-        addr.set_port(port);
+        let roots_for_retry = roots.clone();
+        let (server, ports) =
+            Server::start_with_retry(&config, FixturePorts::https(addr.port()), move |ports| {
+                let roots = roots_for_retry.clone();
+                async move {
+                    ready(
+                        SocketAddr::new(addr.ip(), ports.https.expect("HTTPS port")),
+                        &roots,
+                    )
+                    .await
+                }
+            })
+            .await;
+        addr.set_port(ports.https.expect("HTTPS port"));
         let mut camera_stream = rtsp::camera(&camera, rtsp::h264(), &rtsp::AVC[..6]).await;
         let media = dir.join("recordings");
         recorded(&media, "front", 1).await;

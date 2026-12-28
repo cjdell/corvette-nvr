@@ -136,6 +136,26 @@ pub(super) async fn local_addr() -> SocketAddr {
         .expect("addr")
 }
 
+pub(super) async fn ready(addr: SocketAddr, camera: &str) -> bool {
+    let Ok(tcp) = TcpStream::connect(addr).await else {
+        return false;
+    };
+    let mut socket = BufReader::new(tcp);
+    let request = format!("OPTIONS rtsp://{addr}/{camera} RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+    if socket.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut reply = String::new();
+    while !reply.ends_with("\r\n\r\n") {
+        let mut line = String::new();
+        match socket.read_line(&mut line).await {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => reply.push_str(&line),
+        }
+    }
+    reply.starts_with("RTSP/1.0 200")
+}
+
 pub(super) async fn exercise_viewers(addr: SocketAddr) {
     let connect = async || {
         let mut viewer = Viewer::connect(addr).await;
@@ -189,8 +209,19 @@ cameras:
         ),
     )
     .expect("config");
-    let (server, port) = Server::start_with_retry(&cfg, addr.port()).await;
-    addr.set_port(port);
+    let (server, ports) = Server::start_with_retry(
+        &cfg,
+        FixturePorts::restream(addr.port()),
+        move |ports| async move {
+            ready(
+                SocketAddr::new(addr.ip(), ports.restream.expect("restream port")),
+                "door",
+            )
+            .await
+        },
+    )
+    .await;
+    addr.set_port(ports.restream.expect("restream port"));
     let mut input = rtsp::open(&camera, &format).await.into_inner();
     let mut tcp = Viewer::connect(addr).await;
     let mut udp = Viewer::connect(addr).await;

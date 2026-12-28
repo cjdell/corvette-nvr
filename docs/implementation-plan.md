@@ -767,6 +767,8 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
   from the last keyframe and retention keeps what a kept segment needs. See the PR
   for gates and merge status. Field confirmation and a stable backport remain open.
 
+- [PR #230: Retry occupied serve fixture ports](https://github.com/luizbon/corvette-nvr/pull/230) references [#227](https://github.com/luizbon/corvette-nvr/issues/227) (`REQ-SEC-002`, `REQ-STR-005`). Test-only startup retries select a fresh port for the failed HTTPS or restream listener. Readiness requires a trusted TLS handshake or an RTSP reply, with a bounded probe deadline. Regressions cover occupied ports, a one-second slow start and a two-port fixture. Production NVR behavior is unchanged. See the PR for exact-head gates; mutation is N/A.
+
 ## Next work
 
 **Roadmap re-evaluation, 2026-12-27.** Adds `REQ-REC-008` (recording playback),
