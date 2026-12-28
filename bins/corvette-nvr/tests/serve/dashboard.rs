@@ -66,7 +66,7 @@ async fn favorites_survive_login_but_never_cross_camera_or_account_boundaries() 
 async fn browse(dir: &std::path::Path, client: &Client) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let cert = STANDARD.encode(fs::read(dir.join("chain.pem")).expect("certificate"));
-    println!("BROWSER https://{} {cert}", client.addr);
+    println!("BROWSER https://{} {cert}", client.addr.get());
     tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
         .await
         .expect("stdin task")

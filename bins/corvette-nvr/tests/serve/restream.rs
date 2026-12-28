@@ -171,7 +171,7 @@ async fn run(
     let cfg = root.path().join("config.yml");
     let camera = listener().await;
     let upstream = camera.local_addr().expect("addr");
-    let addr = local_addr().await;
+    let mut addr = local_addr().await;
     let role = if record { "record" } else { "live" };
     fs::write(
         &cfg,
@@ -189,7 +189,8 @@ cameras:
         ),
     )
     .expect("config");
-    let server = Server::start(&cfg);
+    let (server, port) = Server::start_with_retry(&cfg, addr.port()).await;
+    addr.set_port(port);
     let mut input = rtsp::open(&camera, &format).await.into_inner();
     let mut tcp = Viewer::connect(addr).await;
     let mut udp = Viewer::connect(addr).await;

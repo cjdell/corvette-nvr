@@ -58,6 +58,63 @@ impl Server {
         });
         Self(Some(child), captured, Some(handle))
     }
+    async fn exit_log(&mut self) -> Option<String> {
+        self.0
+            .as_mut()
+            .expect("child")
+            .try_wait()
+            .expect("status")?;
+        let output = self
+            .0
+            .take()
+            .expect("child")
+            .wait_with_output()
+            .expect("logs");
+        if let Some(handle) = self.2.take() {
+            handle.join().expect("stderr reader");
+        }
+        let stderr = self.1.lock().expect("stderr buffer").clone();
+        Some(format!(
+            "{}{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&stderr)
+        ))
+    }
+    async fn start_with_retry(path: &Path, mut port: u16) -> (Self, u16) {
+        let mut text = fs::read_to_string(path).expect("config");
+        for attempt in 0..8 {
+            if attempt > 0 {
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("port");
+                let next = listener.local_addr().expect("address").port();
+                drop(listener);
+                let needle = format!("port: {port}");
+                assert_eq!(text.matches(&needle).count(), 1, "port row");
+                text = text.replace(&needle, &format!("port: {next}"));
+                fs::write(path, &text).expect("config");
+                port = next;
+            }
+            let mut server = Self::start(path);
+            let deadline = Instant::now() + Duration::from_millis(150);
+            loop {
+                if let Some(log) = server.exit_log().await {
+                    let bind_failure = log.contains("loopback bind failed")
+                        || log.contains("Cannot start loopback RTSP listener");
+                    if bind_failure && attempt < 7 {
+                        break;
+                    }
+                    panic!("server exited during startup: {log}");
+                }
+                if Instant::now() >= deadline {
+                    return (server, port);
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        unreachable!()
+    }
     async fn stop(self, signal: Signal, success: bool) -> String {
         self.stop_with_log(signal, success, String::new).await
     }
@@ -107,6 +164,59 @@ async fn listener() -> TcpListener {
     TcpListener::bind((route.local_addr().expect("local").ip(), 0))
         .await
         .expect("bind")
+}
+
+#[tokio::test]
+async fn startup_retries_a_port_taken_before_bind() {
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path();
+    let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("identity");
+    fs::write(dir.join("chain.pem"), pair.cert.pem()).expect("cert");
+    fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).expect("key");
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("port");
+    let occupied_port = occupied.local_addr().expect("address").port();
+    let path = dir.join("config.yml");
+    fs::write(
+        &path,
+        format!(
+            "https: {{port: {occupied_port}, certificate: chain.pem, private_key: key.pem}}\nstorage: {{directory: recordings}}\ncameras:\n  door: {{enabled: false}}\n"
+        ),
+    )
+    .expect("config");
+    let (server, port) = Server::start_with_retry(&path, occupied_port).await;
+    assert_ne!(port, occupied_port);
+    assert!(
+        fs::read_to_string(&path)
+            .expect("config")
+            .contains(&format!("port: {port}"))
+    );
+    drop(occupied);
+    server.stop(Signal::TERM, true).await;
+}
+
+#[tokio::test]
+async fn startup_retries_a_restream_port_taken_before_bind() {
+    let root = tempfile::tempdir().expect("root");
+    let dir = root.path();
+    let occupied = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("port");
+    let occupied_port = occupied.local_addr().expect("address").port();
+    let path = dir.join("config.yml");
+    fs::write(
+        &path,
+        format!(
+            "restream: {{port: {occupied_port}, streams: {{door: local-fixture credential}}}}\nstorage: {{directory: recordings}}\ncameras:\n  door: {{enabled: false}}\n"
+        ),
+    )
+    .expect("config");
+    let (server, port) = Server::start_with_retry(&path, occupied_port).await;
+    assert_ne!(port, occupied_port);
+    assert!(
+        fs::read_to_string(&path)
+            .expect("config")
+            .contains(&format!("port: {port}"))
+    );
+    drop(occupied);
+    server.stop(Signal::TERM, true).await;
 }
 
 fn recorded_payload(dir: &Path, cam: &CameraId, row: &RecordingSegment) -> Vec<u8> {

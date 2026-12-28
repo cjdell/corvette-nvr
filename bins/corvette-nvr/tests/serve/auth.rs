@@ -1,4 +1,5 @@
 use super::*;
+use std::cell::Cell;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
@@ -45,30 +46,24 @@ fn initialize(command: &str, config: &Path, viewer: Option<&str>, password: &str
 }
 
 struct Client {
-    addr: SocketAddr,
+    addr: Cell<SocketAddr>,
     roots: RootCertStore,
 }
 impl Client {
     async fn start(&self, config: &Path) -> Server {
-        let mut server = Server::start(config);
-        while TcpStream::connect(self.addr).await.is_err() {
-            assert!(
-                server
-                    .0
-                    .as_mut()
-                    .expect("server")
-                    .try_wait()
-                    .expect("status")
-                    .is_none(),
-                "server exited during startup"
-            );
+        let (mut server, port) = Server::start_with_retry(config, self.addr.get().port()).await;
+        self.addr.set(SocketAddr::new(self.addr.get().ip(), port));
+        while TcpStream::connect(self.addr.get()).await.is_err() {
+            if let Some(log) = server.exit_log().await {
+                panic!("server exited during startup: {log}");
+            }
             sleep(Duration::from_millis(20)).await;
         }
         server
     }
 
     async fn request(&self, path: &str, cookie: &str, body: &str, expected: u16) -> String {
-        let mut tls = connect(self.addr, &self.roots, &version::TLS13).await;
+        let mut tls = connect(self.addr.get(), &self.roots, &version::TLS13).await;
         let method = if path == "profile" { "GET" } else { "POST" };
         let req = format!(
             "{method} /api/{path} HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-User: admin\r\nX-Forwarded-For: 203.0.113.42\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -217,7 +212,10 @@ async fn fixture(dir: &Path, yaml: impl FnOnce(u16) -> String) -> Client {
     fs::write(dir.join("config.yml"), yaml(addr.port())).expect("config");
     let mut roots = RootCertStore::empty();
     roots.add(pair.cert.der().clone()).expect("trust fixture");
-    Client { addr, roots }
+    Client {
+        addr: Cell::new(addr),
+        roots,
+    }
 }
 
 #[path = "api.rs"]

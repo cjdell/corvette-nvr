@@ -112,7 +112,7 @@ async fn tls_rotation_preserves_connections_and_the_same_recording_session() {
     let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("port");
-    let addr = api.local_addr().expect("https address");
+    let mut addr = api.local_addr().expect("https address");
     let camera = listener().await;
     let rtsp = camera.local_addr().expect("camera address");
     let config = dir.join("config.yml");
@@ -127,7 +127,8 @@ async fn tls_rotation_preserves_connections_and_the_same_recording_session() {
     fs::write(&key, old.signing_key.serialize_pem()).expect("initial key");
     drop(api);
     timeout(Duration::from_secs(8), async {
-        let server = Server::start(&config);
+        let (server, port) = Server::start_with_retry(&config, addr.port()).await;
+        addr.set_port(port);
         let mut camera_stream = rtsp::camera(&camera, rtsp::h264(), &rtsp::AVC[..6]).await;
         let media = dir.join("recordings");
         recorded(&media, "front", 1).await;
