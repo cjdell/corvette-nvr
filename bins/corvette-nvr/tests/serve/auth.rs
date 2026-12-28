@@ -32,7 +32,10 @@ fn initialize(command: &str, config: &Path, viewer: Option<&str>, password: &str
         .stderr(Stdio::piped())
         .spawn()
         .expect("bootstrap");
-    writeln!(child.stdin.take().expect("pipe"), "{password}").expect("password");
+    // Expected usage failures can exit before reading stdin.
+    if let Err(error) = writeln!(child.stdin.take().expect("pipe"), "{password}") {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
     let output = child.wait_with_output().expect("bootstrap exited");
     let logs = format!(
         "{}{}",
