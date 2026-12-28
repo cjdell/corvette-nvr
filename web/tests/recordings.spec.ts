@@ -213,6 +213,8 @@ test('a media element error rebuilds the source and resumes', async () => {
         (window as unknown as { errors: number[] }).errors.push(element.error?.code ?? 0);
         original?.call(element, event);
       };
+      element.removeAttribute('src');
+      element.load();
       element.src = 'data:video/mp4;base64,invalid';
       element.load();
     });
