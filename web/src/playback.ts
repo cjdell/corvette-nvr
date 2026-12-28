@@ -222,6 +222,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     // After a missing segment, nothing can be decoded until the next keyframe.
     let decodable = false;
     void video.play().catch(() => {});
+    showPending();
     while (active(signal, current)) {
       if (next >= spans.length || loadedTo - (video.currentTime + base) > AHEAD) {
         await pause(250);
@@ -254,8 +255,10 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
       showPending();
     };
     video.onplaying = showPending;
+    video.oncanplay = showPending;
+    video.onseeked = showPending;
     video.onerror = () => {
-      if (closed || current !== generation || !ready) return;
+      if (closed || current !== generation || !ready || !video.error) return;
       fail(failure('This browser cannot play this footage.', true), true, current);
     };
   }
@@ -347,7 +350,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     clearInterval(timer);
     clearTimeout(delay);
     request.abort();
-    video.ontimeupdate = video.onerror = video.onplaying = null;
+    video.ontimeupdate = video.onerror = video.onplaying = video.oncanplay = video.onseeked = null;
     video.removeAttribute('src');
     video.load();
     URL.revokeObjectURL(url);
