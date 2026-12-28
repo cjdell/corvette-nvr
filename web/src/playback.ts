@@ -14,6 +14,13 @@ export interface Events {
   expired: () => void;
 }
 
+interface Failure {
+  message: string;
+  media: boolean;
+}
+
+const failure = (message: string, media = false): Failure => ({ message, media });
+
 const AHEAD = 30;
 const BEHIND = 30;
 // Media time zero lies before any segment that overlaps the selected hour.
@@ -99,13 +106,13 @@ function mediaSource(video: HTMLVideoElement): MediaSource | undefined {
 
 /** Plays one hour of listed segments. Holds about a minute of video, or more if keyframes are sparse. */
 export function play(video: HTMLVideoElement, camera: string, spans: Span[], start: number, events: Events) {
-  const source = mediaSource(video);
+  let source = mediaSource(video);
   if (!source) {
     events.failed('This browser cannot play recordings.');
     return { seek: () => {}, stop: () => {} };
   }
   const base = spans[0][0] - LEAD;
-  const url = URL.createObjectURL(source);
+  let url = URL.createObjectURL(source);
   let buffer: SourceBuffer | undefined;
   let request = new AbortController();
   let closed = false;
@@ -116,43 +123,60 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   let keyframes: number[] = [];
   let last = -1;
   let attempted = -1;
+  let generation = 0;
+  let ready = false;
+  let damagedThrough = -1;
+  let pendingNotice: { from: number; to: number } | undefined;
 
-  // Every buffer operation runs on this chain, one at a time.
-  const opened = new Promise<void>(resolve => { source.onsourceopen = () => resolve(); });
-  let work: Promise<void> = opened;
-
+  function active(signal: AbortSignal, current: number) {
+    return !closed && !signal.aborted && current === generation;
+  }
+  function asFailure(error: unknown): Failure {
+    if (typeof error === 'object' && error !== null && 'media' in error) return error as Failure;
+    return {
+      message: error instanceof Error && !(error instanceof DOMException)
+        ? error.message : 'This browser cannot play this footage.',
+      media: error instanceof DOMException,
+    };
+  }
+  function showPending() {
+    if (!pendingNotice || !ready || video.paused || video.readyState < 2) return;
+    if (video.currentTime + base + 0.05 < pendingNotice.to) return;
+    events.skipped(pendingNotice.from, pendingNotice.to, true);
+    pendingNotice = undefined;
+  }
   function nextKeyframe(after: number) {
-    for (let index = after + 1; index < spans.length; index++) {
+    const floor = Math.max(after, damagedThrough);
+    for (let index = floor + 1; index < spans.length; index++) {
       if (!spans[index][2]) return index;
     }
     return undefined;
   }
-  function fail(error: unknown, playback = false) {
-    if (closed || request.signal.aborted) return;
-    const message = error instanceof Error && !(error instanceof DOMException)
-      ? error.message : 'This browser cannot play this footage.';
-    const mediaError = message === 'This browser cannot play this footage.'
-      || message === 'This footage is damaged or uses an unsupported format.'
-      || message === 'Invalid recording';
-    const current = playback ? locate(spans, video.currentTime + base) : undefined;
-    const next = mediaError ? nextKeyframe(current ?? attempted) : undefined;
-    if (next !== undefined) {
-      const from = current !== undefined ? spans[current][0]
-        : attempted < 0 ? video.currentTime + base : spans[attempted][0];
-      events.skipped(from, spans[next][0], true);
-      // A media element cannot continue after a decode error. Reload at the
-      // next keyframe instead of retrying the same damaged segment forever.
-      seek(spans[next][0]);
+  function fail(error: unknown, playback = false, current = generation) {
+    if (closed || current !== generation || !ready) return;
+    const failure = asFailure(error);
+    const currentIndex = playback ? locate(spans, video.currentTime + base) : undefined;
+    const candidate = failure.media ? nextKeyframe(currentIndex ?? attempted) : undefined;
+    if (candidate === undefined) {
+      stop();
+      events.failed(failure.message);
       return;
     }
-    stop();
-    events.failed(message);
+    damagedThrough = Math.max(damagedThrough, candidate);
+    pendingNotice = {
+      from: currentIndex !== undefined ? spans[currentIndex][0]
+        : attempted < 0 ? video.currentTime + base : spans[attempted][0],
+      to: spans[candidate][0],
+    };
+    // A media element cannot continue after a decode error. Replace both the
+    // source and the element state before loading the next keyframe.
+    recover(candidate);
   }
   function apply(change: (target: SourceBuffer) => void) {
     return new Promise<void>((resolve, reject) => {
       const target = buffer!;
       target.onupdateend = () => resolve();
-      target.onerror = () => reject(Error('This footage is damaged or uses an unsupported format.'));
+      target.onerror = () => reject(failure('This footage is damaged or uses an unsupported format.', true));
       change(target);
       if (!target.updating) resolve();
     });
@@ -166,19 +190,29 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     await apply(target => target.remove(0, start));
   }
   async function append(clip: ArrayBuffer, listed: number, previous?: number) {
-    const type = contentType(clip);
+    let type: string;
+    let stream: number;
+    let offset: number;
+    try {
+      type = contentType(clip);
+      stream = streamTime(clip);
+      offset = shift(previous, stream, listed);
+    } catch {
+      throw failure('Invalid recording', true);
+    }
     if (buffer) buffer.changeType(type);
     else buffer = source!.addSourceBuffer(type);
-    const offset = shift(previous, streamTime(clip), listed);
     buffer.timestampOffset = offset;
-    keyframes.push(streamTime(clip) + offset);
+    keyframes.push(stream + offset);
     await apply(target => target.appendBuffer(clip));
     return offset;
   }
   async function fill(time: number, index: number, signal: AbortSignal) {
-    if (signal.aborted) return;
+    const current = generation;
+    if (!active(signal, current)) return;
     source!.duration = spans[spans.length - 1][1] - base + LEAD;
     if (buffer?.buffered.length) await apply(target => target.remove(0, Infinity));
+    if (!active(signal, current)) return;
     keyframes = [];
     const position = Math.max(time, spans[index][0]);
     video.currentTime = position - base;
@@ -188,7 +222,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     // After a missing segment, nothing can be decoded until the next keyframe.
     let decodable = false;
     void video.play().catch(() => {});
-    while (!signal.aborted) {
+    while (active(signal, current)) {
       if (next >= spans.length || loadedTo - (video.currentTime + base) > AHEAD) {
         await pause(250);
         continue;
@@ -197,28 +231,79 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
       if (continues && !decodable) { next++; continue; }
       attempted = next;
       const clip = await download(`/api/${encodeURIComponent(camera)}/recordings/${from}-${to}.mp4`, signal);
-      if (signal.aborted) return;
+      if (!active(signal, current)) return;
       if (clip === 'expired') { stop(); return events.expired(); }
       decodable = !!clip;
       if (clip) await evict();
-      if (clip && continues) await apply(target => target.appendBuffer(mediaOnly(clip)));
-      else if (clip) offset = await append(clip, from - base, offset);
+      if (!active(signal, current)) return;
+      if (clip && continues) {
+        let media: ArrayBuffer;
+        try { media = mediaOnly(clip); } catch { throw failure('Invalid recording', true); }
+        await apply(target => target.appendBuffer(media));
+      } else if (clip) offset = await append(clip, from - base, offset);
+      if (!active(signal, current)) return;
       // Skipped footage is not loaded: waiting for it to play would never end.
       if (clip) loadedTo = to;
       next++;
     }
   }
+  function bind(current: number) {
+    video.ontimeupdate = () => {
+      if (!ready || !buffer) return;
+      events.time(video.currentTime + base);
+      showPending();
+    };
+    video.onplaying = showPending;
+    video.onerror = () => {
+      if (closed || current !== generation || !ready) return;
+      fail(failure('This browser cannot play this footage.', true), true, current);
+    };
+  }
+  function recover(index: number) {
+    request.abort();
+    clearTimeout(delay);
+    const previous = url;
+    generation++;
+    const current = generation;
+    ready = false;
+    buffer = undefined;
+    keyframes = [];
+    attempted = -1;
+    source = mediaSource(video)!;
+    url = URL.createObjectURL(source);
+    const opened = new Promise<void>(resolve => {
+      source!.onsourceopen = () => {
+        if (current !== generation) return;
+        ready = true;
+        resolve();
+      };
+    });
+    video.src = url;
+    video.load();
+    URL.revokeObjectURL(previous);
+    bind(current);
+    work = opened;
+    const { signal } = request = new AbortController();
+    work = work.then(() => fill(spans[index][0], index, signal)).catch(error => {
+      if (active(signal, current)) fail(error, false, current);
+    });
+  }
   function seek(time: number) {
     if (closed) return;
+    pendingNotice = undefined;
     request.abort();
     clearTimeout(delay);
     const index = locate(spans, time);
     if (index === undefined) { video.pause(); return events.ended(); }
     if (spans[index][0] > time) events.skipped(time, spans[index][0]);
     // Dragging the slider must not request a clip for every step.
+    const current = generation;
     delay = window.setTimeout(() => {
+      if (closed || current !== generation) return;
       const { signal } = request = new AbortController();
-      work = work.then(() => fill(time, index, signal)).catch(error => { if (!signal.aborted) fail(error); });
+      work = work.then(() => fill(time, index, signal)).catch(error => {
+        if (active(signal, current)) fail(error, false, current);
+      });
     }, 150);
   }
 
@@ -228,7 +313,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     const stuck = now === last && !video.paused && !video.seeking;
     last = now;
     const ranges = buffer?.buffered;
-    if (!ranges?.length || request.signal.aborted) return;
+    if (!ready || !ranges?.length || request.signal.aborted) return;
     let edge = now;
     for (let i = 0; i < ranges.length; i++) {
       if (ranges.start(i) <= now + 0.05 && now < ranges.end(i)) edge = ranges.end(i);
@@ -245,19 +330,27 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     }
   }
   const timer = window.setInterval(watchGaps, 400);
-  video.ontimeupdate = () => { if (buffer) events.time(video.currentTime + base); };
-  video.onerror = () => fail(Error('This browser cannot play this footage.'), true);
+  const opened = new Promise<void>(resolve => {
+    source!.onsourceopen = () => {
+      if (generation !== 0) return;
+      ready = true;
+      resolve();
+    };
+  });
+  let work: Promise<void> = opened;
+  bind(0);
+  video.src = url;
+  video.load();
+  seek(start);
   function stop() {
     closed = true;
     clearInterval(timer);
     clearTimeout(delay);
     request.abort();
-    video.ontimeupdate = video.onerror = null;
+    video.ontimeupdate = video.onerror = video.onplaying = null;
     video.removeAttribute('src');
     video.load();
     URL.revokeObjectURL(url);
   }
-  video.src = url;
-  seek(start);
   return { seek, stop };
 }

@@ -31,6 +31,6 @@ export async function signIn(page: Page) {
 
 export function launch(pin: string, mobile: boolean) {
   return chromium.launchPersistentContext('', { channel: 'chrome', args: [`--ignore-certificate-errors-spki-list=${pin}`],
-        isMobile: mobile, hasTouch: mobile,
+        ignoreHTTPSErrors: true, isMobile: mobile, hasTouch: mobile,
         viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
 }

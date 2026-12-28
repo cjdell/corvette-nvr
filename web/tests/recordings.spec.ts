@@ -148,33 +148,112 @@ test('footage with a keyframe each minute plays, seeks and crosses the hour', as
   }
 });
 
+for (const mode of ['data', 'length'] as const) {
+  // @REQ-REC-008
+  test(`damaged ${mode} footage is skipped at the next keyframe`, async () => {
+    test.setTimeout(90000);
+    const fixture = await start('sparse_keyframes_fixture');
+    const browser = await launch(fixture.pin, false);
+    try {
+      const page = await browser.newPage();
+      await page.goto(fixture.origin);
+      await signIn(page);
+      await page.getByRole('button', { name: 'Recordings' }).click();
+      await expect.poll(() => width(page)).toBe(32);
+      const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+      const first = Math.min(...rows.map(row => row.start_time));
+      let requests = 0;
+      await page.route(`**/recordings/${first}-*.mp4`, async route => {
+        requests++;
+        const response = await route.fetch();
+        const body = Buffer.from(await response.body());
+        const at = body.indexOf(Buffer.from('mdat'));
+        if (at < 4) throw Error('The fixture has no media data box');
+        if (mode === 'data') body.fill(0xff, at + 442, at + 442 + 42);
+        else body.writeUInt32BE(0xffffffff, at + 438);
+        await route.fulfill({ response, body });
+      });
+      await open(page, first + 52);
+      await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
+      await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      expect(requests).toBe(1);
+
+      // Seeking after recovery still loads healthy footage.
+      await page.getByLabel('Time', { exact: true }).fill(String(first + 62));
+      await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 62);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+    } finally {
+      await browser.close();
+      await fixture.stop();
+    }
+  });
+}
+
 // @REQ-REC-008
-test('damaged footage is skipped at the next keyframe', async () => {
+test('a media element error rebuilds the source and resumes', async () => {
   test.setTimeout(90000);
-  const fixture = await start('recordings_fixture');
+  const fixture = await start('sparse_keyframes_fixture');
   const browser = await launch(fixture.pin, false);
   try {
     const page = await browser.newPage();
     await page.goto(fixture.origin);
     await signIn(page);
     await page.getByRole('button', { name: 'Recordings' }).click();
-    await expect.poll(() => width(page)).toBe(64);
+    await expect.poll(() => width(page)).toBe(32);
     const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
     const first = Math.min(...rows.map(row => row.start_time));
-    await page.route(`**/recordings/${first}-*.mp4`, route => route.fulfill({
-      status: 200,
-      contentType: 'video/mp4',
-      body: 'not a recording',
-    }));
-    await open(page, first + 2);
-    await expect(page.getByRole('status')).toContainText('Some footage could not be played for 10 s', { timeout: 15000 });
-    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 11);
-    await expect(page.getByRole('alert')).toHaveCount(0);
-
-    // A media element error follows the same reload path.
-    await video(page).evaluate((v: HTMLVideoElement) => v.onerror?.(new Event('error')));
+    await open(page, first + 52);
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 53);
+    await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => typeof v.onerror)).toBe('function');
+    await video(page).evaluate((element: HTMLVideoElement) => {
+      (window as unknown as { errors: number[] }).errors = [];
+      const original = element.onerror;
+      element.onerror = event => {
+        (window as unknown as { errors: number[] }).errors.push(element.error?.code ?? 0);
+        original?.call(element, event);
+      };
+      element.src = 'data:video/mp4;base64,invalid';
+      element.load();
+    });
+    await expect.poll(() => page.evaluate(() => (window as unknown as { errors: number[] }).errors[0] ?? 0), { timeout: 15000 }).toBeGreaterThan(0);
     await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
-    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 21);
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await page.getByLabel('Time', { exact: true }).fill(String(first + 62));
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 62);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
+
+// @REQ-REC-008
+test('damage without a later keyframe stops and retry works', async () => {
+  test.setTimeout(90000);
+  const fixture = await start('sparse_keyframes_fixture');
+  const browser = await launch(fixture.pin, false);
+  try {
+    const page = await browser.newPage();
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    await expect.poll(() => width(page)).toBe(32);
+    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+    const first = Math.min(...rows.map(row => row.start_time));
+    let requests = 0;
+    await page.route('**/api/door/recordings/*.mp4', route => {
+      requests++;
+      return route.fulfill({ status: 200, contentType: 'video/mp4', body: 'not a recording' });
+    });
+    await open(page, first + 52);
+    await expect(page.getByRole('alert')).toBeVisible({ timeout: 30000 });
+    await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
+    expect(requests).toBeLessThan(30);
+    await page.unroute('**/api/door/recordings/*.mp4');
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect.poll(() => width(page)).toBe(32);
     await expect(page.getByRole('alert')).toHaveCount(0);
   } finally {
     await browser.close();
