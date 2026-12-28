@@ -315,7 +315,7 @@ PR 12 isolates the #19 reload and weight-lifecycle requirement from general conf
   gates, CI and merge status and #198 for pilot validation and rollback.
 
 - [PR #223: Reset stable camera backoff after a healthy run](https://github.com/luizbon/corvette-nvr/pull/223)
-  tracks [#222](https://github.com/luizbon/corvette-nvr/issues/222), the v0.1.4
+  tracks [#222](https://github.com/luizbon/corvette-nvr/issues/222), the v0.1.5
   backport of #221. A healthy run resets the next reconnect delay while total
   restart counting remains unchanged. See the PR for exact-head gates and merge
   status; stable field validation and release remain separate.
