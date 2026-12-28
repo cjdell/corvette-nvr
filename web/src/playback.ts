@@ -8,7 +8,7 @@ export type Span = [start: number, end: number, continues?: boolean];
 
 export interface Events {
   time: (seconds: number) => void;
-  skipped: (from: number, to: number) => void;
+  skipped: (from: number, to: number, damaged?: boolean) => void;
   ended: () => void;
   failed: (message: string) => void;
   expired: () => void;
@@ -115,16 +115,38 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   // Media times of loaded segments that start with a keyframe.
   let keyframes: number[] = [];
   let last = -1;
+  let attempted = -1;
 
   // Every buffer operation runs on this chain, one at a time.
   const opened = new Promise<void>(resolve => { source.onsourceopen = () => resolve(); });
   let work: Promise<void> = opened;
 
-  function fail(error: unknown) {
-    if (closed) return;
+  function nextKeyframe(after: number) {
+    for (let index = after + 1; index < spans.length; index++) {
+      if (!spans[index][2]) return index;
+    }
+    return undefined;
+  }
+  function fail(error: unknown, playback = false) {
+    if (closed || request.signal.aborted) return;
+    const message = error instanceof Error && !(error instanceof DOMException)
+      ? error.message : 'This browser cannot play this footage.';
+    const mediaError = message === 'This browser cannot play this footage.'
+      || message === 'This footage is damaged or uses an unsupported format.'
+      || message === 'Invalid recording';
+    const current = playback ? locate(spans, video.currentTime + base) : undefined;
+    const next = mediaError ? nextKeyframe(current ?? attempted) : undefined;
+    if (next !== undefined) {
+      const from = current !== undefined ? spans[current][0]
+        : attempted < 0 ? video.currentTime + base : spans[attempted][0];
+      events.skipped(from, spans[next][0], true);
+      // A media element cannot continue after a decode error. Reload at the
+      // next keyframe instead of retrying the same damaged segment forever.
+      seek(spans[next][0]);
+      return;
+    }
     stop();
-    events.failed(error instanceof Error && !(error instanceof DOMException)
-      ? error.message : 'This browser cannot play this footage.');
+    events.failed(message);
   }
   function apply(change: (target: SourceBuffer) => void) {
     return new Promise<void>((resolve, reject) => {
@@ -173,6 +195,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
       }
       const [from, to, continues] = spans[next];
       if (continues && !decodable) { next++; continue; }
+      attempted = next;
       const clip = await download(`/api/${encodeURIComponent(camera)}/recordings/${from}-${to}.mp4`, signal);
       if (signal.aborted) return;
       if (clip === 'expired') { stop(); return events.expired(); }
@@ -223,7 +246,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   }
   const timer = window.setInterval(watchGaps, 400);
   video.ontimeupdate = () => { if (buffer) events.time(video.currentTime + base); };
-  video.onerror = () => fail(Error('This browser cannot play this footage.'));
+  video.onerror = () => fail(Error('This browser cannot play this footage.'), true);
   function stop() {
     closed = true;
     clearInterval(timer);

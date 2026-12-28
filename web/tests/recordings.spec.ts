@@ -149,6 +149,40 @@ test('footage with a keyframe each minute plays, seeks and crosses the hour', as
 });
 
 // @REQ-REC-008
+test('damaged footage is skipped at the next keyframe', async () => {
+  test.setTimeout(90000);
+  const fixture = await start('recordings_fixture');
+  const browser = await launch(fixture.pin, false);
+  try {
+    const page = await browser.newPage();
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    await expect.poll(() => width(page)).toBe(64);
+    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+    const first = Math.min(...rows.map(row => row.start_time));
+    await page.route(`**/recordings/${first}-*.mp4`, route => route.fulfill({
+      status: 200,
+      contentType: 'video/mp4',
+      body: 'not a recording',
+    }));
+    await open(page, first + 2);
+    await expect(page.getByRole('status')).toContainText('Some footage could not be played for 10 s', { timeout: 15000 });
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 11);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+
+    // A media element error follows the same reload path.
+    await video(page).evaluate((v: HTMLVideoElement) => v.onerror?.(new Event('error')));
+    await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 21);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
+
+// @REQ-REC-008
 test('a late listing does not overwrite an edited time', async () => {
   test.setTimeout(90000);
   const fixture = await start('recordings_fixture');
