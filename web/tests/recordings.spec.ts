@@ -219,6 +219,7 @@ test('a media element error rebuilds the source and resumes', async () => {
       element.load();
     });
     await expect.poll(() => page.evaluate(() => (window as unknown as { errors: number[] }).errors[0] ?? 0), { timeout: 15000 }).toBeGreaterThan(0);
+    console.log('recovery state', await video(page).evaluate((v: HTMLVideoElement) => ({ src: v.src, error: v.error?.code, time: v.currentTime, ready: v.readyState, paused: v.paused })), await page.getByRole('status').allTextContents(), await page.getByRole('alert').allTextContents());
     await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
     await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
     await expect(page.getByRole('alert')).toHaveCount(0);
