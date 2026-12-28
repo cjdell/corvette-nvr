@@ -100,9 +100,10 @@ export function Recordings({ expired }: { expired: () => void }) {
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const field = useRef<HTMLInputElement>(null);
+  const edited = useRef(false);
   const position = useRef<number>(undefined);
   const retry = () => setAttempt(n => n + 1);
-  function go(next: Wanted) { setWanted(next); position.current = next.time; }
+  function go(next: Wanted) { edited.current = false; setWanted(next); position.current = next.time; }
 
   useEffect(() => {
     const request = new AbortController();
@@ -121,7 +122,7 @@ export function Recordings({ expired }: { expired: () => void }) {
         if (request.signal.aborted) return;
         position.current = result?.start;
         setFound(result);
-        if (field.current && result) field.current.value = fieldValue(result.start);
+        if (field.current && result && !edited.current) field.current.value = fieldValue(result.start);
       } catch (reason) {
         if (request.signal.aborted) return;
         if (reason instanceof Expired) return expired();
@@ -144,6 +145,7 @@ export function Recordings({ expired }: { expired: () => void }) {
         <label>Camera<select value={camera} onChange={e => go({ camera: e.target.value, time: position.current && Math.floor(position.current) })}>
           {cameras!.map(id => <option key={id}>{id}</option>)}</select></label>
         <label>Date and time<input ref={field} type="datetime-local" step="1"
+          onChange={() => { edited.current = true; }}
           onKeyDown={e => { if (e.key === 'Enter') openField(); }}/></label>
         <button onClick={openField}>Go</button>
         <button onClick={() => go({ camera })}>Latest</button>
