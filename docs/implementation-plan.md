@@ -774,6 +774,8 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 
 - [PR #236](https://github.com/luizbon/corvette-nvr/pull/236) skips damaged recording segments at the next keyframe for [#234](https://github.com/luizbon/corvette-nvr/issues/234) (`REQ-REC-008`). It rebuilds the media source after a decode error and reports the continuation only after playback resumes. Browser regressions cover corrupted frame data, invalid NAL lengths, media-element errors, terminal damage and retry. See the PR for exact-head gates and merge status.
 
+- [PR #238](https://github.com/luizbon/corvette-nvr/pull/238) stops unsupported recording codecs after the first segment for [#237](https://github.com/luizbon/corvette-nvr/issues/237) (`REQ-REC-008`). It checks browser codec support before changing the source buffer and keeps unsupported formats separate from decode damage. The browser regression and full suite cover the behavior. See the PR for exact-head gates.
+
 ## Next work
 
 **Roadmap re-evaluation, 2026-12-27.** Adds `REQ-REC-008` (recording playback),
