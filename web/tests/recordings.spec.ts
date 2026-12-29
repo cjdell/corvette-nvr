@@ -324,6 +324,8 @@ test('an unsupported opening minute does not hide later supported footage', asyn
     });
     await open(page, first + 52);
     await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
+    await expect.poll(() => requests).toBeGreaterThan(0);
+    await expect.poll(() => probes).toBeGreaterThan(0);
     await expect.poll(() => position(page), { timeout: 30000 }).toBeGreaterThanOrEqual(first + 70);
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(requests).toBeGreaterThan(0);
@@ -361,6 +363,8 @@ test('loaded footage finishes before a later unsupported minute is skipped', asy
     });
     await open(page, first + 52);
     await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
+    await expect.poll(() => requests).toBeGreaterThan(0);
+    await expect.poll(() => probes).toBeGreaterThan(0);
     await expect.poll(() => position(page), { timeout: 30000 }).toBeGreaterThanOrEqual(first + 130);
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(requests).toBeGreaterThan(0);
