@@ -772,6 +772,8 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 
 - Preserve an edited Recordings time while a listing loads. [#218](https://github.com/luizbon/corvette-nvr/issues/218) (`REQ-REC-008`). A delayed response no longer overwrites the field after the user edits it. The delayed-response regression and full browser suite cover the page behavior. See the PR for exact-head gates and merge status.
 
+- [PR #236](https://github.com/luizbon/corvette-nvr/pull/236) skips damaged recording segments at the next keyframe for [#234](https://github.com/luizbon/corvette-nvr/issues/234) (`REQ-REC-008`). It rebuilds the media source after a decode error and reports the continuation only after playback resumes. Browser regressions cover corrupted frame data, invalid NAL lengths, media-element errors, terminal damage and retry. See the PR for exact-head gates and merge status.
+
 ## Next work
 
 **Roadmap re-evaluation, 2026-12-27.** Adds `REQ-REC-008` (recording playback),

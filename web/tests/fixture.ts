@@ -29,8 +29,8 @@ export async function signIn(page: Page) {
   await expect(page.getByRole('heading', { name: 'Live view' })).toBeVisible();
 }
 
-export function launch(pin: string, mobile: boolean) {
+export function launch(pin: string, mobile: boolean, ignoreHTTPSErrors = false) {
   return chromium.launchPersistentContext('', { channel: 'chrome', args: [`--ignore-certificate-errors-spki-list=${pin}`],
-        isMobile: mobile, hasTouch: mobile,
+        ignoreHTTPSErrors, isMobile: mobile, hasTouch: mobile,
         viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 } });
 }
