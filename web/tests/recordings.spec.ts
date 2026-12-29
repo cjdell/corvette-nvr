@@ -156,6 +156,14 @@ for (const mode of ['data', 'length'] as const) {
     const browser = await launch(fixture.pin, false, true);
     try {
       const page = await browser.newPage();
+      // Media error events do not bubble, but they can be captured.
+      await page.addInitScript(() => {
+        const errors: number[] = [];
+        (window as unknown as { errors: number[] }).errors = errors;
+        document.addEventListener('error', event => {
+          if (event.target instanceof HTMLVideoElement && event.target.error) errors.push(event.target.error.code);
+        }, true);
+      });
       await page.goto(fixture.origin);
       await signIn(page);
       await page.getByRole('button', { name: 'Recordings' }).click();
@@ -174,17 +182,6 @@ for (const mode of ['data', 'length'] as const) {
         await route.fulfill({ response, body });
       });
       await open(page, first + 52);
-      if (mode === 'data') {
-        await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => typeof v.onerror)).toBe('function');
-        await video(page).evaluate((element: HTMLVideoElement) => {
-          (window as unknown as { errors: number[] }).errors = [];
-          const original = element.onerror;
-          element.onerror = event => {
-            (window as unknown as { errors: number[] }).errors.push(element.error?.code ?? 0);
-            original?.call(element, event);
-          };
-        });
-      }
       await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
       await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
       await expect(page.getByRole('alert')).toHaveCount(0);
@@ -197,6 +194,8 @@ for (const mode of ['data', 'length'] as const) {
       await page.getByLabel('Time', { exact: true }).fill(String(first + 52));
       await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
       await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
+      // Not at the keyframe after next, which is also healthy.
+      expect(await position(page)).toBeLessThan(first + 120);
       expect(requests).toBe(2);
 
       // Seeking forward after recovery still loads healthy footage.
