@@ -299,6 +299,43 @@ test('an unsupported codec stops after a bounded probe', async () => {
 });
 
 // @REQ-REC-008
+test('unsupported remainder stops after loaded footage', async () => {
+  test.setTimeout(180000);
+  const fixture = await start('sparse_keyframes_fixture');
+  const browser = await launch(fixture.pin, false, true);
+  try {
+    const page = await browser.newPage();
+    await hideH265(page);
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    await expect.poll(() => width(page)).toBe(32);
+    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+    const first = await hourStart(page, rows[0].start_time);
+    let requests = 0;
+    let probes = 0;
+    await page.route('**/api/door/recordings/*.mp4', async route => {
+      requests++;
+      await rewriteCodec(route, from => {
+        const unsupported = from >= first + 60;
+        if (unsupported) probes++;
+        return unsupported;
+      });
+    });
+    await open(page, first + 52);
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeLessThan(first + 60);
+    await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
+    await expect(page.getByRole('alert')).toContainText('This browser does not support this video format.', { timeout: 30000 });
+    expect(requests).toBeGreaterThan(0);
+    expect(probes).toBeGreaterThan(0);
+    expect(probes).toBeLessThanOrEqual(4);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
+
+// @REQ-REC-008
 test('an unsupported opening minute does not hide later supported footage', async () => {
   test.setTimeout(180000);
   const fixture = await start('sparse_keyframes_fixture');
@@ -323,6 +360,7 @@ test('an unsupported opening minute does not hide later supported footage', asyn
       });
     });
     await open(page, first + 52);
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeLessThan(first + 60);
     await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
     await expect.poll(() => requests).toBeGreaterThan(0);
     await expect.poll(() => probes).toBeGreaterThan(0);
@@ -362,10 +400,12 @@ test('loaded footage finishes before a later unsupported minute is skipped', asy
       });
     });
     await open(page, first + 52);
+    await expect.poll(() => position(page), { timeout: 15000 }).toBeLessThan(first + 60);
     await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
     await expect.poll(() => requests).toBeGreaterThan(0);
     await expect.poll(() => probes).toBeGreaterThan(0);
     await expect.poll(() => position(page), { timeout: 30000 }).toBeGreaterThanOrEqual(first + 130);
+    await expect(page.getByRole('status')).toContainText('for 60 s');
     await expect(page.getByRole('alert')).toHaveCount(0);
     expect(requests).toBeGreaterThan(0);
     expect(probes).toBeGreaterThan(0);

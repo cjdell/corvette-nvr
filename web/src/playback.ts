@@ -281,6 +281,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
         if (clip) {
           playable = true;
           if (unsupportedFrom >= 0) {
+            pendingNotice = { from: unsupportedFrom, to: from, unsupported: true };
             unsupportedFrom = -1;
             unsupportedTries = 0;
             unsupportedPending = false;
@@ -289,9 +290,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
       } catch (error) {
         if (!asFailure(error).unsupported) throw error;
         if (unsupportedFrom < 0) unsupportedFrom = from;
-        loadedTo = to;
         decodable = false;
-        pendingNotice = { from: unsupportedFrom, to, unsupported: true };
       }
       if (!active(signal, current)) return;
       if (unsupportedFrom >= 0 && unsupportedTries >= UNSUPPORTED_LOOKAHEAD) {
@@ -300,7 +299,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
         if (!playable) { stop(); return events.failed(UNSUPPORTED_MESSAGE); }
       }
       // Skipped footage is not loaded: waiting for it to play would never end.
-      if (clip) loadedTo = to;
+      if (clip && decodable) loadedTo = to;
       next++;
     }
   }
