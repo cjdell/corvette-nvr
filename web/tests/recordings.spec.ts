@@ -153,7 +153,7 @@ for (const mode of ['data', 'length'] as const) {
   test(`damaged ${mode} footage is skipped at the next keyframe`, async () => {
     test.setTimeout(90000);
     const fixture = await start('sparse_keyframes_fixture');
-    const browser = await launch(fixture.pin, false);
+    const browser = await launch(fixture.pin, false, true);
     try {
       const page = await browser.newPage();
       await page.goto(fixture.origin);
@@ -174,12 +174,32 @@ for (const mode of ['data', 'length'] as const) {
         await route.fulfill({ response, body });
       });
       await open(page, first + 52);
+      if (mode === 'data') {
+        await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => typeof v.onerror)).toBe('function');
+        await video(page).evaluate((element: HTMLVideoElement) => {
+          (window as unknown as { errors: number[] }).errors = [];
+          const original = element.onerror;
+          element.onerror = event => {
+            (window as unknown as { errors: number[] }).errors.push(element.error?.code ?? 0);
+            original?.call(element, event);
+          };
+        });
+      }
       await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
       await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
       await expect(page.getByRole('alert')).toHaveCount(0);
       expect(requests).toBe(1);
+      if (mode === 'data') {
+        await expect.poll(() => page.evaluate(() => (window as unknown as { errors: number[] }).errors[0] ?? 0), { timeout: 15000 }).toBeGreaterThan(0);
+      }
 
-      // Seeking after recovery still loads healthy footage.
+      // A manual seek resets recovery and can revisit the damaged segment.
+      await page.getByLabel('Time', { exact: true }).fill(String(first + 52));
+      await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
+      await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
+      expect(requests).toBe(2);
+
+      // Seeking forward after recovery still loads healthy footage.
       await page.getByLabel('Time', { exact: true }).fill(String(first + 62));
       await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 62);
       await expect(page.getByRole('alert')).toHaveCount(0);
@@ -189,48 +209,6 @@ for (const mode of ['data', 'length'] as const) {
     }
   });
 }
-
-// @REQ-REC-008
-test('a media element error rebuilds the source and resumes', async () => {
-  test.setTimeout(90000);
-  const fixture = await start('sparse_keyframes_fixture');
-  const browser = await launch(fixture.pin, false);
-  try {
-    const page = await browser.newPage();
-    await page.goto(fixture.origin);
-    await signIn(page);
-    await page.getByRole('button', { name: 'Recordings' }).click();
-    await expect.poll(() => width(page)).toBe(32);
-    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
-    const first = Math.min(...rows.map(row => row.start_time));
-    await open(page, first + 52);
-    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 53);
-    await expect.poll(() => video(page).evaluate((v: HTMLVideoElement) => typeof v.onerror)).toBe('function');
-    await video(page).evaluate((element: HTMLVideoElement) => {
-      (window as unknown as { errors: number[] }).errors = [];
-      const original = element.onerror;
-      element.onerror = event => {
-        (window as unknown as { errors: number[] }).errors.push(element.error?.code ?? 0);
-        original?.call(element, event);
-      };
-      element.removeAttribute('src');
-      element.load();
-      element.src = 'data:video/mp4;base64,invalid';
-      element.load();
-    });
-    await expect.poll(() => page.evaluate(() => (window as unknown as { errors: number[] }).errors[0] ?? 0), { timeout: 15000 }).toBeGreaterThan(0);
-    console.log('recovery state', await video(page).evaluate((v: HTMLVideoElement) => ({ src: v.src, error: v.error?.code, time: v.currentTime, ready: v.readyState, paused: v.paused })), await page.getByRole('status').allTextContents(), await page.getByRole('alert').allTextContents());
-    await expect(page.getByRole('status')).toContainText('Some footage could not be played', { timeout: 15000 });
-    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 61);
-    await expect(page.getByRole('alert')).toHaveCount(0);
-    await page.getByLabel('Time', { exact: true }).fill(String(first + 62));
-    await expect.poll(() => position(page), { timeout: 15000 }).toBeGreaterThanOrEqual(first + 62);
-    await expect(page.getByRole('alert')).toHaveCount(0);
-  } finally {
-    await browser.close();
-    await fixture.stop();
-  }
-});
 
 // @REQ-REC-008
 test('damage without a later keyframe stops and retry works', async () => {

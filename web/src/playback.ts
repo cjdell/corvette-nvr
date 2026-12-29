@@ -136,7 +136,8 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     return {
       message: error instanceof Error && !(error instanceof DOMException)
         ? error.message : 'This browser cannot play this footage.',
-      media: error instanceof DOMException,
+      media: error instanceof DOMException
+        && (error.name === 'NotSupportedError' || error.name === 'SyntaxError'),
     };
   }
   function showPending() {
@@ -294,6 +295,7 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   function seek(time: number) {
     if (closed) return;
     pendingNotice = undefined;
+    damagedThrough = -1;
     request.abort();
     clearTimeout(delay);
     const index = locate(spans, time);
