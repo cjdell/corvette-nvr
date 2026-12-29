@@ -8,7 +8,7 @@ export type Span = [start: number, end: number, continues?: boolean];
 
 export interface Events {
   time: (seconds: number) => void;
-  skipped: (from: number, to: number, damaged?: boolean) => void;
+  skipped: (from: number, to: number, damaged?: boolean, unsupported?: boolean) => void;
   ended: () => void;
   failed: (message: string) => void;
   expired: () => void;
@@ -17,9 +17,12 @@ export interface Events {
 interface Failure {
   message: string;
   media: boolean;
+  unsupported?: boolean;
 }
 
-const failure = (message: string, media = false): Failure => ({ message, media });
+const failure = (message: string, media = false, unsupported = false): Failure => ({ message, media, unsupported });
+const UNSUPPORTED_MESSAGE = 'This browser does not support this video format.';
+const UNSUPPORTED_LOOKAHEAD = 3;
 
 const AHEAD = 30;
 const BEHIND = 30;
@@ -95,6 +98,10 @@ async function download(url: string, signal: AbortSignal): Promise<ArrayBuffer |
   }
 }
 
+function supports(source: MediaSource, type: string) {
+  return (source.constructor as typeof MediaSource).isTypeSupported(type);
+}
+
 function mediaSource(video: HTMLVideoElement): MediaSource | undefined {
   if (window.MediaSource) return new MediaSource();
   // iPhone offers only the managed variant, and only without remote playback.
@@ -126,7 +133,11 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   let generation = 0;
   let ready = false;
   let damagedThrough = -1;
-  let pendingNotice: { from: number; to: number } | undefined;
+  let pendingNotice: { from: number; to: number; unsupported?: boolean } | undefined;
+  let unsupportedFrom = -1;
+  let unsupportedTries = 0;
+  let unsupportedPending = false;
+  let playable = false;
 
   function active(signal: AbortSignal, current: number) {
     return !closed && !signal.aborted && current === generation;
@@ -134,16 +145,18 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   function asFailure(error: unknown): Failure {
     if (typeof error === 'object' && error !== null && 'media' in error) return error as Failure;
     return {
-      message: error instanceof Error && !(error instanceof DOMException)
-        ? error.message : 'This browser cannot play this footage.',
-      media: error instanceof DOMException
-        && (error.name === 'NotSupportedError' || error.name === 'SyntaxError'),
+      message: error instanceof DOMException && error.name === 'NotSupportedError'
+        ? UNSUPPORTED_MESSAGE
+        : error instanceof Error && !(error instanceof DOMException)
+          ? error.message : 'This browser cannot play this footage.',
+      media: error instanceof DOMException && error.name === 'SyntaxError',
+      unsupported: error instanceof DOMException && error.name === 'NotSupportedError',
     };
   }
   function showPending() {
     if (!pendingNotice || !ready || video.paused || video.readyState < 2) return;
     if (video.currentTime + base + 0.05 < pendingNotice.to) return;
-    events.skipped(pendingNotice.from, pendingNotice.to, true);
+    events.skipped(pendingNotice.from, pendingNotice.to, !pendingNotice.unsupported, pendingNotice.unsupported);
     pendingNotice = undefined;
   }
   function nextKeyframe(after: number) {
@@ -190,17 +203,22 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     keyframes = keyframes.filter(time => time >= start);
     await apply(target => target.remove(0, start));
   }
-  async function append(clip: ArrayBuffer, listed: number, previous?: number) {
+  function checkSupported(clip: ArrayBuffer) {
     let type: string;
+    try { type = contentType(clip); } catch { throw failure('Invalid recording', true); }
+    if (!supports(source!, type)) throw failure(UNSUPPORTED_MESSAGE, false, true);
+    return type;
+  }
+  async function append(clip: ArrayBuffer, listed: number, previous?: number) {
     let stream: number;
     let offset: number;
     try {
-      type = contentType(clip);
       stream = streamTime(clip);
       offset = shift(previous, stream, listed);
     } catch {
       throw failure('Invalid recording', true);
     }
+    const type = checkSupported(clip);
     if (buffer) buffer.changeType(type);
     else buffer = source!.addSourceBuffer(type);
     buffer.timestampOffset = offset;
@@ -215,22 +233,37 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     if (buffer?.buffered.length) await apply(target => target.remove(0, Infinity));
     if (!active(signal, current)) return;
     keyframes = [];
+    unsupportedFrom = -1;
+    unsupportedTries = 0;
+    unsupportedPending = false;
+    playable = false;
     const position = Math.max(time, spans[index][0]);
     video.currentTime = position - base;
     next = headOf(spans, index);
     loadedTo = spans[next][0];
     let offset: number | undefined;
-    // After a missing segment, nothing can be decoded until the next keyframe.
+    // After a missing or unsupported segment, wait for the next keyframe.
     let decodable = false;
     void video.play().catch(() => {});
     showPending();
     while (active(signal, current)) {
-      if (next >= spans.length || loadedTo - (video.currentTime + base) > AHEAD) {
+      if (next >= spans.length) {
+        if (unsupportedFrom >= 0) {
+          unsupportedPending = true;
+          if (!playable) { stop(); return events.failed(UNSUPPORTED_MESSAGE); }
+        }
+        await pause(250);
+        continue;
+      }
+      if (loadedTo - (video.currentTime + base) > AHEAD && (playable || unsupportedFrom < 0)) {
         await pause(250);
         continue;
       }
       const [from, to, continues] = spans[next];
       if (continues && !decodable) { next++; continue; }
+      // Bound the probe after an unsupported keyframe. A supported clip resets
+      // the probe; missing or unsupported clips still count as attempts.
+      if (unsupportedFrom >= 0 && !continues) unsupportedTries++;
       attempted = next;
       const clip = await download(`/api/${encodeURIComponent(camera)}/recordings/${from}-${to}.mp4`, signal);
       if (!active(signal, current)) return;
@@ -238,14 +271,35 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
       decodable = !!clip;
       if (clip) await evict();
       if (!active(signal, current)) return;
-      if (clip && continues) {
-        let media: ArrayBuffer;
-        try { media = mediaOnly(clip); } catch { throw failure('Invalid recording', true); }
-        await apply(target => target.appendBuffer(media));
-      } else if (clip) offset = await append(clip, from - base, offset);
+      try {
+        if (clip && continues) {
+          checkSupported(clip);
+          let media: ArrayBuffer;
+          try { media = mediaOnly(clip); } catch { throw failure('Invalid recording', true); }
+          await apply(target => target.appendBuffer(media));
+        } else if (clip) offset = await append(clip, from - base, offset);
+        if (clip) {
+          playable = true;
+          if (unsupportedFrom >= 0) {
+            pendingNotice = { from: unsupportedFrom, to: from, unsupported: true };
+            unsupportedFrom = -1;
+            unsupportedTries = 0;
+            unsupportedPending = false;
+          }
+        }
+      } catch (error) {
+        if (!asFailure(error).unsupported) throw error;
+        if (unsupportedFrom < 0) unsupportedFrom = from;
+        decodable = false;
+      }
       if (!active(signal, current)) return;
+      if (unsupportedFrom >= 0 && unsupportedTries >= UNSUPPORTED_LOOKAHEAD) {
+        unsupportedPending = true;
+        next = spans.length;
+        if (!playable) { stop(); return events.failed(UNSUPPORTED_MESSAGE); }
+      }
       // Skipped footage is not loaded: waiting for it to play would never end.
-      if (clip) loadedTo = to;
+      if (clip && decodable) loadedTo = to;
       next++;
     }
   }
@@ -273,6 +327,10 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     buffer = undefined;
     keyframes = [];
     attempted = -1;
+    unsupportedFrom = -1;
+    unsupportedTries = 0;
+    unsupportedPending = false;
+    playable = false;
     source = mediaSource(video)!;
     url = URL.createObjectURL(source);
     const opened = new Promise<void>(resolve => {
@@ -296,6 +354,9 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
     if (closed) return;
     pendingNotice = undefined;
     damagedThrough = -1;
+    unsupportedFrom = -1;
+    unsupportedTries = 0;
+    unsupportedPending = false;
     request.abort();
     clearTimeout(delay);
     const index = locate(spans, time);
@@ -329,9 +390,14 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
         return;
       }
     }
-    if (next >= spans.length && edge - now <= (stuck ? 2 : 0.05) && !video.paused) {
-      video.pause();
-      events.ended();
+    if (next >= spans.length && edge - now <= (stuck ? 2 : 0.05) && (unsupportedPending || !video.paused)) {
+      if (unsupportedPending) {
+        stop();
+        events.failed(UNSUPPORTED_MESSAGE);
+      } else {
+        video.pause();
+        events.ended();
+      }
     }
   }
   const timer = window.setInterval(watchGaps, 400);
