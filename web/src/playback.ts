@@ -95,6 +95,10 @@ async function download(url: string, signal: AbortSignal): Promise<ArrayBuffer |
   }
 }
 
+function supports(source: MediaSource, type: string) {
+  return (source.constructor as typeof MediaSource).isTypeSupported(type);
+}
+
 function mediaSource(video: HTMLVideoElement): MediaSource | undefined {
   if (window.MediaSource) return new MediaSource();
   // iPhone offers only the managed variant, and only without remote playback.
@@ -134,10 +138,11 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
   function asFailure(error: unknown): Failure {
     if (typeof error === 'object' && error !== null && 'media' in error) return error as Failure;
     return {
-      message: error instanceof Error && !(error instanceof DOMException)
-        ? error.message : 'This browser cannot play this footage.',
-      media: error instanceof DOMException
-        && (error.name === 'NotSupportedError' || error.name === 'SyntaxError'),
+      message: error instanceof DOMException && error.name === 'NotSupportedError'
+        ? 'This browser does not support this video format.'
+        : error instanceof Error && !(error instanceof DOMException)
+          ? error.message : 'This browser cannot play this footage.',
+      media: error instanceof DOMException && error.name === 'SyntaxError',
     };
   }
   function showPending() {
@@ -200,6 +205,9 @@ export function play(video: HTMLVideoElement, camera: string, spans: Span[], sta
       offset = shift(previous, stream, listed);
     } catch {
       throw failure('Invalid recording', true);
+    }
+    if (!supports(source!, type)) {
+      throw failure('This browser does not support this video format.');
     }
     if (buffer) buffer.changeType(type);
     else buffer = source!.addSourceBuffer(type);

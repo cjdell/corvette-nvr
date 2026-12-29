@@ -242,6 +242,38 @@ test('damage without a later keyframe stops and retry works', async () => {
 });
 
 // @REQ-REC-008
+test('an unsupported codec stops after the first segment', async () => {
+  test.setTimeout(90000);
+  const fixture = await start('sparse_keyframes_fixture');
+  const browser = await launch(fixture.pin, false, true);
+  try {
+    const page = await browser.newPage();
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    await expect.poll(() => width(page)).toBe(32);
+    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+    const first = Math.min(...rows.map(row => row.start_time));
+    let requests = 0;
+    await page.route('**/api/door/recordings/*.mp4', async route => {
+      requests++;
+      const response = await route.fetch();
+      const body = Buffer.from(await response.body());
+      const codec = body.indexOf(Buffer.from('avcC'));
+      if (codec < 0) throw Error('The fixture has no H.264 codec box');
+      body.write('hvcC', codec, 'latin1');
+      await route.fulfill({ response, body });
+    });
+    await open(page, first + 52);
+    await expect(page.getByRole('alert')).toContainText('This browser does not support this video format.', { timeout: 15000 });
+    expect(requests).toBe(1);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
+
+// @REQ-REC-008
 test('a late listing does not overwrite an edited time', async () => {
   test.setTimeout(90000);
   const fixture = await start('recordings_fixture');
