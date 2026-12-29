@@ -39,9 +39,11 @@ function Player({ camera, hour, spans, start, moved, retry, expired }: PlayerPro
   useEffect(() => {
     const player = play(element.current!, camera, spans, start, {
       time: show,
-      skipped: (from, to, damaged) => setNotice(damaged
-        ? `Some footage could not be played for ${length(to - from)}. Continued at ${clock(to)}.`
-        : `No footage for ${length(to - from)}. Continued at ${clock(to)}.`),
+      skipped: (from, to, damaged, unsupported) => setNotice(unsupported
+        ? `This browser does not support this video format for ${length(to - from)}. Continued at ${clock(to)}.`
+        : damaged
+          ? `Some footage could not be played for ${length(to - from)}. Continued at ${clock(to)}.`
+          : `No footage for ${length(to - from)}. Continued at ${clock(to)}.`),
       ended: () => setNotice('No more footage in this hour.'),
       failed: setError, expired,
     });

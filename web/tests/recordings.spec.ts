@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { launch, signIn, start } from './fixture';
 
 const video = (page: Page) => page.locator('.player video');
@@ -12,6 +12,34 @@ async function open(page: Page, time: number) {
   }, time);
   await page.getByLabel('Date and time').fill(value);
   await page.getByRole('button', { name: 'Go' }).click();
+}
+
+async function hideH265(page: Page) {
+  // Chrome supports H.265 on some hosts, so make the fixture independent of it.
+  await page.addInitScript(() => {
+    const supported = MediaSource.isTypeSupported.bind(MediaSource);
+    MediaSource.isTypeSupported = type => !type.includes('hvc1') && supported(type);
+  });
+}
+
+async function hourStart(page: Page, time: number) {
+  return page.evaluate(seconds => {
+    const local = seconds - new Date(seconds * 1000).getTimezoneOffset() * 60;
+    return seconds - (((local % 3600) + 3600) % 3600);
+  }, time);
+}
+
+async function rewriteCodec(route: Route, unsupported: (from: number) => boolean) {
+  const response = await route.fetch();
+  const body = Buffer.from(await response.body());
+  const name = new URL(route.request().url()).pathname.split('/').pop()!;
+  const from = Number(name.split('-')[0]);
+  if (unsupported(from)) {
+    const codec = body.indexOf(Buffer.from('avcC'));
+    if (codec < 0) throw Error('The fixture has no H.264 codec box');
+    body.write('hvcC', codec, 'latin1');
+  }
+  await route.fulfill({ response, body });
 }
 
 for (const mobile of [false, true]) {
@@ -242,31 +270,102 @@ test('damage without a later keyframe stops and retry works', async () => {
 });
 
 // @REQ-REC-008
-test('an unsupported codec stops after the first segment', async () => {
-  test.setTimeout(90000);
+test('an unsupported codec stops after a bounded probe', async () => {
+  test.setTimeout(180000);
   const fixture = await start('sparse_keyframes_fixture');
   const browser = await launch(fixture.pin, false, true);
   try {
     const page = await browser.newPage();
+    await hideH265(page);
     await page.goto(fixture.origin);
     await signIn(page);
     await page.getByRole('button', { name: 'Recordings' }).click();
     await expect.poll(() => width(page)).toBe(32);
     const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
-    const first = Math.min(...rows.map(row => row.start_time));
+    const first = await hourStart(page, rows[0].start_time);
     let requests = 0;
     await page.route('**/api/door/recordings/*.mp4', async route => {
       requests++;
-      const response = await route.fetch();
-      const body = Buffer.from(await response.body());
-      const codec = body.indexOf(Buffer.from('avcC'));
-      if (codec < 0) throw Error('The fixture has no H.264 codec box');
-      body.write('hvcC', codec, 'latin1');
-      await route.fulfill({ response, body });
+      await rewriteCodec(route, () => true);
     });
     await open(page, first + 52);
     await expect(page.getByRole('alert')).toContainText('This browser does not support this video format.', { timeout: 15000 });
-    expect(requests).toBe(1);
+    expect(requests).toBeGreaterThan(1);
+    expect(requests).toBeLessThanOrEqual(4);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
+
+// @REQ-REC-008
+test('an unsupported opening minute does not hide later supported footage', async () => {
+  test.setTimeout(180000);
+  const fixture = await start('sparse_keyframes_fixture');
+  const browser = await launch(fixture.pin, false, true);
+  try {
+    const page = await browser.newPage();
+    await hideH265(page);
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    await expect.poll(() => width(page)).toBe(32);
+    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+    const first = await hourStart(page, rows[0].start_time);
+    let requests = 0;
+    let probes = 0;
+    await page.route('**/api/door/recordings/*.mp4', async route => {
+      requests++;
+      await rewriteCodec(route, from => {
+        const unsupported = from >= first && from < first + 60;
+        if (unsupported) probes++;
+        return unsupported;
+      });
+    });
+    await open(page, first + 2);
+    await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
+    await expect.poll(() => position(page), { timeout: 30000 }).toBeGreaterThanOrEqual(first + 70);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(requests).toBeGreaterThan(0);
+    expect(probes).toBeGreaterThan(0);
+    expect(probes).toBeLessThanOrEqual(4);
+  } finally {
+    await browser.close();
+    await fixture.stop();
+  }
+});
+
+// @REQ-REC-008
+test('loaded footage finishes before a later unsupported minute is skipped', async () => {
+  test.setTimeout(180000);
+  const fixture = await start('sparse_keyframes_fixture');
+  const browser = await launch(fixture.pin, false, true);
+  try {
+    const page = await browser.newPage();
+    await hideH265(page);
+    await page.goto(fixture.origin);
+    await signIn(page);
+    await page.getByRole('button', { name: 'Recordings' }).click();
+    await expect.poll(() => width(page)).toBe(32);
+    const rows: { start_time: number }[] = await page.evaluate(async () => (await fetch('/api/door/recordings')).json());
+    const first = await hourStart(page, rows[0].start_time);
+    let requests = 0;
+    let probes = 0;
+    await page.route('**/api/door/recordings/*.mp4', async route => {
+      requests++;
+      await rewriteCodec(route, from => {
+        const unsupported = from >= first + 60 && from < first + 120;
+        if (unsupported) probes++;
+        return unsupported;
+      });
+    });
+    await open(page, first + 2);
+    await video(page).evaluate((v: HTMLVideoElement) => { v.playbackRate = 8; });
+    await expect.poll(() => position(page), { timeout: 30000 }).toBeGreaterThanOrEqual(first + 130);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(requests).toBeGreaterThan(0);
+    expect(probes).toBeGreaterThan(0);
+    expect(probes).toBeLessThanOrEqual(4);
   } finally {
     await browser.close();
     await fixture.stop();
