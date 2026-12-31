@@ -776,6 +776,8 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 
 - [PR #238](https://github.com/luizbon/corvette-nvr/pull/238) handles unsupported recording codecs for [#237](https://github.com/luizbon/corvette-nvr/issues/237) (`REQ-REC-008`). It checks browser codec support before changing the source buffer, skips unsupported footage, and probes three later keyframe segments. Later supported footage can still play. A supported part between the probed segments can be missed. Unsupported formats stay separate from decode damage. See the PR for exact-head gates.
 
+- [PR #239](https://github.com/luizbon/corvette-nvr/pull/239) derives browser codec strings from `hvcC` for [#218](https://github.com/luizbon/corvette-nvr/issues/218) (`REQ-REC-008`). It replaces the fixed H.265 fallback with the stream's profile, tier, level and constraints. Unit regressions cover AVC and HEVC fields. See the PR for exact-head gates. Real-camera, old-host and Safari playback qualification remains open.
+
 ## Next work
 
 **Roadmap re-evaluation, 2026-12-27.** Adds `REQ-REC-008` (recording playback),
