@@ -1,10 +1,39 @@
+const hex = (byte: number) => byte.toString(16).padStart(2, '0');
+
+function reverseBits(value: number) {
+  let reversed = 0;
+  for (let bit = 0; bit < 32; bit++) {
+    reversed = (reversed * 2 + ((value >>> bit) & 1)) >>> 0;
+  }
+  return reversed;
+}
+
+// hvcC starts with a version byte, then the profile/tier byte, 32 compatibility
+// bits, six constraint bytes and the level byte. RFC 6381 reverses the
+// compatibility bits and omits trailing zero constraint bytes.
+function hevcCodec(bytes: Uint8Array, offset: number) {
+  const profile = bytes[offset + 5];
+  const space = profile >> 6;
+  const profileSpace = space === 0 ? '' : 'ABC'[space - 1];
+  const compatibility = reverseBits(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    .getUint32(offset + 6)).toString(16).toUpperCase();
+  const constraints = bytes.slice(offset + 10, offset + 16);
+  let last = constraints.length - 1;
+  while (last > 0 && constraints[last] === 0) last--;
+  const constraint = [...constraints.slice(0, last + 1)].map(byte => hex(byte).toUpperCase()).join('.');
+  const tier = profile & 0x20 ? 'H' : 'L';
+  return `hvc1.${profileSpace}${profile & 0x1f}.${compatibility}.${tier}${bytes[offset + 16]}.${constraint}`;
+}
+
 // The server starts each socket with an fMP4 init segment and disconnects on codec changes.
 export function contentType(init: ArrayBuffer) {
+  const bytes = new Uint8Array(init);
   const header = new TextDecoder('latin1').decode(init);
   const offset = header.indexOf('avcC');
-  const profile = offset < 0 ? '' : [...new Uint8Array(init, offset + 5, 3)]
-    .map(byte => byte.toString(16).padStart(2, '0')).join('');
-  const video = profile ? `avc1.${profile}` : 'hvc1.1.6.L93.B0';
+  const profile = offset < 0 ? '' : [...bytes.slice(offset + 5, offset + 8)].map(hex).join('');
+  const hvc = header.indexOf('hvcC');
+  const video = profile ? `avc1.${profile}`
+    : hvc >= 0 && hvc + 17 <= bytes.length ? hevcCodec(bytes, hvc) : 'hvc1.1.6.L93.B0';
   return `video/mp4; codecs="${video}${header.includes('mp4a') ? ',mp4a.40.2' : ''}"`;
 }
 
