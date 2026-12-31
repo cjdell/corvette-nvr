@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { mock } from 'node:test';
-import { catchUp, watch } from '../src/player';
+import { catchUp, contentType, watch } from '../src/player';
 
 // @REQ-STR-002
 test('seek only forward, inside the newest range with headroom', () => {
@@ -65,4 +65,42 @@ test('only forward playback renews the deadline; teardown cancels retries', () =
     Reflect.deleteProperty(globalThis, 'window');
     mock.timers.reset();
   }
+});
+
+function init(marker: string, payload: number[], audio = false) {
+  const suffix = audio ? [...new TextEncoder().encode('mp4a')] : [];
+  const bytes = new Uint8Array(8 + payload.length + suffix.length);
+  new DataView(bytes.buffer).setUint32(0, bytes.length);
+  bytes.set([...new TextEncoder().encode(marker)], 4);
+  bytes.set(payload, 8);
+  bytes.set(suffix, 8 + payload.length);
+  return bytes.buffer;
+}
+
+// @REQ-REC-008
+test('uses the AVC profile, constraints and level from avcC', () => {
+  expect(contentType(init('avcC', [1, 0x42, 0xc0, 0x0a, 0xff], true)))
+    .toBe('video/mp4; codecs="avc1.42c00a,mp4a.40.2"');
+});
+
+// @REQ-REC-008
+test('uses the HEVC profile, reversed compatibility bits, tier and constraints from hvcC', () => {
+  const payload = [
+    1, 0x04, 0x08, 0, 0, 0,
+    0x9e, 0x08, 0, 0, 0, 0,
+    0x1e,
+  ];
+  expect(contentType(init('hvcC', payload)))
+    .toBe('video/mp4; codecs="hvc1.4.10.L30.9E.08"');
+});
+
+// @REQ-REC-008
+test('signals HEVC profile space and high tier', () => {
+  const payload = [
+    1, 0x62, 0x60, 0, 0, 0,
+    0xb0, 0, 0, 0, 0, 0,
+    93,
+  ];
+  expect(contentType(init('hvcC', payload)))
+    .toBe('video/mp4; codecs="hvc1.A2.6.H93.B0"');
 });
