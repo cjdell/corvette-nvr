@@ -252,6 +252,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     let rep1 = reap_segments(&db, &rec_root, &cam, &cfg, now_s, 10_000).expect("reap 1");
     assert_eq!(rep1.expired_deleted, 1);
     assert_eq!(rep1.emergency_deleted, 0);
+    assert_eq!(rep1.emergency_bytes_reclaimed, 0);
     assert!(!rec_root.join("driveway/old_cont.mp4").exists());
     assert!(rec_root.join("driveway/exact_3d.mp4").exists());
     assert!(rec_root.join("driveway/motion_4d.mp4").exists());
@@ -264,6 +265,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
         reap_segments(&db, &rec_root, &cam, &cfg, now_s, 5_000).expect("reap boundary");
     assert_eq!(rep_boundary.expired_deleted, 0);
     assert_eq!(rep_boundary.emergency_deleted, 0);
+    assert_eq!(rep_boundary.emergency_bytes_reclaimed, 0);
 
     // Emergency low-disk reap: free=2500 (< 5000) -> deletes oldest non-protected until >= 6000 (4000 bytes -> 4 segments)
     // Protected 40d export must still survive!
@@ -271,6 +273,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     assert_eq!(rep2.expired_deleted, 0);
     assert_eq!(rep2.emergency_deleted, 4);
     assert_eq!(rep2.bytes_reclaimed, 4000);
+    assert_eq!(rep2.emergency_bytes_reclaimed, 4000);
     assert!(Path::new(&rec_root.join("driveway/export_40d.mp4")).exists());
     assert_eq!(
         db.list_segments_for_camera(&cam).expect("remaining").len(),

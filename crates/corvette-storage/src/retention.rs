@@ -49,6 +49,8 @@ pub struct ReapReport {
     pub emergency_deleted: usize,
     /// Total bytes reclaimed from disk.
     pub bytes_reclaimed: u64,
+    /// Bytes reclaimed by emergency low-disk cleanup.
+    pub emergency_bytes_reclaimed: u64,
 }
 
 /// Computes the highest applicable retention days for `seg` under `cfg`.
@@ -128,6 +130,9 @@ pub fn reap_segments(
             report.emergency_deleted += 1;
             report.bytes_reclaimed = report
                 .bytes_reclaimed
+                .saturating_add(seg.segment_size_bytes);
+            report.emergency_bytes_reclaimed = report
+                .emergency_bytes_reclaimed
                 .saturating_add(seg.segment_size_bytes);
             delete_ids.push(seg.id);
         }

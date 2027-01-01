@@ -14,8 +14,8 @@ use corvette_media::EncodedPacket;
 use corvette_runtime::{FlushHook, RuntimeError, supervisor::BoxFuture};
 use corvette_security::confine_relative_path;
 use corvette_storage::{
-    NewRecordingSegment, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb, StorageError,
-    reap_segments,
+    NewRecordingSegment, ReapReport, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb,
+    StorageError, reap_segments,
 };
 
 const LOW_DISK_BYTES: u64 = 268_435_456;
@@ -86,6 +86,11 @@ fn retention(policy: &RecordDefaults) -> RetentionConfig {
     }
 }
 
+fn emergency_warning(report: &ReapReport) -> Option<(usize, u64)> {
+    (report.emergency_deleted > 0)
+        .then_some((report.emergency_deleted, report.emergency_bytes_reclaimed))
+}
+
 fn extend_absolute_end(absolute: &mut std::ops::Range<i64>, end: i64) -> bool {
     if absolute.start < end {
         absolute.end = end;
@@ -123,7 +128,7 @@ impl Writer {
     fn reap(&self) -> Result<(), StorageError> {
         let root = &self.archive.root;
         let now = unix_now();
-        reap_segments(
+        let report = reap_segments(
             &self.archive.db,
             root,
             &self.camera,
@@ -131,6 +136,9 @@ impl Writer {
             now,
             available(root)?,
         )?;
+        if let Some((segments, bytes)) = emergency_warning(&report) {
+            tracing::warn!(segments, bytes, "emergency cleanup removed recordings");
+        }
         // Never let an image that cannot be removed fail a recording retry.
         if let Err(error) = self
             .archive
@@ -371,6 +379,19 @@ mod tests {
         let mut absolute = 1_000_000..1_000_000;
         assert!(!extend_absolute_end(&mut absolute, 1_000_000));
         assert_eq!(absolute, 1_000_000..1_000_000);
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn emergency_warning_is_limited_to_emergency_deletion() {
+        let mut report = ReapReport::default();
+        assert_eq!(emergency_warning(&report), None);
+        report.expired_deleted = 1;
+        report.bytes_reclaimed = 100;
+        assert_eq!(emergency_warning(&report), None);
+        report.emergency_deleted = 2;
+        report.emergency_bytes_reclaimed = 200;
+        assert_eq!(emergency_warning(&report), Some((2, 200)));
     }
 
     // @REQ-REC-002
