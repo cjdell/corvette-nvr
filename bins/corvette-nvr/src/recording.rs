@@ -191,7 +191,7 @@ impl Writer {
             &self.archive.policies,
             &self.policy,
             now,
-            available(root)?,
+            || available(root),
         );
         self.emergency_warning.emit(&report, Instant::now());
         result?;

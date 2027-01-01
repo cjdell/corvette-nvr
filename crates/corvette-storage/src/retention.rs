@@ -206,7 +206,7 @@ pub fn reap_all_segments_with_report(
     policies: &BTreeMap<CameraId, RetentionConfig>,
     pressure: &RetentionConfig,
     now_unix_s: i64,
-    current_free_bytes: u64,
+    current_free_bytes: impl FnOnce() -> std::io::Result<u64>,
 ) -> (ReapReport, Result<(), StorageError>) {
     let _exclusive = db
         .retention
@@ -214,6 +214,7 @@ pub fn reap_all_segments_with_report(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut report = ReapReport::default();
     let result = (|| -> Result<(), StorageError> {
+        let current_free_bytes = current_free_bytes()?;
         let segments = db.list_segments()?;
         let mut cameras = BTreeMap::<CameraId, Vec<RecordingSegment>>::new();
         for segment in segments {
@@ -223,7 +224,10 @@ pub fn reap_all_segments_with_report(
                 .push(segment);
         }
         for camera in cameras.keys() {
-            let cfg = policies.get(camera).copied().unwrap_or(*pressure);
+            let cfg = policies
+                .get(camera)
+                .copied()
+                .unwrap_or_else(|| unknown_camera_policy(pressure));
             let context = ReapContext {
                 camera_id: camera,
                 cfg: &cfg,
@@ -243,7 +247,10 @@ pub fn reap_all_segments_with_report(
         }
         let mut candidates = Vec::new();
         for (camera, segments) in survivors {
-            let cfg = policies.get(&camera).copied().unwrap_or(*pressure);
+            let cfg = policies
+                .get(&camera)
+                .copied()
+                .unwrap_or_else(|| unknown_camera_policy(pressure));
             let (pinned, current) = retention_sets(db, &camera, &segments, &cfg, now_unix_s)?;
             candidates.extend(
                 segments.into_iter().filter(|segment| {
@@ -256,22 +263,34 @@ pub fn reap_all_segments_with_report(
         if current_free_bytes.saturating_add(report.bytes_reclaimed)
             < pressure.emergency_free_min_bytes
         {
-            let mut heads = BTreeMap::<CameraId, i64>::new();
+            #[derive(Clone, Copy)]
+            enum ChainHead {
+                Deleted(i64),
+                Kept,
+            }
+            let mut heads = BTreeMap::<CameraId, ChainHead>::new();
             let mut delete_ids = Vec::new();
             for segment in candidates {
-                // Keep each camera's continued-GOP rule while selecting globally.
+                // A kept keyframe in another camera must not stop a deleted
+                // camera's dependent chain from being removed.
                 let depends = continues(&segment.relative_path);
                 let head = heads.get(&segment.camera_id).copied();
                 let orphaned = depends
-                    && head.is_some_and(|start| segment.start_time_s - start <= LONGEST_CHAIN_S);
-                if current_free_bytes.saturating_add(report.bytes_reclaimed)
-                    >= pressure.emergency_high_water_bytes
-                    && !orphaned
-                {
-                    break;
+                    && matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start <= LONGEST_CHAIN_S);
+                let target_reached = current_free_bytes.saturating_add(report.bytes_reclaimed)
+                    >= pressure.emergency_high_water_bytes;
+                if target_reached && !orphaned {
+                    heads.insert(segment.camera_id.clone(), ChainHead::Kept);
+                    continue;
                 }
-                if !depends || head.is_none() {
-                    heads.insert(segment.camera_id.clone(), segment.start_time_s);
+                if !depends
+                    || head.is_none()
+                    || matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start > LONGEST_CHAIN_S)
+                {
+                    heads.insert(
+                        segment.camera_id.clone(),
+                        ChainHead::Deleted(segment.start_time_s),
+                    );
                 }
                 let removed = remove_confined_file(recordings_root, &segment.relative_path)?;
                 delete_ids.push(segment.id);
@@ -328,6 +347,17 @@ fn with_dependencies(
     ids
 }
 
+fn unknown_camera_policy(pressure: &RetentionConfig) -> RetentionConfig {
+    RetentionConfig {
+        continuous_days: u16::MAX,
+        motion_days: u16::MAX,
+        detections_days: u16::MAX,
+        alerts_days: u16::MAX,
+        emergency_free_min_bytes: pressure.emergency_free_min_bytes,
+        emergency_high_water_bytes: pressure.emergency_high_water_bytes,
+    }
+}
+
 fn is_expired(seg: &RecordingSegment, cfg: &RetentionConfig, now_unix_s: i64) -> bool {
     let retention_secs =
         i64::from(effective_retention_days(seg, cfg)).saturating_mul(SECONDS_PER_DAY);
@@ -340,5 +370,33 @@ fn remove_confined_file(recordings_root: &Path, relative_path: &str) -> Result<b
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_free_space_is_read_after_the_retention_lock() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let db = StorageDb::open_in_memory()?;
+        let root = tempfile::tempdir()?;
+        let pressure = RetentionConfig {
+            continuous_days: 3,
+            motion_days: 7,
+            detections_days: 14,
+            alerts_days: 30,
+            emergency_free_min_bytes: 5_000,
+            emergency_high_water_bytes: 6_000,
+        };
+        let (report, result) =
+            reap_all_segments_with_report(&db, root.path(), &BTreeMap::new(), &pressure, 0, || {
+                assert!(db.retention.try_write().is_err());
+                Ok(u64::MAX)
+            });
+        assert!(result.is_ok());
+        assert_eq!(report, ReapReport::default());
+        Ok(())
     }
 }
