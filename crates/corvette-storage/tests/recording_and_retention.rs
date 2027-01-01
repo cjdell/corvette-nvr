@@ -658,11 +658,45 @@ fn global_reap_does_not_start_at_exact_pressure_threshold() {
     let policies = BTreeMap::from([(camera, retention_config())]);
     let pressure = RetentionConfig {
         emergency_free_min_bytes: 1000,
-        emergency_high_water_bytes: 1000,
+        emergency_high_water_bytes: 2000,
         ..retention_config()
     };
     let (report, result) =
         reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(1000));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 0);
+    assert!(root.path().join("camera/old.mp4").exists());
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_does_not_start_above_pressure_threshold() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let row = NewRecordingSegment {
+        camera_id: camera.clone(),
+        relative_path: "camera/old.mp4".into(),
+        start_time_s: 0,
+        end_time_s: 1,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1000,
+        protected: false,
+    };
+    fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&[row]).expect("insert"), 1);
+    let policies = BTreeMap::from([(camera, retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_free_min_bytes: 1000,
+        emergency_high_water_bytes: 2000,
+        ..retention_config()
+    };
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(1001));
     assert!(result.is_ok());
     assert_eq!(report.emergency_deleted, 0);
     assert!(root.path().join("camera/old.mp4").exists());
@@ -817,6 +851,69 @@ fn global_reap_deletes_a_chain_beyond_the_dependency_limit() {
             relative_path: "camera/cv1c_3611_3621_1000_0000000000000002.mp4".into(),
             start_time_s: 3611,
             end_time_s: 3621,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 3);
+    let policies = BTreeMap::from([(camera, retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 2000,
+        ..retention_config()
+    };
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 3);
+    for row in &rows {
+        assert!(!root.path().join(&row.relative_path).exists());
+    }
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_updates_head_for_a_new_keyframe_before_dependency_limit() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1_0_10_1000_0000000000000000.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 10,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1_3000_3010_1000_0000000000000001.mp4".into(),
+            start_time_s: 3000,
+            end_time_s: 3010,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1c_4000_4010_1000_0000000000000002.mp4".into(),
+            start_time_s: 4000,
+            end_time_s: 4010,
             motion_count: 0,
             object_count: 0,
             has_alert: false,
