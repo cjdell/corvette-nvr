@@ -1,5 +1,6 @@
 //! Batched SQLite WAL recording segment metadata store.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Mutex, RwLock};
 pub mod events;
@@ -68,8 +69,9 @@ pub struct RecordingSegment {
 /// Thread-safe SQLite WAL metadata store (`synchronous = NORMAL`).
 pub struct StorageDb {
     conn: Mutex<Connection>,
-    // Serialize event creation with retention snapshots through unlink, not recorder writes.
+    // Serialize event creation with retention snapshots and recording index commits.
     pub(crate) retention: RwLock<()>,
+    recording_pins: Mutex<BTreeMap<CameraId, BTreeSet<i64>>>,
 }
 
 impl StorageDb {
@@ -112,6 +114,7 @@ impl StorageDb {
         Ok(Self {
             conn: Mutex::new(conn),
             retention: RwLock::new(()),
+            recording_pins: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -119,6 +122,31 @@ impl StorageDb {
         self.conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Pins the head timestamps of active or published-but-unindexed chains.
+    pub fn set_recording_pins(&self, camera: &CameraId, heads: BTreeSet<i64>) {
+        self.recording_pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(camera.clone(), heads);
+    }
+
+    /// Releases pins after the corresponding index commit succeeds.
+    pub fn clear_recording_pins(&self, camera: &CameraId) {
+        self.recording_pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(camera);
+    }
+
+    pub(crate) fn recording_pins(&self, camera: &CameraId) -> BTreeSet<i64> {
+        self.recording_pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(camera)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Returns the active SQLite `journal_mode` (`"wal"` for file-backed DBs).

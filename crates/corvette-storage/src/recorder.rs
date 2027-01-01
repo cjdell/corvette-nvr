@@ -175,6 +175,16 @@ impl SegmentRecorder {
         Ok(())
     }
 
+    /// Absolute start of the active or published-but-unindexed chain head.
+    pub fn retention_head(&self) -> Option<i64> {
+        if let Some(published) = &self.published {
+            return Some(published.start_time_s);
+        }
+        self.samples.first()?;
+        let origin = self.video.as_ref().map_or(0, |video| video.start_unix_us);
+        Some(origin.saturating_add(self.start_us) / 1_000_000)
+    }
+
     /// Exact first and last included RTSP sample, before the next push or flush.
     /// Persisted second-rounded bounds can overlap across adjacent segments.
     pub fn sample_span(&self) -> Option<SampleSpan> {

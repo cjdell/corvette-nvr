@@ -3,7 +3,7 @@ mod activity;
 mod gallery;
 pub(crate) use activity::{Activity, Observation, Reporter};
 pub(crate) use gallery::{Capture, Gallery, Image, Improvement, Snapshots};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -234,7 +234,24 @@ impl Writer {
             recorder,
             Some(packet),
             |recorder| recorder.push_packet(packet),
-        )
+        )?;
+        self.sync_pin();
+        Ok(())
+    }
+
+    fn sync_pin(&mut self) {
+        let mut heads = BTreeSet::new();
+        if let Some(recorder) = &self.recorder
+            && let Some(head) = recorder.retention_head()
+        {
+            heads.insert(head);
+        }
+        heads.extend(self.pending.iter().map(|row| row.start_time_s));
+        if heads.is_empty() {
+            self.archive.db.clear_recording_pins(&self.camera);
+        } else {
+            self.archive.db.set_recording_pins(&self.camera, heads);
+        }
     }
 
     // Rotation (including a change of stream parameters) can replace the open
@@ -275,6 +292,7 @@ impl Writer {
             .db
             .commit_recordings(&self.archive.root, &self.pending)?;
         self.pending.clear();
+        self.sync_pin();
         if let Some(activity) = &mut self.activity {
             activity.persist(&self.archive.db)?;
         }
@@ -314,7 +332,7 @@ impl Recording {
         activity: Option<Activity>,
     ) -> Result<Self, StorageError> {
         archive.db.recover_recordings(&archive.root, &camera)?;
-        let writer = Writer {
+        let mut writer = Writer {
             activity,
             archive,
             camera,
@@ -324,6 +342,7 @@ impl Recording {
             pending: Vec::new(),
             emergency_warning: EmergencyWarning::default(),
         };
+        writer.sync_pin();
         Ok(Self(Arc::new(Mutex::new(writer))))
     }
 

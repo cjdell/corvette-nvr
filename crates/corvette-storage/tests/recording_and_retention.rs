@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -939,6 +939,159 @@ fn global_reap_updates_head_for_a_new_keyframe_before_dependency_limit() {
     for row in &rows {
         assert!(!root.path().join(&row.relative_path).exists());
     }
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_preserves_active_chain_until_its_pin_is_released() {
+    let root = tempfile::tempdir().expect("root");
+    let a = CameraId::new("a").expect("camera a");
+    let b = CameraId::new("b").expect("camera b");
+    fs::create_dir_all(root.path().join(a.as_str())).expect("camera a dir");
+    fs::create_dir_all(root.path().join(b.as_str())).expect("camera b dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: a.clone(),
+            relative_path: "a/cv1_0_10_1000_0000000000000000.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 10,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: a.clone(),
+            relative_path: "a/cv1c_10_20_1000_0000000000000001.mp4".into(),
+            start_time_s: 10,
+            end_time_s: 20,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: b.clone(),
+            relative_path: "b/cv2_5_15_1000_0000000000000002.mp4".into(),
+            start_time_s: 5,
+            end_time_s: 15,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 3);
+    let policies = BTreeMap::from([
+        (a.clone(), retention_config()),
+        (b.clone(), retention_config()),
+    ]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 1000,
+        ..retention_config()
+    };
+    db.set_recording_pins(&a, BTreeSet::from([0]));
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 1);
+    assert!(root.path().join(&rows[0].relative_path).exists());
+    assert!(root.path().join(&rows[1].relative_path).exists());
+    assert!(!root.path().join(&rows[2].relative_path).exists());
+    db.clear_recording_pins(&a);
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 2);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+    assert!(!root.path().join(&rows[1].relative_path).exists());
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_preserves_pending_chain_until_index_commit() {
+    let root = tempfile::tempdir().expect("root");
+    let a = CameraId::new("a").expect("camera a");
+    let b = CameraId::new("b").expect("camera b");
+    fs::create_dir_all(root.path().join(a.as_str())).expect("camera a dir");
+    fs::create_dir_all(root.path().join(b.as_str())).expect("camera b dir");
+    let head = NewRecordingSegment {
+        camera_id: a.clone(),
+        relative_path: "a/cv1_0_10_1000_0000000000000000.mp4".into(),
+        start_time_s: 0,
+        end_time_s: 10,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1000,
+        protected: false,
+    };
+    let continuation = NewRecordingSegment {
+        camera_id: a.clone(),
+        relative_path: "a/cv1c_10_20_1000_0000000000000001.mp4".into(),
+        start_time_s: 10,
+        end_time_s: 20,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1000,
+        protected: false,
+    };
+    let other = NewRecordingSegment {
+        camera_id: b.clone(),
+        relative_path: "b/cv2_5_15_1000_0000000000000002.mp4".into(),
+        start_time_s: 5,
+        end_time_s: 15,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1000,
+        protected: false,
+    };
+    for row in [&head, &continuation, &other] {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(
+        db.insert_segments_batch(&[head.clone(), other.clone()])
+            .expect("insert"),
+        2
+    );
+    let policies = BTreeMap::from([
+        (a.clone(), retention_config()),
+        (b.clone(), retention_config()),
+    ]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 1000,
+        ..retention_config()
+    };
+    db.set_recording_pins(&a, BTreeSet::from([continuation.start_time_s]));
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 1);
+    assert!(root.path().join(&head.relative_path).exists());
+    assert!(!root.path().join(&other.relative_path).exists());
+    assert_eq!(
+        db.commit_recordings(root.path(), &[continuation])
+            .expect("commit"),
+        1
+    );
+    db.clear_recording_pins(&a);
+    assert_eq!(db.list_segments_for_camera(&a).expect("rows").len(), 2);
 }
 
 // @REQ-REC-002

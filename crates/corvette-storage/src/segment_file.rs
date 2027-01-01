@@ -150,6 +150,10 @@ impl StorageDb {
         root: &Path,
         segments: &[NewRecordingSegment],
     ) -> Result<usize, StorageError> {
+        let _exclusive = self
+            .retention
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for seg in segments {
             let dir = camera_dir(root, &seg.camera_id)?;
             let path = confine_relative_path(root, Path::new(&seg.relative_path))?;
@@ -177,6 +181,10 @@ impl StorageDb {
         root: &Path,
         camera: &CameraId,
     ) -> Result<usize, StorageError> {
+        let _exclusive = self
+            .retention
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = camera_dir(root, camera)?;
         fs::create_dir_all(&dir)?;
         let mut entries = fs::read_dir(dir)?;

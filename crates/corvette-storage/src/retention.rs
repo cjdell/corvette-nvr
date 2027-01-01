@@ -321,9 +321,36 @@ fn retention_sets(
     let mut free = segments.to_vec();
     db.exclude_event_windows(camera_id, now_unix_s, &mut free)?;
     let free: HashSet<_> = free.iter().filter(|s| !s.protected).map(|s| s.id).collect();
-    let pinned = with_dependencies(segments, |seg| !free.contains(&seg.id));
+    let mut pinned = with_dependencies(segments, |seg| !free.contains(&seg.id));
+    for head in db.recording_pins(camera_id) {
+        let active = active_chain(segments, head);
+        if active.is_empty() {
+            // A published-but-unindexed head has no row yet. Keep the camera
+            // intact until its commit publishes that head in the index.
+            pinned.extend(with_dependencies(segments, |_| true));
+        } else {
+            pinned.extend(with_dependencies(segments, |seg| active.contains(&seg.id)));
+        }
+    }
     let current = with_dependencies(segments, |seg| !is_expired(seg, cfg, now_unix_s));
     Ok((pinned, current))
+}
+
+fn active_chain(segments: &[RecordingSegment], head: i64) -> HashSet<i64> {
+    let mut ids = HashSet::new();
+    let mut active = false;
+    for seg in segments {
+        if seg.start_time_s == head {
+            active = true;
+        }
+        if active && seg.start_time_s != head && !continues(&seg.relative_path) {
+            active = false;
+        }
+        if active {
+            ids.insert(seg.id);
+        }
+    }
+    ids
 }
 
 /// IDs of the wanted segments and of the earlier ones they need for decoding.
