@@ -91,13 +91,16 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   suppressed emergency counts accumulate under a monotonic interval, and pending
   counts flush when the writer drops. Focused storage, partial-error, retry and
   warning regressions passed.
-  Exact-head CI and mutation remain pending. No deployment was made.
+  PR #245 merged as `1f7001c24f1a48149009522e076d36f30d475e13`; post-merge CI passed. No deployment was made.
 - [PR #246](https://github.com/luizbon/corvette-nvr/pull/246) implements
   [#242](https://github.com/luizbon/corvette-nvr/issues/242). Emergency cleanup
   selects the oldest eligible unprotected footage across all cameras. Normal
   expiry keeps per-camera policies, and protected/event and continued-GOP
-  dependencies remain intact. Synthetic storage regressions passed. Full gates
-  remain pending. No live footage or configuration was changed.
+  dependencies remain intact. Active and published-but-unindexed chains are pinned
+  until a successful index commit; commits and recovery share the retention lock.
+  Active, pending and failed-commit regressions passed, and CI passed on `3830bf7`.
+  Full exact-head mutation and maintainer review remain pending. No live footage
+  or configuration was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
