@@ -92,6 +92,12 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   counts flush when the writer drops. Focused storage, partial-error, retry and
   warning regressions passed.
   Exact-head CI and mutation remain pending. No deployment was made.
+- [PR #246](https://github.com/luizbon/corvette-nvr/pull/246) implements
+  [#242](https://github.com/luizbon/corvette-nvr/issues/242). Emergency cleanup
+  selects the oldest eligible unprotected footage across all cameras. Normal
+  expiry keeps per-camera policies, and protected/event and continued-GOP
+  dependencies remain intact. Synthetic storage regressions passed. Full gates
+  remain pending. No live footage or configuration was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
