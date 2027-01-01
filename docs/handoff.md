@@ -88,8 +88,9 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   segment and byte counts and preserves deletion and protection behaviour.
   [#242](https://github.com/luizbon/corvette-nvr/issues/242) remains a separate
   cross-camera selection issue. Missing files are not counted again on retries,
-  and suppressed emergency counts accumulate under a monotonic interval.
-  Focused storage, partial-error, retry and warning regressions passed.
+  suppressed emergency counts accumulate under a monotonic interval, and pending
+  counts flush when the writer drops. Focused storage, partial-error, retry and
+  warning regressions passed.
   Exact-head CI and mutation remain pending. No deployment was made.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.

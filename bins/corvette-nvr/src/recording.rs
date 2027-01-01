@@ -112,10 +112,25 @@ impl EmergencyWarning {
         if elapsed < EMERGENCY_WARNING_INTERVAL {
             return;
         }
+        self.last = Some(now);
+        self.log_pending();
+    }
+
+    fn log_pending(&mut self) {
+        if self.pending_segments == 0 {
+            return;
+        }
         let segments = std::mem::take(&mut self.pending_segments);
         let bytes = std::mem::take(&mut self.pending_bytes);
-        self.last = Some(now);
         tracing::warn!(segments, bytes, "emergency cleanup removed recordings");
+    }
+}
+
+impl Drop for EmergencyWarning {
+    fn drop(&mut self) {
+        // A writer can disappear before the next reaper pass. Do not lose
+        // removals that were suppressed by the normal rate limit.
+        self.log_pending();
     }
 }
 
@@ -451,6 +466,42 @@ mod tests {
         assert!(messages.contains("bytes=125"), "{messages}");
         assert!(!messages.contains("bytes=100"), "{messages}");
         assert!(!messages.contains("bytes=50"), "{messages}");
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn emergency_warning_flushes_pending_counts_when_writer_drops() {
+        let log = tempfile::NamedTempFile::new().expect("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().expect("writer"))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let start = Instant::now();
+        {
+            let mut warning = EmergencyWarning::default();
+            let mut report = ReapReport {
+                emergency_deleted: 2,
+                emergency_bytes_reclaimed: 200,
+                ..ReapReport::default()
+            };
+            warning.emit(&report, start);
+            report.emergency_deleted = 1;
+            report.emergency_bytes_reclaimed = 50;
+            warning.emit(&report, start + Duration::from_secs(1));
+        }
+        let messages = std::fs::read_to_string(log.path()).expect("messages");
+        assert_eq!(
+            messages
+                .matches("emergency cleanup removed recordings")
+                .count(),
+            2
+        );
+        assert!(messages.contains("segments=2"), "{messages}");
+        assert!(messages.contains("bytes=200"), "{messages}");
+        assert!(messages.contains("segments=1"), "{messages}");
+        assert!(messages.contains("bytes=50"), "{messages}");
     }
 
     // @REQ-REC-002

@@ -333,6 +333,58 @@ fn partial_emergency_reap_returns_completed_report_on_error() {
     assert_eq!(retry_report.emergency_bytes_reclaimed, 0);
 }
 
+// @REQ-REC-002
+#[test]
+fn filesystem_error_after_partial_reap_preserves_completed_report() {
+    let root = tempfile::tempdir().expect("root");
+    let cam = CameraId::new("driveway").expect("camera");
+    fs::create_dir_all(root.path().join(cam.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/first.mp4", cam.as_str()),
+            start_time_s: 1,
+            end_time_s: 2,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/second.mp4", cam.as_str()),
+            start_time_s: 3,
+            end_time_s: 4,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    fs::write(root.path().join(&rows[0].relative_path), vec![1; 1000]).expect("first file");
+    // remove_file on a directory is a deterministic non-NotFound error, even as root.
+    fs::create_dir(root.path().join(&rows[1].relative_path)).expect("directory at file path");
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 2);
+    let (report, result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(result.is_err());
+    assert_eq!(report.emergency_deleted, 1);
+    assert_eq!(report.emergency_bytes_reclaimed, 1000);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+    assert!(root.path().join(&rows[1].relative_path).is_dir());
+
+    let (retry_report, retry_result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(retry_result.is_err());
+    assert_eq!(retry_report.emergency_deleted, 0);
+    assert_eq!(retry_report.emergency_bytes_reclaimed, 0);
+}
+
 fn test_recorder_config(root: &Path, cam: &CameraId) -> RecorderConfig {
     RecorderConfig {
         camera_id: cam.clone(),
