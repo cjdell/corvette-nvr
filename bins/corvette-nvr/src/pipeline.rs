@@ -152,18 +152,6 @@ impl Authority {
 mod decode;
 use decode::decode_plan;
 
-fn retention_policies(
-    cfg: &CorvetteConfig,
-) -> Result<BTreeMap<CameraId, corvette_storage::RetentionConfig>, &'static str> {
-    let mut policies = BTreeMap::new();
-    for name in cfg.cameras.keys() {
-        let id = CameraId::new(name).map_err(|_| "invalid camera")?;
-        let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
-        policies.insert(id, retention(&cam.record));
-    }
-    Ok(policies)
-}
-
 impl Cameras {
     pub(crate) fn prepare(
         cfg: &CorvetteConfig,
@@ -174,9 +162,11 @@ impl Cameras {
         let mut mounts = Mounts::default();
         let mut authority = Authority::configured(cfg, base)?;
         let mut plans = Vec::new();
+        let mut policies = BTreeMap::new();
         for name in cfg.cameras.keys() {
             let id = CameraId::new(name).map_err(|_| "invalid camera")?;
             let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
+            policies.insert(id.clone(), retention(&cam.record));
             let bound = cfg.ha_privacy.as_ref().and_then(|ha| ha.bindings.get(&id));
             let topic = cfg.mqtt_privacy.as_ref().and_then(|c| c.bindings.get(&id));
             let privacy = corvette_api::Privacy::load_policy(
@@ -227,7 +217,6 @@ impl Cameras {
             return Err("MobileNet requires Unix");
         }
         // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
-        let policies = retention_policies(cfg)?;
         let archive = plans
             .iter()
             .any(|(plan, ..)| plan.as_ref().is_some_and(|p| p.role == StreamRole::Record))
