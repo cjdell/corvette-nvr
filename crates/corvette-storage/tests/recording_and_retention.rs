@@ -324,6 +324,13 @@ fn partial_emergency_reap_returns_completed_report_on_error() {
     assert_eq!(report.emergency_deleted, 1);
     assert_eq!(report.emergency_bytes_reclaimed, 1000);
     assert!(!root.path().join(&rows[0].relative_path).exists());
+
+    // A retry sees the already-missing file. It must not count that file again.
+    let (retry_report, retry_result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(retry_result.is_err());
+    assert_eq!(retry_report.emergency_deleted, 0);
+    assert_eq!(retry_report.emergency_bytes_reclaimed, 0);
 }
 
 fn test_recorder_config(root: &Path, cam: &CameraId) -> RecorderConfig {

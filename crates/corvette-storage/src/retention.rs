@@ -140,12 +140,14 @@ fn reap_segments_impl(
             continue;
         }
         if !current.contains(&seg.id) {
-            remove_confined_file(recordings_root, &seg.relative_path)?;
-            report.expired_deleted += 1;
-            report.bytes_reclaimed = report
-                .bytes_reclaimed
-                .saturating_add(seg.segment_size_bytes);
+            let removed = remove_confined_file(recordings_root, &seg.relative_path)?;
             delete_ids.push(seg.id);
+            if removed {
+                report.expired_deleted += 1;
+                report.bytes_reclaimed = report
+                    .bytes_reclaimed
+                    .saturating_add(seg.segment_size_bytes);
+            }
         } else {
             surviving.push(seg);
         }
@@ -167,15 +169,17 @@ fn reap_segments_impl(
             if !depends || head.is_none() {
                 head = Some(seg.start_time_s);
             }
-            remove_confined_file(recordings_root, &seg.relative_path)?;
-            report.emergency_deleted += 1;
-            report.bytes_reclaimed = report
-                .bytes_reclaimed
-                .saturating_add(seg.segment_size_bytes);
-            report.emergency_bytes_reclaimed = report
-                .emergency_bytes_reclaimed
-                .saturating_add(seg.segment_size_bytes);
+            let removed = remove_confined_file(recordings_root, &seg.relative_path)?;
             delete_ids.push(seg.id);
+            if removed {
+                report.emergency_deleted += 1;
+                report.bytes_reclaimed = report
+                    .bytes_reclaimed
+                    .saturating_add(seg.segment_size_bytes);
+                report.emergency_bytes_reclaimed = report
+                    .emergency_bytes_reclaimed
+                    .saturating_add(seg.segment_size_bytes);
+            }
         }
     }
 
@@ -210,10 +214,11 @@ fn is_expired(seg: &RecordingSegment, cfg: &RetentionConfig, now_unix_s: i64) ->
     now_unix_s.saturating_sub(seg.end_time_s) > retention_secs
 }
 
-fn remove_confined_file(recordings_root: &Path, relative_path: &str) -> Result<(), StorageError> {
+fn remove_confined_file(recordings_root: &Path, relative_path: &str) -> Result<bool, StorageError> {
     let confined = confine_relative_path(recordings_root, Path::new(relative_path))?;
-    if confined.exists() {
-        fs::remove_file(confined)?;
+    match fs::remove_file(confined) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }

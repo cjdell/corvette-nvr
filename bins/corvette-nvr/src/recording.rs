@@ -6,7 +6,7 @@ pub(crate) use gallery::{Capture, Gallery, Image, Improvement, Snapshots};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use corvette_config::{RecordDefaults, StorageConfig};
 use corvette_domain::CameraId;
@@ -19,7 +19,7 @@ use corvette_storage::{
 };
 
 const LOW_DISK_BYTES: u64 = 268_435_456;
-const EMERGENCY_WARNING_INTERVAL_S: i64 = 300;
+const EMERGENCY_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(crate) struct Archive {
     pub(crate) root: PathBuf,
@@ -87,22 +87,34 @@ fn retention(policy: &RecordDefaults) -> RetentionConfig {
     }
 }
 
-fn emergency_warning(
-    report: &ReapReport,
-    now: i64,
-    last_warning: &mut Option<i64>,
-) -> Option<(usize, u64)> {
-    if report.emergency_deleted == 0
-        || last_warning.is_some_and(|last| now.saturating_sub(last) < EMERGENCY_WARNING_INTERVAL_S)
-    {
-        return None;
-    }
-    *last_warning = Some(now);
-    Some((report.emergency_deleted, report.emergency_bytes_reclaimed))
+#[derive(Default)]
+struct EmergencyWarning {
+    last: Option<Instant>,
+    pending_segments: usize,
+    pending_bytes: u64,
 }
 
-fn emit_emergency_warning(report: &ReapReport, now: i64, last_warning: &mut Option<i64>) {
-    if let Some((segments, bytes)) = emergency_warning(report, now, last_warning) {
+impl EmergencyWarning {
+    fn emit(&mut self, report: &ReapReport, now: Instant) {
+        self.pending_segments = self
+            .pending_segments
+            .saturating_add(report.emergency_deleted);
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_add(report.emergency_bytes_reclaimed);
+        if self.pending_segments == 0 {
+            return;
+        }
+        let elapsed = match self.last {
+            Some(last) => now.checked_duration_since(last).unwrap_or(Duration::ZERO),
+            None => EMERGENCY_WARNING_INTERVAL,
+        };
+        if elapsed < EMERGENCY_WARNING_INTERVAL {
+            return;
+        }
+        let segments = std::mem::take(&mut self.pending_segments);
+        let bytes = std::mem::take(&mut self.pending_bytes);
+        self.last = Some(now);
         tracing::warn!(segments, bytes, "emergency cleanup removed recordings");
     }
 }
@@ -138,7 +150,7 @@ struct Writer {
     recorder: Option<SegmentRecorder>,
     pending: Vec<NewRecordingSegment>,
     activity: Option<Activity>,
-    last_emergency_warning: Option<i64>,
+    emergency_warning: EmergencyWarning,
 }
 
 impl Writer {
@@ -153,7 +165,7 @@ impl Writer {
             now,
             available(root)?,
         );
-        emit_emergency_warning(&report, now, &mut self.last_emergency_warning);
+        self.emergency_warning.emit(&report, Instant::now());
         result?;
         // Never let an image that cannot be removed fail a recording retry.
         if let Err(error) = self
@@ -282,7 +294,7 @@ impl Recording {
             segment_us: i64::from(config.segment_seconds) * 1_000_000,
             recorder: None,
             pending: Vec::new(),
-            last_emergency_warning: None,
+            emergency_warning: EmergencyWarning::default(),
         };
         Ok(Self(Arc::new(Mutex::new(writer))))
     }
@@ -408,19 +420,23 @@ mod tests {
             .with_writer(log.reopen().expect("writer"))
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        let mut last_warning = None;
+        let start = Instant::now();
+        let mut warning = EmergencyWarning::default();
         let mut report = ReapReport::default();
-        emit_emergency_warning(&report, 100, &mut last_warning);
+        warning.emit(&report, start);
         report.expired_deleted = 1;
         report.bytes_reclaimed = 100;
-        emit_emergency_warning(&report, 100, &mut last_warning);
-        assert!(last_warning.is_none());
+        warning.emit(&report, start);
         report.emergency_deleted = 2;
         report.emergency_bytes_reclaimed = 200;
-        emit_emergency_warning(&report, 100, &mut last_warning);
-        emit_emergency_warning(&report, 101, &mut last_warning);
-        emit_emergency_warning(&report, 400, &mut last_warning);
-        assert_eq!(last_warning, Some(400));
+        warning.emit(&report, start);
+        report.emergency_deleted = 1;
+        report.emergency_bytes_reclaimed = 50;
+        warning.emit(&report, start + Duration::from_secs(1));
+        report.emergency_deleted = 2;
+        report.emergency_bytes_reclaimed = 75;
+        warning.emit(&report, start + Duration::from_secs(2));
+        warning.emit(&ReapReport::default(), start + Duration::from_secs(300));
         let messages = std::fs::read_to_string(log.path()).expect("messages");
         assert_eq!(
             messages
@@ -431,7 +447,10 @@ mod tests {
         assert!(messages.contains("WARN"), "{messages}");
         assert!(messages.contains("segments=2"), "{messages}");
         assert!(messages.contains("bytes=200"), "{messages}");
+        assert!(messages.contains("segments=3"), "{messages}");
+        assert!(messages.contains("bytes=125"), "{messages}");
         assert!(!messages.contains("bytes=100"), "{messages}");
+        assert!(!messages.contains("bytes=50"), "{messages}");
     }
 
     // @REQ-REC-002
