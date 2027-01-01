@@ -152,6 +152,18 @@ impl Authority {
 mod decode;
 use decode::decode_plan;
 
+fn retention_policies(
+    cfg: &CorvetteConfig,
+) -> Result<BTreeMap<CameraId, corvette_storage::RetentionConfig>, &'static str> {
+    let mut policies = BTreeMap::new();
+    for name in cfg.cameras.keys() {
+        let id = CameraId::new(name).map_err(|_| "invalid camera")?;
+        let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
+        policies.insert(id, retention(&cam.record));
+    }
+    Ok(policies)
+}
+
 impl Cameras {
     pub(crate) fn prepare(
         cfg: &CorvetteConfig,
@@ -215,12 +227,7 @@ impl Cameras {
             return Err("MobileNet requires Unix");
         }
         // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
-        let mut policies = BTreeMap::new();
-        for name in cfg.cameras.keys() {
-            let id = CameraId::new(name).map_err(|_| "invalid camera")?;
-            let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
-            policies.insert(id, retention(&cam.record));
-        }
+        let policies = retention_policies(cfg)?;
         let archive = plans
             .iter()
             .any(|(plan, ..)| plan.as_ref().is_some_and(|p| p.role == StreamRole::Record))
