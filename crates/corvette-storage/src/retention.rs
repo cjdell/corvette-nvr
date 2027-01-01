@@ -49,6 +49,8 @@ pub struct ReapReport {
     pub emergency_deleted: usize,
     /// Total bytes reclaimed from disk.
     pub bytes_reclaimed: u64,
+    /// Bytes reclaimed by emergency low-disk cleanup.
+    pub emergency_bytes_reclaimed: u64,
 }
 
 /// Computes the highest applicable retention days for `seg` under `cfg`.
@@ -78,6 +80,48 @@ pub fn reap_segments(
     now_unix_s: i64,
     current_free_bytes: u64,
 ) -> Result<ReapReport, StorageError> {
+    let (report, result) = reap_segments_with_report(
+        db,
+        recordings_root,
+        camera_id,
+        cfg,
+        now_unix_s,
+        current_free_bytes,
+    );
+    result.map(|()| report)
+}
+
+/// Returns the completed deletion report even when a later storage operation fails.
+pub fn reap_segments_with_report(
+    db: &StorageDb,
+    recordings_root: &Path,
+    camera_id: &CameraId,
+    cfg: &RetentionConfig,
+    now_unix_s: i64,
+    current_free_bytes: u64,
+) -> (ReapReport, Result<(), StorageError>) {
+    let mut report = ReapReport::default();
+    let result = reap_segments_impl(
+        db,
+        recordings_root,
+        camera_id,
+        cfg,
+        now_unix_s,
+        current_free_bytes,
+        &mut report,
+    );
+    (report, result)
+}
+
+fn reap_segments_impl(
+    db: &StorageDb,
+    recordings_root: &Path,
+    camera_id: &CameraId,
+    cfg: &RetentionConfig,
+    now_unix_s: i64,
+    current_free_bytes: u64,
+    report: &mut ReapReport,
+) -> Result<(), StorageError> {
     let _snapshot = db
         .retention
         .read()
@@ -88,7 +132,6 @@ pub fn reap_segments(
     let free: HashSet<_> = free.iter().filter(|s| !s.protected).map(|s| s.id).collect();
     let pinned = with_dependencies(&segments, |seg| !free.contains(&seg.id));
     let current = with_dependencies(&segments, |seg| !is_expired(seg, cfg, now_unix_s));
-    let mut report = ReapReport::default();
     let mut delete_ids = Vec::new();
     let mut surviving = Vec::new();
 
@@ -97,12 +140,14 @@ pub fn reap_segments(
             continue;
         }
         if !current.contains(&seg.id) {
-            remove_confined_file(recordings_root, &seg.relative_path)?;
-            report.expired_deleted += 1;
-            report.bytes_reclaimed = report
-                .bytes_reclaimed
-                .saturating_add(seg.segment_size_bytes);
+            let removed = remove_confined_file(recordings_root, &seg.relative_path)?;
             delete_ids.push(seg.id);
+            if removed {
+                report.expired_deleted += 1;
+                report.bytes_reclaimed = report
+                    .bytes_reclaimed
+                    .saturating_add(seg.segment_size_bytes);
+            }
         } else {
             surviving.push(seg);
         }
@@ -124,17 +169,22 @@ pub fn reap_segments(
             if !depends || head.is_none() {
                 head = Some(seg.start_time_s);
             }
-            remove_confined_file(recordings_root, &seg.relative_path)?;
-            report.emergency_deleted += 1;
-            report.bytes_reclaimed = report
-                .bytes_reclaimed
-                .saturating_add(seg.segment_size_bytes);
+            let removed = remove_confined_file(recordings_root, &seg.relative_path)?;
             delete_ids.push(seg.id);
+            if removed {
+                report.emergency_deleted += 1;
+                report.bytes_reclaimed = report
+                    .bytes_reclaimed
+                    .saturating_add(seg.segment_size_bytes);
+                report.emergency_bytes_reclaimed = report
+                    .emergency_bytes_reclaimed
+                    .saturating_add(seg.segment_size_bytes);
+            }
         }
     }
 
     let _ = db.delete_segments_by_ids(&delete_ids)?;
-    Ok(report)
+    Ok(())
 }
 
 /// IDs of the wanted segments and of the earlier ones they need for decoding.
@@ -164,10 +214,11 @@ fn is_expired(seg: &RecordingSegment, cfg: &RetentionConfig, now_unix_s: i64) ->
     now_unix_s.saturating_sub(seg.end_time_s) > retention_secs
 }
 
-fn remove_confined_file(recordings_root: &Path, relative_path: &str) -> Result<(), StorageError> {
+fn remove_confined_file(recordings_root: &Path, relative_path: &str) -> Result<bool, StorageError> {
     let confined = confine_relative_path(recordings_root, Path::new(relative_path))?;
-    if confined.exists() {
-        fs::remove_file(confined)?;
+    match fs::remove_file(confined) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }

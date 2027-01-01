@@ -9,7 +9,7 @@ use corvette_domain::{CameraId, StreamRole};
 use corvette_media::{MediaCodec, VideoDimensions, parse_top_level_boxes};
 use corvette_storage::{
     GopRingBuffer, NewRecordingSegment, RecorderConfig, RetentionConfig, SegmentRecorder,
-    StorageDb, reap_segments,
+    StorageDb, reap_segments, reap_segments_with_report,
 };
 
 fn video_pkt(cam: &CameraId, pts_s: i64, is_keyframe: bool) -> Arc<corvette_media::EncodedPacket> {
@@ -252,6 +252,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     let rep1 = reap_segments(&db, &rec_root, &cam, &cfg, now_s, 10_000).expect("reap 1");
     assert_eq!(rep1.expired_deleted, 1);
     assert_eq!(rep1.emergency_deleted, 0);
+    assert_eq!(rep1.emergency_bytes_reclaimed, 0);
     assert!(!rec_root.join("driveway/old_cont.mp4").exists());
     assert!(rec_root.join("driveway/exact_3d.mp4").exists());
     assert!(rec_root.join("driveway/motion_4d.mp4").exists());
@@ -264,6 +265,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
         reap_segments(&db, &rec_root, &cam, &cfg, now_s, 5_000).expect("reap boundary");
     assert_eq!(rep_boundary.expired_deleted, 0);
     assert_eq!(rep_boundary.emergency_deleted, 0);
+    assert_eq!(rep_boundary.emergency_bytes_reclaimed, 0);
 
     // Emergency low-disk reap: free=2500 (< 5000) -> deletes oldest non-protected until >= 6000 (4000 bytes -> 4 segments)
     // Protected 40d export must still survive!
@@ -271,6 +273,7 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     assert_eq!(rep2.expired_deleted, 0);
     assert_eq!(rep2.emergency_deleted, 4);
     assert_eq!(rep2.bytes_reclaimed, 4000);
+    assert_eq!(rep2.emergency_bytes_reclaimed, 4000);
     assert!(Path::new(&rec_root.join("driveway/export_40d.mp4")).exists());
     assert_eq!(
         db.list_segments_for_camera(&cam).expect("remaining").len(),
@@ -278,6 +281,155 @@ fn enforces_tiered_retention_emergency_reap_and_protected_segments() {
     );
 
     let _ = fs::remove_dir_all(&base);
+}
+
+// @REQ-REC-002
+#[test]
+fn partial_emergency_reap_returns_completed_report_on_error() {
+    let root = tempfile::tempdir().expect("root");
+    let cam = CameraId::new("driveway").expect("camera");
+    fs::create_dir_all(root.path().join(cam.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/first.mp4", cam.as_str()),
+            start_time_s: 1,
+            end_time_s: 2,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: "../outside.mp4".to_owned(),
+            start_time_s: 3,
+            end_time_s: 4,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    fs::write(root.path().join(&rows[0].relative_path), vec![1; 1000]).expect("first file");
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 2);
+    let (report, result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(result.is_err());
+    assert_eq!(report.emergency_deleted, 1);
+    assert_eq!(report.emergency_bytes_reclaimed, 1000);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+
+    // A retry sees the already-missing file. It must not count that file again.
+    let (retry_report, retry_result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(retry_result.is_err());
+    assert_eq!(retry_report.emergency_deleted, 0);
+    assert_eq!(retry_report.emergency_bytes_reclaimed, 0);
+}
+
+// @REQ-REC-002
+#[test]
+fn filesystem_error_after_partial_reap_preserves_completed_report() {
+    let root = tempfile::tempdir().expect("root");
+    let cam = CameraId::new("driveway").expect("camera");
+    fs::create_dir_all(root.path().join(cam.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/first.mp4", cam.as_str()),
+            start_time_s: 1,
+            end_time_s: 2,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/second.mp4", cam.as_str()),
+            start_time_s: 3,
+            end_time_s: 4,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    fs::write(root.path().join(&rows[0].relative_path), vec![1; 1000]).expect("first file");
+    // remove_file on a directory is a deterministic non-NotFound error, even as root.
+    fs::create_dir(root.path().join(&rows[1].relative_path)).expect("directory at file path");
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 2);
+    let (report, result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(result.is_err());
+    assert_eq!(report.emergency_deleted, 1);
+    assert_eq!(report.emergency_bytes_reclaimed, 1000);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+    assert!(root.path().join(&rows[1].relative_path).is_dir());
+
+    let (retry_report, retry_result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(retry_result.is_err());
+    assert_eq!(retry_report.emergency_deleted, 0);
+    assert_eq!(retry_report.emergency_bytes_reclaimed, 0);
+}
+
+// @REQ-REC-002
+#[test]
+fn missing_file_is_index_cleanup_without_reclaimed_bytes() {
+    let root = tempfile::tempdir().expect("root");
+    let cam = CameraId::new("driveway").expect("camera");
+    fs::create_dir_all(root.path().join(cam.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/missing.mp4", cam.as_str()),
+            start_time_s: 1,
+            end_time_s: 2,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: cam.clone(),
+            relative_path: format!("{}/present.mp4", cam.as_str()),
+            start_time_s: 3,
+            end_time_s: 4,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    fs::write(root.path().join(&rows[1].relative_path), vec![1; 1000]).expect("present file");
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 2);
+    let (report, result) =
+        reap_segments_with_report(&db, root.path(), &cam, &retention_config(), 10, 0);
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 1);
+    assert_eq!(report.emergency_bytes_reclaimed, 1000);
+    assert!(!root.path().join(&rows[1].relative_path).exists());
+    assert_eq!(
+        db.list_segments_for_camera(&cam).expect("remaining").len(),
+        0
+    );
 }
 
 fn test_recorder_config(root: &Path, cam: &CameraId) -> RecorderConfig {

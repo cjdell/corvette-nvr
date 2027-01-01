@@ -6,7 +6,7 @@ pub(crate) use gallery::{Capture, Gallery, Image, Improvement, Snapshots};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use corvette_config::{RecordDefaults, StorageConfig};
 use corvette_domain::CameraId;
@@ -14,11 +14,12 @@ use corvette_media::EncodedPacket;
 use corvette_runtime::{FlushHook, RuntimeError, supervisor::BoxFuture};
 use corvette_security::confine_relative_path;
 use corvette_storage::{
-    NewRecordingSegment, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb, StorageError,
-    reap_segments,
+    NewRecordingSegment, ReapReport, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb,
+    StorageError, reap_segments_with_report,
 };
 
 const LOW_DISK_BYTES: u64 = 268_435_456;
+const EMERGENCY_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 
 pub(crate) struct Archive {
     pub(crate) root: PathBuf,
@@ -86,6 +87,53 @@ fn retention(policy: &RecordDefaults) -> RetentionConfig {
     }
 }
 
+#[derive(Default)]
+struct EmergencyWarning {
+    last: Option<Instant>,
+    pending_segments: usize,
+    pending_bytes: u64,
+}
+
+impl EmergencyWarning {
+    fn emit(&mut self, report: &ReapReport, now: Instant) {
+        self.pending_segments = self
+            .pending_segments
+            .saturating_add(report.emergency_deleted);
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_add(report.emergency_bytes_reclaimed);
+        if self.pending_segments == 0 {
+            return;
+        }
+        let elapsed = match self.last {
+            Some(last) => now.checked_duration_since(last).unwrap_or(Duration::ZERO),
+            None => EMERGENCY_WARNING_INTERVAL,
+        };
+        if elapsed < EMERGENCY_WARNING_INTERVAL {
+            return;
+        }
+        self.last = Some(now);
+        self.log_pending();
+    }
+
+    fn log_pending(&mut self) {
+        if self.pending_segments == 0 {
+            return;
+        }
+        let segments = std::mem::take(&mut self.pending_segments);
+        let bytes = std::mem::take(&mut self.pending_bytes);
+        tracing::warn!(segments, bytes, "emergency cleanup removed recordings");
+    }
+}
+
+impl Drop for EmergencyWarning {
+    fn drop(&mut self) {
+        // A writer can disappear before the next reaper pass. Do not lose
+        // removals that were suppressed by the normal rate limit.
+        self.log_pending();
+    }
+}
+
 fn extend_absolute_end(absolute: &mut std::ops::Range<i64>, end: i64) -> bool {
     if absolute.start < end {
         absolute.end = end;
@@ -117,20 +165,23 @@ struct Writer {
     recorder: Option<SegmentRecorder>,
     pending: Vec<NewRecordingSegment>,
     activity: Option<Activity>,
+    emergency_warning: EmergencyWarning,
 }
 
 impl Writer {
-    fn reap(&self) -> Result<(), StorageError> {
+    fn reap(&mut self) -> Result<(), StorageError> {
         let root = &self.archive.root;
         let now = unix_now();
-        reap_segments(
+        let (report, result) = reap_segments_with_report(
             &self.archive.db,
             root,
             &self.camera,
             &self.policy,
             now,
             available(root)?,
-        )?;
+        );
+        self.emergency_warning.emit(&report, Instant::now());
+        result?;
         // Never let an image that cannot be removed fail a recording retry.
         if let Err(error) = self
             .archive
@@ -258,6 +309,7 @@ impl Recording {
             segment_us: i64::from(config.segment_seconds) * 1_000_000,
             recorder: None,
             pending: Vec::new(),
+            emergency_warning: EmergencyWarning::default(),
         };
         Ok(Self(Arc::new(Mutex::new(writer))))
     }
@@ -371,6 +423,85 @@ mod tests {
         let mut absolute = 1_000_000..1_000_000;
         assert!(!extend_absolute_end(&mut absolute, 1_000_000));
         assert_eq!(absolute, 1_000_000..1_000_000);
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn emergency_warning_logs_counts_and_throttles_repeats() {
+        let log = tempfile::NamedTempFile::new().expect("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().expect("writer"))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let start = Instant::now();
+        let mut warning = EmergencyWarning::default();
+        let mut report = ReapReport::default();
+        warning.emit(&report, start);
+        report.expired_deleted = 1;
+        report.bytes_reclaimed = 100;
+        warning.emit(&report, start);
+        report.emergency_deleted = 2;
+        report.emergency_bytes_reclaimed = 200;
+        warning.emit(&report, start);
+        report.emergency_deleted = 1;
+        report.emergency_bytes_reclaimed = 50;
+        warning.emit(&report, start + Duration::from_secs(1));
+        report.emergency_deleted = 2;
+        report.emergency_bytes_reclaimed = 75;
+        warning.emit(&report, start + Duration::from_secs(2));
+        warning.emit(&ReapReport::default(), start + Duration::from_secs(300));
+        let messages = std::fs::read_to_string(log.path()).expect("messages");
+        assert_eq!(
+            messages
+                .matches("emergency cleanup removed recordings")
+                .count(),
+            2
+        );
+        assert!(messages.contains("WARN"), "{messages}");
+        assert!(messages.contains("segments=2"), "{messages}");
+        assert!(messages.contains("bytes=200"), "{messages}");
+        assert!(messages.contains("segments=3"), "{messages}");
+        assert!(messages.contains("bytes=125"), "{messages}");
+        assert!(!messages.contains("bytes=100"), "{messages}");
+        assert!(!messages.contains("bytes=50"), "{messages}");
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn emergency_warning_flushes_pending_counts_when_writer_drops() {
+        let log = tempfile::NamedTempFile::new().expect("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().expect("writer"))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let start = Instant::now();
+        {
+            let mut warning = EmergencyWarning::default();
+            let mut report = ReapReport {
+                emergency_deleted: 2,
+                emergency_bytes_reclaimed: 200,
+                ..ReapReport::default()
+            };
+            warning.emit(&report, start);
+            report.emergency_deleted = 1;
+            report.emergency_bytes_reclaimed = 50;
+            warning.emit(&report, start + Duration::from_secs(1));
+        }
+        let messages = std::fs::read_to_string(log.path()).expect("messages");
+        assert_eq!(
+            messages
+                .matches("emergency cleanup removed recordings")
+                .count(),
+            2
+        );
+        assert!(messages.contains("segments=2"), "{messages}");
+        assert!(messages.contains("bytes=200"), "{messages}");
+        assert!(messages.contains("segments=1"), "{messages}");
+        assert!(messages.contains("bytes=50"), "{messages}");
     }
 
     // @REQ-REC-002

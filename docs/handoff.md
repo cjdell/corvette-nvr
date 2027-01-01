@@ -82,6 +82,16 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   checked absolute intervals. Late independent reports cannot replace the
   current source, and flush or gap boundaries do not invent coverage. It is merged
   and goes out in v0.2.0-alpha.23; the real-camera comparison in #191 remains.
+- [PR #245](https://github.com/luizbon/corvette-nvr/pull/245) implements
+  [#243](https://github.com/luizbon/corvette-nvr/issues/243) on
+  `fix/emergency-cleanup-warning`. It adds an emergency-only warning with
+  segment and byte counts and preserves deletion and protection behaviour.
+  [#242](https://github.com/luizbon/corvette-nvr/issues/242) remains a separate
+  cross-camera selection issue. Missing files are not counted again on retries,
+  suppressed emergency counts accumulate under a monotonic interval, and pending
+  counts flush when the writer drops. Focused storage, partial-error, retry and
+  warning regressions passed.
+  Exact-head CI and mutation remain pending. No deployment was made.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
