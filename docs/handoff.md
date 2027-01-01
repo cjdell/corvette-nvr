@@ -97,10 +97,11 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   selects the oldest eligible unprotected footage across all cameras. Normal
   expiry keeps per-camera policies, and protected/event and continued-GOP
   dependencies remain intact. Active and published-but-unindexed chains are pinned
-  until a successful index commit; commits and recovery share the retention lock.
-  Active, pending and failed-commit regressions passed, and CI passed on `3830bf7`.
-  Full exact-head mutation and maintainer review remain pending. No live footage
-  or configuration was changed.
+  until a successful index commit. Writers hold the retention write lock across
+  publication and pin updates; commits and recovery share that lock. Writer,
+  active-chain, pending-chain and failed-commit regressions passed. Full exact-head
+  mutation and maintainer review remain pending. No live footage or configuration
+  was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot

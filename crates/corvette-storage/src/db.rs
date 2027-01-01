@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, RwLock, RwLockWriteGuard};
 pub mod events;
 mod playback;
 pub use playback::Listed;
@@ -121,6 +121,13 @@ impl StorageDb {
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Serializes recorder publication and pin updates with retention snapshots.
+    pub fn retention_write(&self) -> RwLockWriteGuard<'_, ()> {
+        self.retention
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

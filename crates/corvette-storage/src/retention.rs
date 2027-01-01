@@ -402,7 +402,42 @@ fn remove_confined_file(recordings_root: &Path, relative_path: &str) -> Result<b
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
     use super::*;
+
+    fn segment(id: i64, start: i64, path: &str) -> RecordingSegment {
+        RecordingSegment {
+            id,
+            camera_id: CameraId::new("door").expect("camera"),
+            relative_path: path.into(),
+            start_time_s: start,
+            end_time_s: start + 10,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1,
+            protected: false,
+        }
+    }
+
+    #[test]
+    fn active_chain_stops_at_each_next_keyframe() {
+        let rows = vec![
+            segment(1, 10, "door/cv1_10_20_1_0.mp4"),
+            segment(2, 20, "door/cv1c_20_30_1_1.mp4"),
+            segment(3, 30, "door/cv1_30_40_1_2.mp4"),
+            segment(4, 40, "door/cv1c_40_50_1_3.mp4"),
+            segment(5, 50, "door/cv1_50_60_1_4.mp4"),
+        ];
+        let ids = |head| active_chain(&rows, head);
+        assert_eq!(ids(10), HashSet::from([1, 2]));
+        assert_eq!(ids(20), HashSet::from([2]));
+        assert_eq!(ids(30), HashSet::from([3, 4]));
+        assert_eq!(ids(40), HashSet::from([4]));
+        assert_eq!(ids(50), HashSet::from([5]));
+        assert!(ids(99).is_empty());
+    }
 
     #[test]
     fn global_free_space_is_read_after_the_retention_lock() -> Result<(), Box<dyn std::error::Error>>

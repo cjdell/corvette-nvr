@@ -228,15 +228,17 @@ impl Writer {
                 })?)
             }
         };
-        Self::capture(
+        let db = Arc::clone(&self.archive.db);
+        let _exclusive = db.retention_write();
+        let result = Self::capture(
             &mut self.activity,
             &mut self.pending,
             recorder,
             Some(packet),
             |recorder| recorder.push_packet(packet),
-        )?;
+        );
         self.sync_pin();
-        Ok(())
+        result
     }
 
     fn sync_pin(&mut self) {
@@ -300,14 +302,22 @@ impl Writer {
     }
 
     fn finish(&mut self) -> Result<(), StorageError> {
-        if let Some(recorder) = &mut self.recorder {
-            Self::capture(
-                &mut self.activity,
-                &mut self.pending,
-                recorder,
-                None,
-                SegmentRecorder::flush,
-            )?;
+        if self.recorder.is_some() {
+            let db = Arc::clone(&self.archive.db);
+            let _exclusive = db.retention_write();
+            let result = if let Some(recorder) = &mut self.recorder {
+                Self::capture(
+                    &mut self.activity,
+                    &mut self.pending,
+                    recorder,
+                    None,
+                    SegmentRecorder::flush,
+                )
+            } else {
+                Ok(())
+            };
+            self.sync_pin();
+            result?;
             self.recorder = None;
         }
         self.commit()?;
@@ -447,6 +457,54 @@ mod tests {
             is_keyframe: true,
             payload: vec![1].into(),
         })
+    }
+
+    fn test_stream(start_unix_us: i64) -> Arc<VideoStream> {
+        Arc::new(VideoStream {
+            parameters: None,
+            start_unix_us,
+            descriptor: StreamDescriptor {
+                codec: MediaCodec::H264,
+                dimensions: Some(VideoDimensions::new(32, 32).expect("dimensions")),
+                clock_rate: 90_000,
+                extradata: vec![1, 66, 0, 10].into(),
+            },
+        })
+    }
+
+    fn test_recording(dir: &Path, camera: CameraId) -> (Arc<Archive>, Recording) {
+        let config = StorageConfig {
+            directory: "recordings".into(),
+            queue_packets: 32,
+            segment_seconds: 1,
+        };
+        let archive =
+            Archive::open_with_policies(dir, &config, 0, BTreeMap::new()).expect("archive");
+        let recording = Recording::recover(
+            archive.clone(),
+            camera,
+            &RecordDefaults::default(),
+            &config,
+            None,
+        )
+        .expect("recording");
+        (archive, recording)
+    }
+
+    fn emergency_reap(archive: &Archive) -> ReapReport {
+        let mut pressure = retention(&RecordDefaults::default());
+        pressure.emergency_free_min_bytes = 1;
+        pressure.emergency_high_water_bytes = u64::MAX;
+        let (report, result) = reap_all_segments_with_report(
+            &archive.db,
+            &archive.root,
+            &BTreeMap::new(),
+            &pressure,
+            0,
+            || Ok(0),
+        );
+        assert!(result.is_ok());
+        report
     }
 
     // @REQ-REC-002
@@ -820,5 +878,96 @@ mod tests {
             assert_eq!(push(packet(&second, 1_000_000)), 2);
             assert_eq!(pending[1].motion_count, 1, "independent={independent}");
         }
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn writer_pins_active_and_pending_chains_until_finish() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera.clone());
+        let stream = test_stream(5_000_000);
+        {
+            let mut writer = recording.0.lock().expect("writer");
+            writer.push(&packet(&stream, 2_000_000)).expect("first");
+            writer.push(&packet(&stream, 3_000_000)).expect("rotate");
+            assert_eq!(writer.pending.len(), 1);
+            assert_eq!(writer.pending[0].start_time_s, 7);
+            writer.commit().expect("commit");
+        }
+        let report = emergency_reap(&archive);
+        assert_eq!(report.emergency_deleted, 0);
+        assert_eq!(
+            archive
+                .db
+                .list_segments_for_camera(&CameraId::new("door").expect("camera"))
+                .expect("rows")
+                .len(),
+            1
+        );
+        recording
+            .0
+            .lock()
+            .expect("writer")
+            .finish()
+            .expect("finish");
+        let report = emergency_reap(&archive);
+        assert!(report.emergency_deleted >= 1);
+        assert!(
+            archive
+                .db
+                .list_segments_for_camera(&CameraId::new("door").expect("camera"))
+                .expect("rows")
+                .is_empty()
+        );
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn writer_keeps_pins_after_a_failed_index_commit() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera.clone());
+        let stream = test_stream(5_000_000);
+        let (relative_path, contents) = {
+            let mut writer = recording.0.lock().expect("writer");
+            writer.push(&packet(&stream, 2_000_000)).expect("first");
+            writer.push(&packet(&stream, 3_000_000)).expect("rotate");
+            writer.commit().expect("first commit");
+            writer
+                .push(&packet(&stream, 4_000_000))
+                .expect("second rotate");
+            let row = writer.pending[0].clone();
+            let path = archive.root.join(&row.relative_path);
+            let contents = fs::read(&path).expect("published contents");
+            fs::remove_file(path).expect("remove published file");
+            assert!(writer.commit().is_err());
+            (row.relative_path, contents)
+        };
+        let report = emergency_reap(&archive);
+        assert_eq!(report.emergency_deleted, 0);
+        assert_eq!(
+            archive
+                .db
+                .list_segments_for_camera(&camera)
+                .expect("rows")
+                .len(),
+            1
+        );
+        fs::write(archive.root.join(relative_path), contents).expect("restore");
+        recording
+            .0
+            .lock()
+            .expect("writer")
+            .commit()
+            .expect("commit");
+        recording
+            .0
+            .lock()
+            .expect("writer")
+            .finish()
+            .expect("finish");
+        let report = emergency_reap(&archive);
+        assert!(report.emergency_deleted >= 1);
     }
 }
