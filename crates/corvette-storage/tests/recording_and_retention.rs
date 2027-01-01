@@ -1085,6 +1085,14 @@ fn global_reap_preserves_pending_chain_until_index_commit() {
     assert_eq!(report.emergency_deleted, 1);
     assert!(root.path().join(&head.relative_path).exists());
     assert!(!root.path().join(&other.relative_path).exists());
+    let mut invalid = continuation.clone();
+    invalid.segment_size_bytes = 999;
+    assert!(db.commit_recordings(root.path(), &[invalid]).is_err());
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 0);
+    assert!(root.path().join(&head.relative_path).exists());
     assert_eq!(
         db.commit_recordings(root.path(), &[continuation])
             .expect("commit"),
