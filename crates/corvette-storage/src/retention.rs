@@ -105,31 +105,38 @@ pub fn reap_segments_with_report(
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut report = ReapReport::default();
-    let result = reap_segments_impl(
-        db,
-        recordings_root,
+    let context = ReapContext {
         camera_id,
         cfg,
         now_unix_s,
         current_free_bytes,
-        true,
-        &mut report,
-    );
+    };
+    let result = reap_segments_impl(db, recordings_root, &context, true, &mut report);
     (report, result)
+}
+
+struct ReapContext<'a> {
+    camera_id: &'a CameraId,
+    cfg: &'a RetentionConfig,
+    now_unix_s: i64,
+    current_free_bytes: u64,
 }
 
 fn reap_segments_impl(
     db: &StorageDb,
     recordings_root: &Path,
-    camera_id: &CameraId,
-    cfg: &RetentionConfig,
-    now_unix_s: i64,
-    current_free_bytes: u64,
+    context: &ReapContext<'_>,
     emergency: bool,
     report: &mut ReapReport,
 ) -> Result<(), StorageError> {
-    let segments = db.list_segments_for_camera(camera_id)?;
-    let (pinned, current) = retention_sets(db, camera_id, &segments, cfg, now_unix_s)?;
+    let segments = db.list_segments_for_camera(context.camera_id)?;
+    let (pinned, current) = retention_sets(
+        db,
+        context.camera_id,
+        &segments,
+        context.cfg,
+        context.now_unix_s,
+    )?;
     let mut delete_ids = Vec::new();
     let mut surviving = Vec::new();
 
@@ -152,7 +159,10 @@ fn reap_segments_impl(
     }
 
     if emergency
-        && current_free_bytes.saturating_add(report.bytes_reclaimed) < cfg.emergency_free_min_bytes
+        && context
+            .current_free_bytes
+            .saturating_add(report.bytes_reclaimed)
+            < context.cfg.emergency_free_min_bytes
     {
         let mut head = None;
         for seg in surviving {
@@ -160,8 +170,10 @@ fn reap_segments_impl(
             let depends = continues(&seg.relative_path);
             let orphaned =
                 depends && head.is_some_and(|start| seg.start_time_s - start <= LONGEST_CHAIN_S);
-            if current_free_bytes.saturating_add(report.bytes_reclaimed)
-                >= cfg.emergency_high_water_bytes
+            if context
+                .current_free_bytes
+                .saturating_add(report.bytes_reclaimed)
+                >= context.cfg.emergency_high_water_bytes
                 && !orphaned
             {
                 break;
@@ -210,18 +222,15 @@ pub fn reap_all_segments_with_report(
                 .or_default()
                 .push(segment);
         }
-        for (camera, _) in &cameras {
+        for camera in cameras.keys() {
             let cfg = policies.get(camera).copied().unwrap_or(*pressure);
-            reap_segments_impl(
-                db,
-                recordings_root,
-                camera,
-                &cfg,
+            let context = ReapContext {
+                camera_id: camera,
+                cfg: &cfg,
                 now_unix_s,
                 current_free_bytes,
-                false,
-                &mut report,
-            )?;
+            };
+            reap_segments_impl(db, recordings_root, &context, false, &mut report)?;
         }
 
         let segments = db.list_segments()?;
