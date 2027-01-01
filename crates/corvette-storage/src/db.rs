@@ -274,6 +274,26 @@ impl StorageDb {
         Ok(out)
     }
 
+    /// Lists every segment in global recording order.
+    pub fn list_segments(&self) -> Result<Vec<RecordingSegment>, StorageError> {
+        let camera_ids = {
+            let conn = self.connection();
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT camera_id FROM recording_segments ORDER BY camera_id",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut segments = Vec::new();
+        for raw in camera_ids {
+            let camera = CameraId::new(&raw)
+                .map_err(|error| StorageError::InvalidConfig(error.to_string()))?;
+            segments.extend(self.list_segments_for_camera(&camera)?);
+        }
+        segments.sort_by_key(|segment| (segment.start_time_s, segment.end_time_s, segment.id));
+        Ok(segments)
+    }
+
     /// Deletes segment rows matching `ids` in a single transaction.
     pub fn delete_segments_by_ids(&self, ids: &[i64]) -> Result<usize, StorageError> {
         if ids.is_empty() {

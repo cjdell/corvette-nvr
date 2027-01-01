@@ -3,6 +3,7 @@ mod activity;
 mod gallery;
 pub(crate) use activity::{Activity, Observation, Reporter};
 pub(crate) use gallery::{Capture, Gallery, Image, Improvement, Snapshots};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use corvette_runtime::{FlushHook, RuntimeError, supervisor::BoxFuture};
 use corvette_security::confine_relative_path;
 use corvette_storage::{
     NewRecordingSegment, ReapReport, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb,
-    StorageError, reap_segments_with_report,
+    StorageError, reap_all_segments_with_report,
 };
 
 const LOW_DISK_BYTES: u64 = 268_435_456;
@@ -25,6 +26,7 @@ pub(crate) struct Archive {
     pub(crate) root: PathBuf,
     pub(crate) db: Arc<StorageDb>,
     pub(crate) gallery: Gallery,
+    pub(crate) policies: BTreeMap<CameraId, RetentionConfig>,
     // Recovery may remove partial files. Exclude a second writer until the last I/O completes.
     _lock: File,
 }
@@ -38,10 +40,20 @@ fn child(root: &Path, name: &Path) -> Result<PathBuf, StorageError> {
 }
 
 impl Archive {
+    #[cfg(test)]
     pub(crate) fn open(
         base: &Path,
         cfg: &StorageConfig,
         snapshot_bytes: usize,
+    ) -> Result<Arc<Self>, StorageError> {
+        Self::open_with_policies(base, cfg, snapshot_bytes, BTreeMap::new())
+    }
+
+    pub(crate) fn open_with_policies(
+        base: &Path,
+        cfg: &StorageConfig,
+        snapshot_bytes: usize,
+        policies: BTreeMap<CameraId, RetentionConfig>,
     ) -> Result<Arc<Self>, StorageError> {
         let root = child(base, &cfg.directory)?;
         fs::create_dir_all(&root)?;
@@ -64,6 +76,7 @@ impl Archive {
             root,
             db: Arc::new(db),
             gallery: Gallery::new(snapshot_bytes),
+            policies,
             _lock: lock,
         }))
     }
@@ -76,7 +89,7 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-fn retention(policy: &RecordDefaults) -> RetentionConfig {
+pub(crate) fn retention(policy: &RecordDefaults) -> RetentionConfig {
     RetentionConfig {
         continuous_days: policy.continuous_days,
         motion_days: policy.motion_days,
@@ -172,10 +185,10 @@ impl Writer {
     fn reap(&mut self) -> Result<(), StorageError> {
         let root = &self.archive.root;
         let now = unix_now();
-        let (report, result) = reap_segments_with_report(
+        let (report, result) = reap_all_segments_with_report(
             &self.archive.db,
             root,
-            &self.camera,
+            &self.archive.policies,
             &self.policy,
             now,
             available(root)?,

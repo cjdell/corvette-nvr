@@ -1,6 +1,6 @@
 //! Application wiring: one recorder subscription per effective recording source.
 use crate::analysis::Plan;
-use crate::recording::{Archive, Gallery, Recording};
+use crate::recording::{Archive, Gallery, Recording, retention};
 #[cfg(test)]
 use corvette_api::DecodeStats;
 use corvette_api::restream::{Mounts, Publisher};
@@ -215,10 +215,23 @@ impl Cameras {
             return Err("MobileNet requires Unix");
         }
         // Resolve every source and requested model before opening storage. An idle NVR needs no archive.
+        let mut policies = BTreeMap::new();
+        for name in cfg.cameras.keys() {
+            let id = CameraId::new(name).map_err(|_| "invalid camera")?;
+            let cam = cfg.effective_camera_state(&id).ok_or("missing camera")?;
+            policies.insert(id, retention(&cam.record));
+        }
         let archive = plans
             .iter()
             .any(|(plan, ..)| plan.as_ref().is_some_and(|p| p.role == StreamRole::Record))
-            .then(|| Archive::open(base, &cfg.storage, profile.max_snapshot_bytes))
+            .then(|| {
+                Archive::open_with_policies(
+                    base,
+                    &cfg.storage,
+                    profile.max_snapshot_bytes,
+                    policies,
+                )
+            })
             .transpose()
             .map_err(|_| "cannot open recording storage")?;
         if let Some(store) = &archive {
