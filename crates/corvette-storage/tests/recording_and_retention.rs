@@ -636,7 +636,7 @@ fn global_reap_does_not_expire_unknown_camera_with_callers_policy() {
 
 // @REQ-REC-002
 #[test]
-fn global_reap_serializes_callers_and_uses_fresh_pressure() {
+fn global_reap_does_not_start_at_exact_pressure_threshold() {
     let root = tempfile::tempdir().expect("root");
     let camera = CameraId::new("camera").expect("camera");
     fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
@@ -657,10 +657,236 @@ fn global_reap_serializes_callers_and_uses_fresh_pressure() {
     assert_eq!(db.insert_segments_batch(&[row]).expect("insert"), 1);
     let policies = BTreeMap::from([(camera, retention_config())]);
     let pressure = RetentionConfig {
+        emergency_free_min_bytes: 1000,
         emergency_high_water_bytes: 1000,
         ..retention_config()
     };
-    let first_done = Arc::new(AtomicBool::new(false));
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(1000));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 0);
+    assert!(root.path().join("camera/old.mp4").exists());
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_keeps_a_new_keyframe_after_the_target() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1_0_10_1000_0000000000000000.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 10,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1_10_20_1000_0000000000000001.mp4".into(),
+            start_time_s: 10,
+            end_time_s: 20,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1c_20_30_1000_0000000000000002.mp4".into(),
+            start_time_s: 20,
+            end_time_s: 30,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 3);
+    let policies = BTreeMap::from([(camera, retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 1000,
+        ..retention_config()
+    };
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 1);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+    assert!(root.path().join(&rows[1].relative_path).exists());
+    assert!(root.path().join(&rows[2].relative_path).exists());
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_deletes_a_continuation_without_a_head() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1c_0_10_1000_0000000000000000.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 10,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1c_10_20_1000_0000000000000001.mp4".into(),
+            start_time_s: 10,
+            end_time_s: 20,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 2);
+    let policies = BTreeMap::from([(camera, retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 1000,
+        ..retention_config()
+    };
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 2);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+    assert!(!root.path().join(&rows[1].relative_path).exists());
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_deletes_a_chain_beyond_the_dependency_limit() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1_0_10_1000_0000000000000000.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 10,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1_3601_3611_1000_0000000000000001.mp4".into(),
+            start_time_s: 3601,
+            end_time_s: 3611,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/cv1c_3611_3621_1000_0000000000000002.mp4".into(),
+            start_time_s: 3611,
+            end_time_s: 3621,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 3);
+    let policies = BTreeMap::from([(camera, retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 2000,
+        ..retention_config()
+    };
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 10, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 3);
+    for row in &rows {
+        assert!(!root.path().join(&row.relative_path).exists());
+    }
+}
+
+// @REQ-REC-002
+#[test]
+fn global_reap_serializes_callers_and_uses_fresh_pressure() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let rows = [
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/old.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 1,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+        NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "camera/new.mp4".into(),
+            start_time_s: 10,
+            end_time_s: 11,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        },
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 2);
+    let policies = BTreeMap::from([(camera.clone(), retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 1000,
+        ..retention_config()
+    };
+    let first_reading_flag = Arc::new(AtomicBool::new(false));
     let (first_reading_tx, first_reading_rx) = mpsc::channel();
     let (second_started_tx, second_started_rx) = mpsc::channel();
     thread::scope(|scope| {
@@ -668,7 +894,7 @@ fn global_reap_serializes_callers_and_uses_fresh_pressure() {
         let root_path = root.path();
         let policies_ref = &policies;
         let pressure_ref = &pressure;
-        let first_done_for_first = first_done.clone();
+        let first_reading_for_first = first_reading_flag.clone();
         let first = scope.spawn(move || {
             let (report, result) = reap_all_segments_with_report(
                 db_ref,
@@ -677,17 +903,17 @@ fn global_reap_serializes_callers_and_uses_fresh_pressure() {
                 pressure_ref,
                 10,
                 || {
+                    first_reading_for_first.store(true, Ordering::SeqCst);
                     first_reading_tx.send(()).expect("reading");
                     second_started_rx.recv().expect("second caller");
                     Ok(0)
                 },
             );
-            first_done_for_first.store(true, Ordering::SeqCst);
             assert!(result.is_ok());
             assert_eq!(report.emergency_deleted, 1);
         });
         first_reading_rx.recv().expect("first reading");
-        let first_done_for_second = first_done.clone();
+        let first_reading_for_second = first_reading_flag.clone();
         let second = scope.spawn(move || {
             second_started_tx.send(()).expect("second caller");
             let (report, result) = reap_all_segments_with_report(
@@ -697,7 +923,7 @@ fn global_reap_serializes_callers_and_uses_fresh_pressure() {
                 pressure_ref,
                 10,
                 || {
-                    assert!(first_done_for_second.load(Ordering::SeqCst));
+                    assert!(first_reading_for_second.load(Ordering::SeqCst));
                     Ok(u64::MAX)
                 },
             );
@@ -708,6 +934,8 @@ fn global_reap_serializes_callers_and_uses_fresh_pressure() {
         second.join().expect("second caller");
     });
     assert!(!root.path().join("camera/old.mp4").exists());
+    assert!(root.path().join("camera/new.mp4").exists());
+    assert_eq!(db.list_segments_for_camera(&camera).expect("rows").len(), 1);
 }
 
 // @REQ-REC-002
