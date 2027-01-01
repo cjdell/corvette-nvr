@@ -780,7 +780,7 @@ deduplication and merge evidence. Local preflight: 69 passed, max CRAP 20.01.
 
 - Stream role in logs for [#240](https://github.com/luizbon/corvette-nvr/issues/240) (`REQ-FND-001`, `REQ-ING-005`): failure and status lines name the stream (`Record`, `Detect` or `Live`), so a camera with separate URLs shows which one dropped. Reconnect behaviour is unchanged. See the PR for exact-head gates and merge status.
 
-- [PR #245](https://github.com/luizbon/corvette-nvr/pull/245) adds an emergency-cleanup warning for [#243](https://github.com/luizbon/corvette-nvr/issues/243) (`REQ-REC-002`). The recording writer reports the number of segments and bytes removed only when emergency cleanup deletes footage. Normal retention expiry stays silent, and deletion and protection behaviour stay unchanged. The cross-camera selection problem in [#242](https://github.com/luizbon/corvette-nvr/issues/242) remains separate. Focused storage and binary regressions and CI run 53142988901 passed. Mutation remains pending. No deployment or release was made.
+- [PR #245](https://github.com/luizbon/corvette-nvr/pull/245) adds an emergency-cleanup warning for [#243](https://github.com/luizbon/corvette-nvr/issues/243) (`REQ-REC-002`). The recording writer reports the number of segments and bytes removed only when emergency cleanup deletes footage. Normal retention expiry stays silent, and deletion and protection behaviour stay unchanged. The cross-camera selection problem in [#242](https://github.com/luizbon/corvette-nvr/issues/242) remains separate. Focused storage, partial-error and warning regressions passed. Exact-head CI and mutation remain pending. No deployment or release was made.
 
 ## Next work
 

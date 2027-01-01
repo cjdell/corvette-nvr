@@ -80,6 +80,48 @@ pub fn reap_segments(
     now_unix_s: i64,
     current_free_bytes: u64,
 ) -> Result<ReapReport, StorageError> {
+    let (report, result) = reap_segments_with_report(
+        db,
+        recordings_root,
+        camera_id,
+        cfg,
+        now_unix_s,
+        current_free_bytes,
+    );
+    result.map(|()| report)
+}
+
+/// Returns the completed deletion report even when a later storage operation fails.
+pub fn reap_segments_with_report(
+    db: &StorageDb,
+    recordings_root: &Path,
+    camera_id: &CameraId,
+    cfg: &RetentionConfig,
+    now_unix_s: i64,
+    current_free_bytes: u64,
+) -> (ReapReport, Result<(), StorageError>) {
+    let mut report = ReapReport::default();
+    let result = reap_segments_impl(
+        db,
+        recordings_root,
+        camera_id,
+        cfg,
+        now_unix_s,
+        current_free_bytes,
+        &mut report,
+    );
+    (report, result)
+}
+
+fn reap_segments_impl(
+    db: &StorageDb,
+    recordings_root: &Path,
+    camera_id: &CameraId,
+    cfg: &RetentionConfig,
+    now_unix_s: i64,
+    current_free_bytes: u64,
+    report: &mut ReapReport,
+) -> Result<(), StorageError> {
     let _snapshot = db
         .retention
         .read()
@@ -90,7 +132,6 @@ pub fn reap_segments(
     let free: HashSet<_> = free.iter().filter(|s| !s.protected).map(|s| s.id).collect();
     let pinned = with_dependencies(&segments, |seg| !free.contains(&seg.id));
     let current = with_dependencies(&segments, |seg| !is_expired(seg, cfg, now_unix_s));
-    let mut report = ReapReport::default();
     let mut delete_ids = Vec::new();
     let mut surviving = Vec::new();
 
@@ -139,7 +180,7 @@ pub fn reap_segments(
     }
 
     let _ = db.delete_segments_by_ids(&delete_ids)?;
-    Ok(report)
+    Ok(())
 }
 
 /// IDs of the wanted segments and of the earlier ones they need for decoding.

@@ -17,7 +17,9 @@ pub use db::events;
 pub use db::{NewRecordingSegment, RecordingSegment, StorageDb};
 pub use pre_capture::GopRingBuffer;
 pub use recorder::{RecorderConfig, SegmentLimits, SegmentRecorder};
-pub use retention::{ReapReport, RetentionConfig, effective_retention_days, reap_segments};
+pub use retention::{
+    ReapReport, RetentionConfig, effective_retention_days, reap_segments, reap_segments_with_report,
+};
 
 /// Errors produced by recording storage, SQLite WAL indexing, and retention reaping.
 #[derive(Debug, Error)]

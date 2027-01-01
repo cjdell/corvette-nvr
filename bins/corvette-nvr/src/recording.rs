@@ -15,10 +15,11 @@ use corvette_runtime::{FlushHook, RuntimeError, supervisor::BoxFuture};
 use corvette_security::confine_relative_path;
 use corvette_storage::{
     NewRecordingSegment, ReapReport, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb,
-    StorageError, reap_segments,
+    StorageError, reap_segments_with_report,
 };
 
 const LOW_DISK_BYTES: u64 = 268_435_456;
+const EMERGENCY_WARNING_INTERVAL_S: i64 = 300;
 
 pub(crate) struct Archive {
     pub(crate) root: PathBuf,
@@ -86,9 +87,24 @@ fn retention(policy: &RecordDefaults) -> RetentionConfig {
     }
 }
 
-fn emergency_warning(report: &ReapReport) -> Option<(usize, u64)> {
-    (report.emergency_deleted > 0)
-        .then_some((report.emergency_deleted, report.emergency_bytes_reclaimed))
+fn emergency_warning(
+    report: &ReapReport,
+    now: i64,
+    last_warning: &mut Option<i64>,
+) -> Option<(usize, u64)> {
+    if report.emergency_deleted == 0
+        || last_warning.is_some_and(|last| now.saturating_sub(last) < EMERGENCY_WARNING_INTERVAL_S)
+    {
+        return None;
+    }
+    *last_warning = Some(now);
+    Some((report.emergency_deleted, report.emergency_bytes_reclaimed))
+}
+
+fn emit_emergency_warning(report: &ReapReport, now: i64, last_warning: &mut Option<i64>) {
+    if let Some((segments, bytes)) = emergency_warning(report, now, last_warning) {
+        tracing::warn!(segments, bytes, "emergency cleanup removed recordings");
+    }
 }
 
 fn extend_absolute_end(absolute: &mut std::ops::Range<i64>, end: i64) -> bool {
@@ -122,23 +138,23 @@ struct Writer {
     recorder: Option<SegmentRecorder>,
     pending: Vec<NewRecordingSegment>,
     activity: Option<Activity>,
+    last_emergency_warning: Option<i64>,
 }
 
 impl Writer {
-    fn reap(&self) -> Result<(), StorageError> {
+    fn reap(&mut self) -> Result<(), StorageError> {
         let root = &self.archive.root;
         let now = unix_now();
-        let report = reap_segments(
+        let (report, result) = reap_segments_with_report(
             &self.archive.db,
             root,
             &self.camera,
             &self.policy,
             now,
             available(root)?,
-        )?;
-        if let Some((segments, bytes)) = emergency_warning(&report) {
-            tracing::warn!(segments, bytes, "emergency cleanup removed recordings");
-        }
+        );
+        emit_emergency_warning(&report, now, &mut self.last_emergency_warning);
+        result?;
         // Never let an image that cannot be removed fail a recording retry.
         if let Err(error) = self
             .archive
@@ -266,6 +282,7 @@ impl Recording {
             segment_us: i64::from(config.segment_seconds) * 1_000_000,
             recorder: None,
             pending: Vec::new(),
+            last_emergency_warning: None,
         };
         Ok(Self(Arc::new(Mutex::new(writer))))
     }
@@ -383,15 +400,38 @@ mod tests {
 
     // @REQ-REC-002
     #[test]
-    fn emergency_warning_is_limited_to_emergency_deletion() {
+    fn emergency_warning_logs_counts_and_throttles_repeats() {
+        let log = tempfile::NamedTempFile::new().expect("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().expect("writer"))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut last_warning = None;
         let mut report = ReapReport::default();
-        assert_eq!(emergency_warning(&report), None);
+        emit_emergency_warning(&report, 100, &mut last_warning);
         report.expired_deleted = 1;
         report.bytes_reclaimed = 100;
-        assert_eq!(emergency_warning(&report), None);
+        emit_emergency_warning(&report, 100, &mut last_warning);
+        assert!(last_warning.is_none());
         report.emergency_deleted = 2;
         report.emergency_bytes_reclaimed = 200;
-        assert_eq!(emergency_warning(&report), Some((2, 200)));
+        emit_emergency_warning(&report, 100, &mut last_warning);
+        emit_emergency_warning(&report, 101, &mut last_warning);
+        emit_emergency_warning(&report, 400, &mut last_warning);
+        assert_eq!(last_warning, Some(400));
+        let messages = std::fs::read_to_string(log.path()).expect("messages");
+        assert_eq!(
+            messages
+                .matches("emergency cleanup removed recordings")
+                .count(),
+            2
+        );
+        assert!(messages.contains("WARN"), "{messages}");
+        assert!(messages.contains("segments=2"), "{messages}");
+        assert!(messages.contains("bytes=200"), "{messages}");
+        assert!(!messages.contains("bytes=100"), "{messages}");
     }
 
     // @REQ-REC-002
