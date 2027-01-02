@@ -217,11 +217,6 @@ fn reap_segments_impl(
 }
 
 /// Returns the completed deletion report for all cameras, including partial failures.
-/// Bound each pass so a recorder can continue draining. A continued chain that
-/// does not fit in the remaining candidates stays intact; a chain longer than
-/// one pass remains until a later retention decision rather than being split.
-const MAX_EMERGENCY_CANDIDATES_PER_PASS: usize = 128;
-
 struct CameraRetention {
     segments: Vec<RecordingSegment>,
     pinned: HashSet<i64>,
@@ -321,123 +316,196 @@ pub fn reap_all_segments_with_report(
         if current_free_bytes.saturating_add(report.bytes_reclaimed)
             < pressure.emergency_free_min_bytes
         {
-            #[derive(Clone, Copy)]
-            enum ChainHead {
-                Deleted(i64),
-                Kept,
-            }
-            let mut heads = BTreeMap::<CameraId, ChainHead>::new();
-            for (index, candidate) in candidates
-                .into_iter()
-                .take(MAX_EMERGENCY_CANDIDATES_PER_PASS)
-                .enumerate()
-            {
-                let camera_lock = db.recording_lock(&candidate.camera_id);
-                let _camera = camera_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(state) = states.get_mut(&candidate.camera_id) else {
-                    continue;
-                };
-                if db.recording_generation() != state.generation {
-                    let cfg = policies
-                        .get(&candidate.camera_id)
-                        .copied()
-                        .unwrap_or_else(|| unknown_camera_policy(pressure));
-                    let _snapshot = db
-                        .retention
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *state = load_camera_retention(db, &candidate.camera_id, &cfg, now_unix_s)?;
-                }
-                let Some(segment) = state
-                    .segments
-                    .iter()
-                    .find(|segment| segment.id == candidate.id)
-                    .cloned()
-                else {
-                    continue;
-                };
-                if state.pinned.contains(&segment.id) || !state.current.contains(&segment.id) {
-                    continue;
-                }
-
-                // A kept keyframe in another camera must not stop a deleted
-                // camera's dependent chain from being removed.
-                let depends = continues(&segment.relative_path);
-                let head = heads.get(&segment.camera_id).copied();
-                if depends && matches!(head, Some(ChainHead::Kept)) {
-                    continue;
-                }
-                if !depends {
-                    let start = state.segments.iter().position(|row| row.id == segment.id);
-                    let chain_len = start.map_or(0, |start| {
-                        state
-                            .segments
-                            .iter()
-                            .skip(start)
-                            .take_while(|row| {
-                                row.start_time_s - segment.start_time_s <= LONGEST_CHAIN_S
-                                    && (row.id == segment.id || continues(&row.relative_path))
-                            })
-                            .count()
-                    });
-                    let complete = start.is_some_and(|start| {
-                        state
-                            .segments
-                            .iter()
-                            .skip(start)
-                            .take(chain_len)
-                            .all(|row| {
-                                !state.pinned.contains(&row.id) && state.current.contains(&row.id)
-                            })
-                    });
-                    if !complete || chain_len > MAX_EMERGENCY_CANDIDATES_PER_PASS - index {
-                        heads.insert(segment.camera_id.clone(), ChainHead::Kept);
-                        continue;
-                    }
-                }
-                let orphaned = depends
-                    && matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start <= LONGEST_CHAIN_S);
-                let target_reached = current_free_bytes.saturating_add(report.bytes_reclaimed)
-                    >= pressure.emergency_high_water_bytes;
-                if target_reached && !orphaned {
-                    heads.insert(segment.camera_id.clone(), ChainHead::Kept);
-                    continue;
-                }
-                if !depends
-                    || head.is_none()
-                    || matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start > LONGEST_CHAIN_S)
-                {
-                    heads.insert(
-                        segment.camera_id.clone(),
-                        ChainHead::Deleted(segment.start_time_s),
-                    );
-                }
-                let removed = remove_confined_file(recordings_root, &segment.relative_path)?;
-                if removed {
-                    report.emergency_deleted += 1;
-                    report.bytes_reclaimed = report
-                        .bytes_reclaimed
-                        .saturating_add(segment.segment_size_bytes);
-                    report.emergency_bytes_reclaimed = report
-                        .emergency_bytes_reclaimed
-                        .saturating_add(segment.segment_size_bytes);
-                }
-                let _exclusive = db
-                    .retention
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = db.delete_segments_by_ids(&[segment.id])?;
-                state.segments.retain(|row| row.id != segment.id);
-                state.pinned.remove(&segment.id);
-                state.current.remove(&segment.id);
-                state.generation = db.recording_generation();
-            }
+            reap_emergency(EmergencyContext {
+                db,
+                root: recordings_root,
+                policies,
+                pressure,
+                now: now_unix_s,
+                free: current_free_bytes,
+                report: &mut report,
+                states: &mut states,
+                candidates,
+            })?;
         }
         Ok(())
     })();
     (report, result)
+}
+
+const MAX_EMERGENCY_SCAN_PER_PASS: usize = 4096;
+const MAX_EMERGENCY_DELETIONS_PER_PASS: usize = 128;
+
+#[derive(Clone, Copy)]
+enum ChainHead {
+    Deleted(i64),
+    Kept,
+}
+
+struct EmergencyContext<'a> {
+    db: &'a StorageDb,
+    root: &'a Path,
+    policies: &'a BTreeMap<CameraId, RetentionConfig>,
+    pressure: &'a RetentionConfig,
+    now: i64,
+    free: u64,
+    report: &'a mut ReapReport,
+    states: &'a mut BTreeMap<CameraId, CameraRetention>,
+    candidates: Vec<RecordingSegment>,
+}
+
+fn candidate_key(segment: &RecordingSegment) -> (i64, i64, i64) {
+    (segment.start_time_s, segment.end_time_s, segment.id)
+}
+
+fn chain_info(state: &CameraRetention, segment: &RecordingSegment) -> (usize, bool) {
+    let Some(start) = state.segments.iter().position(|row| row.id == segment.id) else {
+        return (0, false);
+    };
+    let mut length = 0;
+    let mut complete = true;
+    for row in state.segments.iter().skip(start).take_while(|row| {
+        row.start_time_s - segment.start_time_s <= LONGEST_CHAIN_S
+            && (row.id == segment.id || continues(&row.relative_path))
+    }) {
+        length += 1;
+        complete &= !state.pinned.contains(&row.id) && state.current.contains(&row.id);
+    }
+    (length, complete)
+}
+
+fn has_preceding_keyframe(segments: &[RecordingSegment], segment: &RecordingSegment) -> bool {
+    segments
+        .iter()
+        .rev()
+        .find(|row| row.start_time_s < segment.start_time_s && !continues(&row.relative_path))
+        .is_some_and(|row| segment.start_time_s - row.start_time_s <= LONGEST_CHAIN_S)
+}
+
+fn reap_emergency(context: EmergencyContext<'_>) -> Result<(), StorageError> {
+    let current_generation = context.db.recording_generation();
+    let after = {
+        let mut cursor = context
+            .db
+            .cleanup_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cursor
+            .as_ref()
+            .is_some_and(|(_, stored)| *stored != current_generation)
+        {
+            *cursor = None;
+        }
+        cursor.as_ref().map(|(key, _)| *key)
+    };
+    let candidates = context
+        .candidates
+        .into_iter()
+        .filter(|segment| after.is_none_or(|key| candidate_key(segment) > key))
+        .collect::<Vec<_>>();
+    let mut heads = BTreeMap::<CameraId, ChainHead>::new();
+    let mut work = 0;
+    let mut last_key = None;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        if index >= MAX_EMERGENCY_SCAN_PER_PASS || work >= MAX_EMERGENCY_DELETIONS_PER_PASS {
+            break;
+        }
+        last_key = Some(candidate_key(&candidate));
+        let camera_lock = context.db.recording_lock(&candidate.camera_id);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = context.states.get_mut(&candidate.camera_id) else {
+            continue;
+        };
+        if context.db.recording_generation() != state.generation {
+            let cfg = context
+                .policies
+                .get(&candidate.camera_id)
+                .copied()
+                .unwrap_or_else(|| unknown_camera_policy(context.pressure));
+            let _snapshot = context
+                .db
+                .retention
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = load_camera_retention(context.db, &candidate.camera_id, &cfg, context.now)?;
+        }
+        let Some(segment) = state
+            .segments
+            .iter()
+            .find(|segment| segment.id == candidate.id)
+            .cloned()
+        else {
+            continue;
+        };
+        if state.pinned.contains(&segment.id) || !state.current.contains(&segment.id) {
+            continue;
+        }
+
+        let depends = continues(&segment.relative_path);
+        let head = heads.get(&segment.camera_id).copied();
+        if depends && matches!(head, Some(ChainHead::Kept)) {
+            continue;
+        }
+        if !depends {
+            let (chain_len, complete) = chain_info(state, &segment);
+            if !complete || chain_len > MAX_EMERGENCY_DELETIONS_PER_PASS - work {
+                heads.insert(segment.camera_id.clone(), ChainHead::Kept);
+                continue;
+            }
+        } else if head.is_none() && has_preceding_keyframe(&state.segments, &segment) {
+            heads.insert(segment.camera_id.clone(), ChainHead::Kept);
+            continue;
+        }
+        let orphaned = depends
+            && matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start <= LONGEST_CHAIN_S);
+        let target_reached = context.free.saturating_add(context.report.bytes_reclaimed)
+            >= context.pressure.emergency_high_water_bytes;
+        if target_reached && !orphaned {
+            heads.insert(segment.camera_id.clone(), ChainHead::Kept);
+            continue;
+        }
+        if !depends
+            || head.is_none()
+            || matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start > LONGEST_CHAIN_S)
+        {
+            heads.insert(
+                segment.camera_id.clone(),
+                ChainHead::Deleted(segment.start_time_s),
+            );
+        }
+        let removed = remove_confined_file(context.root, &segment.relative_path)?;
+        work += 1;
+        if removed {
+            context.report.emergency_deleted += 1;
+            context.report.bytes_reclaimed = context
+                .report
+                .bytes_reclaimed
+                .saturating_add(segment.segment_size_bytes);
+            context.report.emergency_bytes_reclaimed = context
+                .report
+                .emergency_bytes_reclaimed
+                .saturating_add(segment.segment_size_bytes);
+        }
+        let _exclusive = context
+            .db
+            .retention
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = context.db.delete_segments_by_ids(&[segment.id])?;
+        state.segments.retain(|row| row.id != segment.id);
+        state.pinned.remove(&segment.id);
+        state.current.remove(&segment.id);
+        state.generation = context.db.recording_generation();
+    }
+    let mut cursor = context
+        .db
+        .cleanup_cursor
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cursor = last_key.map(|key| (key, context.db.recording_generation()));
+    Ok(())
 }
 
 fn retention_sets(

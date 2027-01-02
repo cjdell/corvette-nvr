@@ -1175,9 +1175,9 @@ fn global_reap_keeps_a_chain_that_crosses_the_pass_bound() {
         .collect::<Vec<_>>();
     rows.push(NewRecordingSegment {
         camera_id: b.clone(),
-        relative_path: "b/cv1_1_2_1000_0.mp4".into(),
-        start_time_s: 1,
-        end_time_s: 2,
+        relative_path: "b/cv1_1000_1001_1000_0.mp4".into(),
+        start_time_s: 1000,
+        end_time_s: 1001,
         motion_count: 0,
         object_count: 0,
         has_alert: false,
@@ -1207,6 +1207,11 @@ fn global_reap_keeps_a_chain_that_crosses_the_pass_bound() {
     for row in rows.iter().filter(|row| row.camera_id == a) {
         assert!(root.path().join(&row.relative_path).exists());
     }
+    let (second_report, second_result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 0, || Ok(0));
+    assert!(second_result.is_ok());
+    assert_eq!(second_report.emergency_deleted, 0);
+    assert_eq!(db.list_segments_for_camera(&a).expect("rows").len(), 130);
 }
 
 // @REQ-REC-002

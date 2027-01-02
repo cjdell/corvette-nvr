@@ -100,11 +100,12 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   until a successful index commit. Writers and reapers use per-camera locks;
   the retention lock covers short metadata transactions, not segment I/O. A separate
   cleanup mutex serializes pressure decisions and refreshes free space after waits.
-  Retention state is cached with generation checks, and each emergency pass is
-  bounded to 128 candidates. Chains that do not fit in the remaining pass stay
-  intact. Timer cleanup runs outside the writer mutex. Writer, two-camera,
-  large-index, chain-boundary, active-chain, pending-chain and failed-commit
-  regressions passed.
+  Retention state is cached with generation checks. Each emergency pass examines
+  at most 4096 candidates and deletes at most 128 files. A resumable cursor lets
+  later passes pass an oversized chain without splitting it; later eligible
+  footage can still be reclaimed. Timer cleanup runs outside the writer mutex.
+  Writer, two-camera, large-index, chain-boundary, active-chain, pending-chain
+  and failed-commit regressions passed.
   Full exact-head mutation and maintainer review remain pending. No live footage
   or configuration was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
