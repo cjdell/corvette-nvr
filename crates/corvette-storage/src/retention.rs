@@ -653,6 +653,192 @@ mod tests {
         assert!(ids(99).is_empty());
     }
 
+    fn retention_state(rows: Vec<RecordingSegment>) -> CameraRetention {
+        let current = rows.iter().map(|row| row.id).collect();
+        CameraRetention {
+            segments: rows,
+            pinned: HashSet::new(),
+            current,
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn chain_info_checks_boundaries_and_protection() {
+        let rows = vec![
+            segment(1, 0, "door/cv1_0_10_1_0.mp4"),
+            segment(2, 3600, "door/cv1c_3600_3610_1_1.mp4"),
+            segment(3, 3601, "door/cv1_3601_3611_1_2.mp4"),
+        ];
+        let mut state = retention_state(rows);
+        assert_eq!(chain_info(&state, &state.segments[0]), (2, true));
+        let missing = segment(99, 0, "door/cv1_0_10_1_99.mp4");
+        assert_eq!(chain_info(&state, &missing), (0, false));
+        state.pinned.insert(2);
+        assert_eq!(chain_info(&state, &state.segments[0]), (2, false));
+        state.pinned.clear();
+        state.current.remove(&2);
+        assert_eq!(chain_info(&state, &state.segments[0]), (2, false));
+    }
+
+    #[test]
+    fn preceding_keyframe_requires_an_earlier_uncontinued_row() {
+        let rows = vec![
+            segment(1, 0, "door/cv1_0_10_1_0.mp4"),
+            segment(2, 10, "door/cv1c_10_20_1_1.mp4"),
+            segment(3, 20, "door/cv1_20_30_1_2.mp4"),
+        ];
+        let continuation = segment(4, 10, "door/cv1c_10_20_1_4.mp4");
+        assert!(has_preceding_keyframe(&rows, &continuation));
+        let later_only = vec![segment(1, 20, "door/cv1_20_30_1_0.mp4")];
+        assert!(!has_preceding_keyframe(&later_only, &continuation));
+        let same_time = vec![segment(1, 10, "door/cv1_10_20_1_0.mp4")];
+        assert!(!has_preceding_keyframe(&same_time, &continuation));
+        let continued_only = vec![segment(1, 0, "door/cv1c_0_10_1_0.mp4")];
+        assert!(!has_preceding_keyframe(&continued_only, &continuation));
+    }
+
+    #[test]
+    fn emergency_candidates_use_per_camera_cursor_boundaries() {
+        let db = StorageDb::open_in_memory().expect("db");
+        let a = CameraId::new("a").expect("camera a");
+        let b = CameraId::new("b").expect("camera b");
+        let mut first = segment(1, 0, "a/cv1_0_10_1_0.mp4");
+        first.camera_id = a.clone();
+        let mut second = segment(2, 10, "a/cv1_10_20_1_1.mp4");
+        second.camera_id = a.clone();
+        let mut other = segment(3, 5, "b/cv1_5_15_1_2.mp4");
+        other.camera_id = b.clone();
+        let mut later = segment(4, 6, "b/cv1_6_16_1_3.mp4");
+        later.camera_id = b.clone();
+        let rows = vec![first, second, other, later];
+        {
+            let mut cursors = db
+                .cleanup_cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cursors.insert(a.clone(), (0, 10, 1));
+            cursors.insert(b.clone(), (5, 15, 3));
+        }
+        let selected = emergency_candidates(&db, &rows);
+        let ids = selected.iter().map(|row| row.id).collect::<HashSet<_>>();
+        assert!(!ids.contains(&1));
+        assert!(ids.contains(&2));
+        assert!(!ids.contains(&3));
+        assert!(ids.contains(&4));
+        {
+            let mut cursors = db
+                .cleanup_cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cursors.clear();
+            cursors.insert(a.clone(), (100, 110, 1));
+        }
+        let selected = emergency_candidates(&db, &rows);
+        let ids = selected.iter().map(|row| row.id).collect::<HashSet<_>>();
+        assert!(ids.contains(&1) && ids.contains(&2));
+        assert!(
+            !db.cleanup_cursors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&a)
+        );
+    }
+
+    fn emergency_fixture() -> (tempfile::TempDir, StorageDb, CameraId, RecordingSegment) {
+        let root = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+        let row = crate::NewRecordingSegment {
+            camera_id: camera.clone(),
+            relative_path: "door/cv1_0_1_1_0000000000000000.mp4".into(),
+            start_time_s: 0,
+            end_time_s: 1,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1,
+            protected: false,
+        };
+        fs::write(root.path().join(&row.relative_path), [1]).expect("segment");
+        let db = StorageDb::open_in_memory().expect("db");
+        db.insert_segments_batch(std::slice::from_ref(&row))
+            .expect("insert");
+        let segment = db.list_segments_for_camera(&camera).expect("rows")[0].clone();
+        (root, db, camera, segment)
+    }
+
+    fn emergency_policy() -> RetentionConfig {
+        RetentionConfig {
+            continuous_days: 3,
+            motion_days: 7,
+            detections_days: 14,
+            alerts_days: 30,
+            emergency_free_min_bytes: 0,
+            emergency_high_water_bytes: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn emergency_reap_reloads_a_changed_candidate_camera() {
+        let (root, db, camera, segment) = emergency_fixture();
+        let generation = db.recording_generation();
+        let stale = CameraRetention {
+            segments: Vec::new(),
+            pinned: HashSet::new(),
+            current: HashSet::new(),
+            generation: generation - 1,
+        };
+        let mut states = BTreeMap::from([(camera.clone(), stale)]);
+        let pressure = emergency_policy();
+        let policies = BTreeMap::from([(camera.clone(), pressure)]);
+        let mut report = ReapReport::default();
+        reap_emergency(EmergencyContext {
+            db: &db,
+            root: root.path(),
+            policies: &policies,
+            pressure: &pressure,
+            now: 0,
+            free: 0,
+            report: &mut report,
+            states: &mut states,
+            candidates: vec![segment.clone()],
+        })
+        .expect("reap");
+        assert!(!root.path().join(&segment.relative_path).exists());
+        assert_eq!(report.emergency_deleted, 1);
+    }
+
+    #[test]
+    fn emergency_reap_skips_a_pinned_candidate() {
+        let (root, db, camera, segment) = emergency_fixture();
+        let state = CameraRetention {
+            segments: vec![segment.clone()],
+            pinned: HashSet::from([segment.id]),
+            current: HashSet::from([segment.id]),
+            generation: db.recording_generation(),
+        };
+        let mut states = BTreeMap::from([(camera.clone(), state)]);
+        let pressure = emergency_policy();
+        let policies = BTreeMap::from([(camera.clone(), pressure)]);
+        let mut report = ReapReport::default();
+        reap_emergency(EmergencyContext {
+            db: &db,
+            root: root.path(),
+            policies: &policies,
+            pressure: &pressure,
+            now: 0,
+            free: 0,
+            report: &mut report,
+            states: &mut states,
+            candidates: vec![segment.clone()],
+        })
+        .expect("reap");
+        assert!(root.path().join(&segment.relative_path).exists());
+        assert_eq!(report.emergency_deleted, 0);
+    }
+
     #[test]
     fn global_free_space_is_read_after_the_retention_lock() -> Result<(), Box<dyn std::error::Error>>
     {

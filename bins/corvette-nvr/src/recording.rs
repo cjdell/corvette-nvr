@@ -1131,6 +1131,37 @@ mod tests {
     }
 
     // @REQ-REC-002
+    #[test]
+    fn writer_reap_recovers_snapshot_cleanup() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera.clone());
+        let object = CameraId::new("person").expect("object");
+        let mut best =
+            corvette_storage::snapshot::BestSnapshot::new(camera.clone(), object.clone(), 100)
+                .expect("snapshot");
+        let info = corvette_storage::snapshot::FrameInfo {
+            time_us: 0,
+            score: 0.75,
+            bbox: corvette_domain::BoundingBox::new(0.1, 0.2, 0.7, 0.9).expect("box"),
+        };
+        best.consider(info, (1, 1), [1, 2, 3].into())
+            .expect("frame");
+        archive
+            .db
+            .publish_snapshot(&archive.root, &best)
+            .expect("publish");
+        recording.0.lock().expect("writer").reap().expect("reap");
+        assert!(
+            archive
+                .db
+                .snapshot(&camera, &object)
+                .expect("snapshot")
+                .is_none()
+        );
+    }
+
+    // @REQ-REC-002
     #[tokio::test]
     async fn timer_reap_leaves_writer_available() {
         let dir = tempfile::tempdir().expect("root");

@@ -107,7 +107,9 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   later eligible footage can still be reclaimed. Timer cleanup runs outside the
   writer mutex.
   Writer, two-camera, large-index, chain-boundary, active-chain, pending-chain
-  and failed-commit regressions passed.
+  and failed-commit regressions passed. Additional regressions cover generation
+  invalidation, event camera scope, cursor equality and wraparound, chain
+  protection, dependency boundaries, candidate-camera reloads and writer recovery.
   Full exact-head mutation and maintainer review remain pending. No live footage
   or configuration was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)

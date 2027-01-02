@@ -880,6 +880,48 @@ fn global_reap_deletes_a_chain_beyond_the_dependency_limit() {
 
 // @REQ-REC-002
 #[test]
+fn global_reap_chain_dependency_boundary_is_inclusive() {
+    let root = tempfile::tempdir().expect("root");
+    let camera = CameraId::new("camera").expect("camera");
+    fs::create_dir_all(root.path().join(camera.as_str())).expect("camera dir");
+    let make = |start, path: &str| NewRecordingSegment {
+        camera_id: camera.clone(),
+        relative_path: path.into(),
+        start_time_s: start,
+        end_time_s: start + 10,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1000,
+        protected: false,
+    };
+    let rows = [
+        make(0, "camera/cv1_0_10_1000_0000000000000000.mp4"),
+        make(3600, "camera/cv1c_3600_3610_1000_0000000000000001.mp4"),
+        make(3601, "camera/cv1c_3601_3611_1000_0000000000000002.mp4"),
+    ];
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 3);
+    let policies = BTreeMap::from([(camera, retention_config())]);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: 1000,
+        ..retention_config()
+    };
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 0, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 2);
+    assert!(!root.path().join(&rows[0].relative_path).exists());
+    assert!(!root.path().join(&rows[1].relative_path).exists());
+    assert!(root.path().join(&rows[2].relative_path).exists());
+}
+
+// @REQ-REC-002
+#[test]
 fn global_reap_updates_head_for_a_new_keyframe_before_dependency_limit() {
     let root = tempfile::tempdir().expect("root");
     let camera = CameraId::new("camera").expect("camera");
@@ -1857,6 +1899,38 @@ fn pins_only_overlapping_gops_including_late_commits_until_expiry()
     assert_eq!(reap(&db, 140 + 86400)?.emergency_deleted, 4);
     assert!(db.events(&grants, 100, 140 + 86400)?.is_empty());
     Ok(())
+}
+
+// @REQ-REC-002
+#[test]
+fn recording_generation_tracks_metadata_changes() {
+    let db = StorageDb::open_in_memory().expect("db");
+    let camera = CameraId::new("door").expect("camera");
+    let initial = db.recording_generation();
+    db.bump_recording_generation();
+    assert_eq!(db.recording_generation(), initial + 1);
+    db.set_recording_pins(&camera, BTreeSet::from([0]));
+    assert_eq!(db.recording_generation(), initial + 2);
+    db.clear_recording_pins(&camera);
+    assert_eq!(db.recording_generation(), initial + 3);
+    let row = NewRecordingSegment {
+        camera_id: camera.clone(),
+        relative_path: "door/cv1_0_1_1_0000000000000000.mp4".into(),
+        start_time_s: 0,
+        end_time_s: 1,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1,
+        protected: false,
+    };
+    db.insert_segments_batch(std::slice::from_ref(&row))
+        .expect("insert");
+    assert_eq!(db.recording_generation(), initial + 4);
+    let id = db.list_segments_for_camera(&camera).expect("rows")[0].id;
+    db.delete_segments_by_ids(&[id]).expect("delete");
+    assert_eq!(db.recording_generation(), initial + 5);
 }
 
 // @REQ-REC-002
