@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock};
 pub mod events;
 mod playback;
 pub use playback::Listed;
@@ -71,6 +71,7 @@ pub struct StorageDb {
     conn: Mutex<Connection>,
     // Serialize event creation with retention snapshots and recording index commits.
     pub(crate) retention: RwLock<()>,
+    recording_locks: Mutex<BTreeMap<CameraId, Arc<Mutex<()>>>>,
     recording_pins: Mutex<BTreeMap<CameraId, BTreeSet<i64>>>,
 }
 
@@ -114,6 +115,7 @@ impl StorageDb {
         Ok(Self {
             conn: Mutex::new(conn),
             retention: RwLock::new(()),
+            recording_locks: Mutex::new(BTreeMap::new()),
             recording_pins: Mutex::new(BTreeMap::new()),
         })
     }
@@ -124,11 +126,14 @@ impl StorageDb {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Serializes recorder publication and pin updates with retention snapshots.
-    pub fn retention_write(&self) -> RwLockWriteGuard<'_, ()> {
-        self.retention
-            .write()
+    /// Returns the per-camera lock shared by recording and retention operations.
+    pub fn recording_lock(&self, camera: &CameraId) -> Arc<Mutex<()>> {
+        self.recording_locks
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(camera.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     /// Pins the head timestamps of active or published-but-unindexed chains.

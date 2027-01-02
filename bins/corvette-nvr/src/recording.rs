@@ -229,7 +229,10 @@ impl Writer {
             }
         };
         let db = Arc::clone(&self.archive.db);
-        let _exclusive = db.retention_write();
+        let camera_lock = db.recording_lock(&self.camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = Self::capture(
             &mut self.activity,
             &mut self.pending,
@@ -304,7 +307,10 @@ impl Writer {
     fn finish(&mut self) -> Result<(), StorageError> {
         if self.recorder.is_some() {
             let db = Arc::clone(&self.archive.db);
-            let _exclusive = db.retention_write();
+            let camera_lock = db.recording_lock(&self.camera);
+            let _camera = camera_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let result = if let Some(recorder) = &mut self.recorder {
                 Self::capture(
                     &mut self.activity,
@@ -445,10 +451,11 @@ mod tests {
     use super::*;
     use corvette_media::{MediaCodec, StreamDescriptor, VideoDimensions, VideoStream};
     use corvette_storage::recorder::SampleSpan;
+    use corvette_storage::reap_segments_with_report;
 
-    fn packet(video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
+    fn packet_for(camera: &CameraId, video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
         Arc::new(EncodedPacket {
-            camera_id: CameraId::new("door").expect("camera"),
+            camera_id: camera.clone(),
             role: corvette_domain::StreamRole::Record,
             codec: MediaCodec::H264,
             video: Some(video.clone()),
@@ -457,6 +464,10 @@ mod tests {
             is_keyframe: true,
             payload: vec![1].into(),
         })
+    }
+
+    fn packet(video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
+        packet_for(&CameraId::new("door").expect("camera"), video, pts_us)
     }
 
     fn test_stream(start_unix_us: i64) -> Arc<VideoStream> {
@@ -886,11 +897,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("root");
         let camera = CameraId::new("door").expect("camera");
         let (archive, recording) = test_recording(dir.path(), camera.clone());
-        let stream = test_stream(5_000_000);
+        let stream = test_stream(5_123_456);
         {
             let mut writer = recording.0.lock().expect("writer");
-            writer.push(&packet(&stream, 2_000_000)).expect("first");
-            writer.push(&packet(&stream, 3_000_000)).expect("rotate");
+            writer.push(&packet(&stream, 2_345_678)).expect("first");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(7)
+            );
+            writer.push(&packet(&stream, 3_456_789)).expect("rotate");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(8)
+            );
             assert_eq!(writer.pending.len(), 1);
             assert_eq!(writer.pending[0].start_time_s, 7);
             writer.commit().expect("commit");
@@ -928,15 +947,27 @@ mod tests {
         let dir = tempfile::tempdir().expect("root");
         let camera = CameraId::new("door").expect("camera");
         let (archive, recording) = test_recording(dir.path(), camera.clone());
-        let stream = test_stream(5_000_000);
+        let stream = test_stream(5_123_456);
         let (relative_path, contents) = {
             let mut writer = recording.0.lock().expect("writer");
-            writer.push(&packet(&stream, 2_000_000)).expect("first");
-            writer.push(&packet(&stream, 3_000_000)).expect("rotate");
+            writer.push(&packet(&stream, 2_345_678)).expect("first");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(7)
+            );
+            writer.push(&packet(&stream, 3_456_789)).expect("rotate");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(8)
+            );
             writer.commit().expect("first commit");
             writer
-                .push(&packet(&stream, 4_000_000))
+                .push(&packet(&stream, 4_567_890))
                 .expect("second rotate");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(9)
+            );
             let row = writer.pending[0].clone();
             let path = archive.root.join(&row.relative_path);
             let contents = fs::read(&path).expect("published contents");
@@ -969,5 +1000,95 @@ mod tests {
             .expect("finish");
         let report = emergency_reap(&archive);
         assert!(report.emergency_deleted >= 1);
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn per_camera_publication_lock_does_not_stall_other_cameras() {
+        let dir = tempfile::tempdir().expect("root");
+        let config = StorageConfig {
+            directory: "recordings".into(),
+            queue_packets: 32,
+            segment_seconds: 1,
+        };
+        let archive =
+            Archive::open_with_policies(dir.path(), &config, 0, BTreeMap::new()).expect("archive");
+        let a = CameraId::new("a").expect("camera a");
+        let b = CameraId::new("b").expect("camera b");
+        let recording_a = Recording::recover(
+            archive.clone(),
+            a.clone(),
+            &RecordDefaults::default(),
+            &config,
+            None,
+        )
+        .expect("recording a");
+        let recording_b = Recording::recover(
+            archive.clone(),
+            b.clone(),
+            &RecordDefaults::default(),
+            &config,
+            None,
+        )
+        .expect("recording b");
+        let stream_a = test_stream(5_123_456);
+        let stream_b = test_stream(9_876_543);
+        let a_lock = archive.db.recording_lock(&a);
+        let a_guard = a_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (a_tx, a_rx) = std::sync::mpsc::channel();
+        let a_handle = std::thread::spawn({
+            let recording = recording_a.clone();
+            let packet = packet_for(&a, &stream_a, 2_345_678);
+            move || {
+                let mut writer = recording.0.lock().expect("writer a");
+                writer.push(&packet).expect("push a");
+                a_tx.send(()).expect("signal a");
+            }
+        });
+        let (b_tx, b_rx) = std::sync::mpsc::channel();
+        let b_handle = std::thread::spawn({
+            let recording = recording_b.clone();
+            let archive = archive.clone();
+            let b = b.clone();
+            move || {
+                let mut writer = recording.0.lock().expect("writer b");
+                writer
+                    .push(&packet_for(&b, &stream_b, 2_345_678))
+                    .expect("first b");
+                assert_eq!(
+                    writer.recorder.as_ref().expect("recorder").retention_head(),
+                    Some(12)
+                );
+                writer
+                    .push(&packet_for(&b, &stream_b, 3_456_789))
+                    .expect("rotate b");
+                writer.commit().expect("commit b");
+                let (report, result) = reap_segments_with_report(
+                    &archive.db,
+                    &archive.root,
+                    &b,
+                    &retention(&RecordDefaults::default()),
+                    0,
+                    0,
+                );
+                assert!(result.is_ok());
+                assert_eq!(report.emergency_deleted, 0);
+                assert_eq!(
+                    archive.db.list_segments_for_camera(&b).expect("rows").len(),
+                    1
+                );
+                b_tx.send(()).expect("signal b");
+            }
+        });
+        b_rx.recv_timeout(Duration::from_secs(2))
+            .expect("camera b continued while camera a was blocked");
+        assert!(a_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(a_guard);
+        a_rx.recv_timeout(Duration::from_secs(2))
+            .expect("camera a continued after its lock was released");
+        a_handle.join().expect("join a");
+        b_handle.join().expect("join b");
     }
 }
