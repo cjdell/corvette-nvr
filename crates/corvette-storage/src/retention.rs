@@ -840,6 +840,114 @@ mod tests {
     }
 
     #[test]
+    fn chain_info_uses_time_since_a_nonzero_head_and_excludes_late_continuations() {
+        let rows = vec![
+            segment(1, 10_000, "door/cv1_10000_10010_1_0.mp4"),
+            segment(2, 13_600, "door/cv1c_13600_13610_1_1.mp4"),
+            segment(3, 13_601, "door/cv1c_13601_13611_1_2.mp4"),
+        ];
+        let state = retention_state(rows);
+        assert_eq!(chain_info(&state, &state.segments[0]), (2, true));
+    }
+
+    #[test]
+    fn a_cursor_on_the_last_row_wraps_only_its_own_camera() {
+        let db = StorageDb::open_in_memory().expect("db");
+        let a = CameraId::new("a").expect("camera a");
+        let b = CameraId::new("b").expect("camera b");
+        let mut first = segment(1, 0, "a/cv1_0_10_1_0.mp4");
+        first.camera_id = a.clone();
+        let mut last = segment(2, 10, "a/cv1_10_20_1_1.mp4");
+        last.camera_id = a.clone();
+        let mut other = segment(3, 50, "b/cv1_50_60_1_2.mp4");
+        other.camera_id = b;
+        let rows = vec![first, last, other];
+        db.cleanup_cursors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(a, (10, 20, 2));
+        let ids = emergency_candidates(&db, &rows)
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2, 3]);
+    }
+
+    fn reap_rows(paths: &[(i64, String)], pinned: &[usize]) -> (Vec<bool>, usize) {
+        let root = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        fs::create_dir_all(root.path().join("door")).expect("camera dir");
+        let rows = paths
+            .iter()
+            .map(|(start, path)| crate::NewRecordingSegment {
+                camera_id: camera.clone(),
+                relative_path: path.clone(),
+                start_time_s: *start,
+                end_time_s: *start + 1,
+                motion_count: 0,
+                object_count: 0,
+                has_alert: false,
+                has_detection: false,
+                segment_size_bytes: 1,
+                protected: false,
+            })
+            .collect::<Vec<_>>();
+        for row in &rows {
+            fs::write(root.path().join(&row.relative_path), [1]).expect("segment");
+        }
+        let db = StorageDb::open_in_memory().expect("db");
+        db.insert_segments_batch(&rows).expect("insert");
+        let segments = db.list_segments_for_camera(&camera).expect("rows");
+        let state = CameraRetention {
+            pinned: pinned.iter().map(|&i| segments[i].id).collect(),
+            current: segments.iter().map(|row| row.id).collect(),
+            segments: segments.clone(),
+            generation: db.recording_generation(),
+        };
+        let mut states = BTreeMap::from([(camera.clone(), state)]);
+        let pressure = emergency_policy();
+        let policies = BTreeMap::from([(camera, pressure)]);
+        let mut report = ReapReport::default();
+        reap_emergency(EmergencyContext {
+            db: &db,
+            root: root.path(),
+            policies: &policies,
+            pressure: &pressure,
+            now: 0,
+            free: 0,
+            report: &mut report,
+            states: &mut states,
+            candidates: segments,
+        })
+        .expect("reap");
+        let kept = paths
+            .iter()
+            .map(|(_, path)| root.path().join(path).exists())
+            .collect();
+        (kept, report.emergency_deleted)
+    }
+
+    #[test]
+    fn emergency_reap_skips_a_pinned_continuation_without_a_head() {
+        let rows = [(0, "door/cv1c_0_1_1_0.mp4".to_owned())];
+        assert_eq!(reap_rows(&rows, &[0]), (vec![true], 0));
+    }
+
+    #[test]
+    fn a_chain_that_exceeds_the_remaining_budget_is_kept_whole() {
+        let mut rows = (0..100)
+            .map(|i| (i, format!("door/cv1_{i}_{}_1_{i}.mp4", i + 1)))
+            .collect::<Vec<_>>();
+        rows.extend((100..160).map(|i| {
+            let kind = if i == 100 { "cv1" } else { "cv1c" };
+            (i, format!("door/{kind}_{i}_{}_1_{i}.mp4", i + 1))
+        }));
+        let (kept, deleted) = reap_rows(&rows, &[]);
+        assert_eq!(deleted, 100);
+        assert!(kept[100..].iter().all(|kept| *kept));
+    }
+
+    #[test]
     fn global_free_space_is_read_after_the_retention_lock() -> Result<(), Box<dyn std::error::Error>>
     {
         let db = StorageDb::open_in_memory()?;
