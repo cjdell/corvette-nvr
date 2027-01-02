@@ -381,14 +381,15 @@ fn has_preceding_keyframe(segments: &[RecordingSegment], segment: &RecordingSegm
         .any(|row| row.start_time_s < segment.start_time_s && !continues(&row.relative_path))
 }
 
-fn reap_emergency(context: EmergencyContext<'_>) -> Result<(), StorageError> {
-    let all_candidates = context.candidates.clone();
+fn emergency_candidates(
+    db: &StorageDb,
+    all_candidates: &[RecordingSegment],
+) -> Vec<RecordingSegment> {
     let cameras = all_candidates
         .iter()
         .map(|segment| segment.camera_id.clone())
         .collect::<BTreeSet<_>>();
-    let mut cursors = context
-        .db
+    let mut cursors = db
         .cleanup_cursors
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -412,6 +413,11 @@ fn reap_emergency(context: EmergencyContext<'_>) -> Result<(), StorageError> {
         .cloned()
         .collect::<Vec<_>>();
     drop(cursors);
+    candidates
+}
+
+fn reap_emergency(context: EmergencyContext<'_>) -> Result<(), StorageError> {
+    let candidates = emergency_candidates(context.db, &context.candidates);
     let mut heads = BTreeMap::<CameraId, ChainHead>::new();
     let mut work = 0;
     let mut last_keys = BTreeMap::<CameraId, (i64, i64, i64)>::new();
