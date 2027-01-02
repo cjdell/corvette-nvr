@@ -348,6 +348,42 @@ mod tests {
 
     // @REQ-REC-002
     #[test]
+    fn retention_head_uses_nontrivial_absolute_timestamps() {
+        let mut recorder = SegmentRecorder::new(RecorderConfig {
+            camera_id: CameraId::new("door").expect("camera"),
+            recordings_root: tempfile::tempdir().expect("root").path().to_path_buf(),
+            segment_duration_us: 1_000_000,
+            codec: MediaCodec::H264,
+            dimensions: VideoDimensions::new(32, 32).expect("dimensions"),
+            timescale: 90_000,
+            extradata: vec![1, 66, 0, 10].into(),
+        })
+        .expect("recorder");
+        recorder.video = Some(Arc::new(video(5_123_456)));
+        recorder.start_us = 2_345_678;
+        recorder.samples.push(FragmentSample {
+            duration: 1,
+            is_keyframe: true,
+            payload: Bytes::from(vec![1]),
+        });
+        assert_eq!(recorder.retention_head(), Some(7));
+        recorder.published = Some(NewRecordingSegment {
+            camera_id: CameraId::new("door").expect("camera"),
+            relative_path: "door/cv1_11_12_1_0.mp4".into(),
+            start_time_s: 11,
+            end_time_s: 12,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1,
+            protected: false,
+        });
+        assert_eq!(recorder.retention_head(), Some(11));
+    }
+
+    // @REQ-REC-002
+    #[test]
     fn absolute_span_stops_at_the_last_sample() {
         let video = video(1_000_000);
         assert_eq!(
