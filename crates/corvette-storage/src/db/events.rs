@@ -88,6 +88,9 @@ impl StorageDb {
                 |row| row.get(0),
             )
             .optional()?;
+        if id.is_some() {
+            self.bump_recording_generation();
+        }
         Ok(id)
     }
 
@@ -119,6 +122,9 @@ impl StorageDb {
                AND start_time<=?3 AND end_time>?3",
             params![id, scope(cameras)?, now],
         )?;
+        if changed == 1 {
+            self.bump_recording_generation();
+        }
         Ok(changed == 1)
     }
 

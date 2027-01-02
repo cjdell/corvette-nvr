@@ -164,6 +164,15 @@ impl StorageDb {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             })
             .collect::<Vec<_>>();
+        self.commit_recordings_locked(root, segments)
+    }
+
+    #[doc(hidden)]
+    pub fn commit_recordings_locked(
+        &self,
+        root: &Path,
+        segments: &[NewRecordingSegment],
+    ) -> Result<usize, StorageError> {
         for seg in segments {
             let dir = camera_dir(root, &seg.camera_id)?;
             let path = confine_relative_path(root, Path::new(&seg.relative_path))?;
@@ -199,6 +208,15 @@ impl StorageDb {
         let _camera = camera_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.recover_recordings_locked(root, camera)
+    }
+
+    #[doc(hidden)]
+    pub fn recover_recordings_locked(
+        &self,
+        root: &Path,
+        camera: &CameraId,
+    ) -> Result<usize, StorageError> {
         let dir = camera_dir(root, camera)?;
         fs::create_dir_all(&dir)?;
         let mut entries = fs::read_dir(dir)?;

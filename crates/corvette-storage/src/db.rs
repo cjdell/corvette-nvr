@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 pub mod events;
 mod playback;
 pub use playback::Listed;
@@ -74,6 +74,7 @@ pub struct StorageDb {
     pub(crate) cleanup: Mutex<()>,
     recording_locks: Mutex<BTreeMap<CameraId, Arc<Mutex<()>>>>,
     recording_pins: Mutex<BTreeMap<CameraId, BTreeSet<i64>>>,
+    recording_generation: Mutex<u64>,
 }
 
 impl StorageDb {
@@ -119,11 +120,19 @@ impl StorageDb {
             cleanup: Mutex::new(()),
             recording_locks: Mutex::new(BTreeMap::new()),
             recording_pins: Mutex::new(BTreeMap::new()),
+            recording_generation: Mutex::new(0),
         })
     }
 
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Serializes global cleanup pressure decisions.
+    pub fn cleanup_lock(&self) -> MutexGuard<'_, ()> {
+        self.cleanup
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -144,6 +153,7 @@ impl StorageDb {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(camera.clone(), heads);
+        self.bump_recording_generation();
     }
 
     /// Releases pins after the corresponding index commit succeeds.
@@ -152,6 +162,23 @@ impl StorageDb {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(camera);
+        self.bump_recording_generation();
+    }
+
+    /// Marks recording, event, or index state as changed for cached reapers.
+    pub fn bump_recording_generation(&self) {
+        let mut generation = self
+            .recording_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+    }
+
+    pub fn recording_generation(&self) -> u64 {
+        *self
+            .recording_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn recording_pins(&self, camera: &CameraId) -> BTreeSet<i64> {
@@ -218,6 +245,7 @@ impl StorageDb {
             }
         }
         tx.commit()?;
+        self.bump_recording_generation();
         Ok(inserted)
     }
 
@@ -237,6 +265,7 @@ impl StorageDb {
                 row.camera_id.as_str(),
                 row.relative_path
             ])?;
+        self.bump_recording_generation();
         Ok(())
     }
 
@@ -351,6 +380,7 @@ impl StorageDb {
             }
         }
         tx.commit()?;
+        self.bump_recording_generation();
         Ok(deleted)
     }
 }

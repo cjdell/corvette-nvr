@@ -184,23 +184,31 @@ struct Writer {
 impl Writer {
     fn reap(&mut self) -> Result<(), StorageError> {
         let root = &self.archive.root;
-        let now = unix_now();
         let (report, result) = reap_all_segments_with_report(
             &self.archive.db,
             root,
             &self.archive.policies,
             &self.policy,
-            now,
+            unix_now(),
             || available(root),
         );
+        self.finish_reap(report, result)
+    }
+
+    fn finish_reap(
+        &mut self,
+        report: ReapReport,
+        result: Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         self.emergency_warning.emit(&report, Instant::now());
         result?;
         // Never let an image that cannot be removed fail a recording retry.
-        if let Err(error) = self
-            .archive
-            .db
-            .reap_snapshots(root, &self.camera, &self.policy, now)
-        {
+        if let Err(error) = self.archive.db.reap_snapshots(
+            &self.archive.root,
+            &self.camera,
+            &self.policy,
+            unix_now(),
+        ) {
             tracing::warn!(camera = %self.camera, %error, "snapshot expiry failed");
         }
         Ok(())
@@ -293,9 +301,12 @@ impl Writer {
     }
 
     fn commit(&mut self) -> Result<(), StorageError> {
-        self.archive
-            .db
-            .commit_recordings(&self.archive.root, &self.pending)?;
+        let db = Arc::clone(&self.archive.db);
+        let camera_lock = db.recording_lock(&self.camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.commit_recordings_locked(&self.archive.root, &self.pending)?;
         self.pending.clear();
         self.sync_pin();
         if let Some(activity) = &mut self.activity {
@@ -347,7 +358,13 @@ impl Recording {
         config: &StorageConfig,
         activity: Option<Activity>,
     ) -> Result<Self, StorageError> {
-        archive.db.recover_recordings(&archive.root, &camera)?;
+        let camera_lock = archive.db.recording_lock(&camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        archive
+            .db
+            .recover_recordings_locked(&archive.root, &camera)?;
         let mut writer = Writer {
             activity,
             archive,
@@ -416,7 +433,28 @@ impl Recording {
     }
 
     pub(crate) async fn reap(&self) -> Result<(), RuntimeError> {
-        self.disk(|writer| writer.reap()).await
+        let (archive, policy) = {
+            let writer = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (writer.archive.clone(), writer.policy)
+        };
+        let root = archive.root.clone();
+        let (report, result) = tokio::task::spawn_blocking(move || {
+            reap_all_segments_with_report(
+                &archive.db,
+                &root,
+                &archive.policies,
+                &policy,
+                unix_now(),
+                || available(&root),
+            )
+        })
+        .await
+        .map_err(|_| RuntimeError::WorkerFailed("recording retention task failed".into()))?;
+        self.disk(move |writer| writer.finish_reap(report, result))
+            .await
     }
 
     pub(crate) async fn finish(&self) -> Result<(), RuntimeError> {
@@ -1090,5 +1128,43 @@ mod tests {
             .expect("camera a continued after its lock was released");
         a_handle.join().expect("join a");
         b_handle.join().expect("join b");
+    }
+
+    // @REQ-REC-002
+    #[tokio::test]
+    async fn timer_reap_leaves_writer_available() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera);
+        let stream = test_stream(5_123_456);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cleanup_archive = archive.clone();
+        let cleanup_thread = std::thread::spawn(move || {
+            let _cleanup = cleanup_archive.db.cleanup_lock();
+            acquired_tx.send(()).expect("cleanup acquired");
+            release_rx.recv().expect("cleanup release");
+        });
+        acquired_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cleanup acquisition");
+        let reap_recording = recording.clone();
+        let reap = tokio::spawn(async move { reap_recording.reap().await });
+        tokio::task::yield_now().await;
+        let write_recording = recording.clone();
+        let packet = packet(&stream, 2_345_678);
+        let write = tokio::spawn(async move { write_recording.write(vec![packet]).await });
+        let write_result = tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .expect("write timeout")
+            .expect("write join");
+        assert!(write_result.is_ok());
+        release_tx.send(()).expect("release cleanup");
+        cleanup_thread.join().expect("join cleanup");
+        let reap_result = tokio::time::timeout(Duration::from_secs(2), reap)
+            .await
+            .expect("reap timeout")
+            .expect("reap join");
+        assert!(reap_result.is_ok());
     }
 }
