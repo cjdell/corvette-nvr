@@ -378,39 +378,48 @@ fn has_preceding_keyframe(segments: &[RecordingSegment], segment: &RecordingSegm
     segments
         .iter()
         .rev()
-        .find(|row| row.start_time_s < segment.start_time_s && !continues(&row.relative_path))
-        .is_some_and(|row| segment.start_time_s - row.start_time_s <= LONGEST_CHAIN_S)
+        .any(|row| row.start_time_s < segment.start_time_s && !continues(&row.relative_path))
 }
 
 fn reap_emergency(context: EmergencyContext<'_>) -> Result<(), StorageError> {
-    let current_generation = context.db.recording_generation();
-    let after = {
-        let mut cursor = context
-            .db
-            .cleanup_cursor
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cursor
-            .as_ref()
-            .is_some_and(|(_, stored)| *stored != current_generation)
-        {
-            *cursor = None;
+    let all_candidates = context.candidates.clone();
+    let cameras = all_candidates
+        .iter()
+        .map(|segment| segment.camera_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut cursors = context
+        .db
+        .cleanup_cursors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for camera in &cameras {
+        let cursor = cursors.get(camera).copied();
+        let has_after = all_candidates.iter().any(|segment| {
+            &segment.camera_id == camera && cursor.is_none_or(|key| candidate_key(segment) > key)
+        });
+        if !has_after {
+            cursors.remove(camera);
         }
-        cursor.as_ref().map(|(key, _)| *key)
-    };
-    let candidates = context
-        .candidates
-        .into_iter()
-        .filter(|segment| after.is_none_or(|key| candidate_key(segment) > key))
+    }
+    let candidates = all_candidates
+        .iter()
+        .filter(|segment| {
+            cursors
+                .get(&segment.camera_id)
+                .copied()
+                .is_none_or(|key| candidate_key(segment) > key)
+        })
+        .cloned()
         .collect::<Vec<_>>();
+    drop(cursors);
     let mut heads = BTreeMap::<CameraId, ChainHead>::new();
     let mut work = 0;
-    let mut last_key = None;
+    let mut last_keys = BTreeMap::<CameraId, (i64, i64, i64)>::new();
     for (index, candidate) in candidates.into_iter().enumerate() {
         if index >= MAX_EMERGENCY_SCAN_PER_PASS || work >= MAX_EMERGENCY_DELETIONS_PER_PASS {
             break;
         }
-        last_key = Some(candidate_key(&candidate));
+        last_keys.insert(candidate.camera_id.clone(), candidate_key(&candidate));
         let camera_lock = context.db.recording_lock(&candidate.camera_id);
         let _camera = camera_lock
             .lock()
@@ -499,12 +508,14 @@ fn reap_emergency(context: EmergencyContext<'_>) -> Result<(), StorageError> {
         state.current.remove(&segment.id);
         state.generation = context.db.recording_generation();
     }
-    let mut cursor = context
+    let mut cursors = context
         .db
-        .cleanup_cursor
+        .cleanup_cursors
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *cursor = last_key.map(|key| (key, context.db.recording_generation()));
+    for (camera, key) in last_keys {
+        cursors.insert(camera, key);
+    }
     Ok(())
 }
 

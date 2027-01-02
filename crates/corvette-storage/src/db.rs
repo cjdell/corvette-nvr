@@ -66,7 +66,7 @@ pub struct RecordingSegment {
     pub protected: bool,
 }
 
-pub(crate) type CleanupCursor = ((i64, i64, i64), u64);
+pub(crate) type CleanupCursor = (i64, i64, i64);
 
 /// Thread-safe SQLite WAL metadata store (`synchronous = NORMAL`).
 pub struct StorageDb {
@@ -74,7 +74,7 @@ pub struct StorageDb {
     // Serialize event creation with retention snapshots and recording index commits.
     pub(crate) retention: RwLock<()>,
     pub(crate) cleanup: Mutex<()>,
-    pub(crate) cleanup_cursor: Mutex<Option<CleanupCursor>>,
+    pub(crate) cleanup_cursors: Mutex<BTreeMap<CameraId, CleanupCursor>>,
     recording_locks: Mutex<BTreeMap<CameraId, Arc<Mutex<()>>>>,
     recording_pins: Mutex<BTreeMap<CameraId, BTreeSet<i64>>>,
     recording_generation: Mutex<u64>,
@@ -121,7 +121,7 @@ impl StorageDb {
             conn: Mutex::new(conn),
             retention: RwLock::new(()),
             cleanup: Mutex::new(()),
-            cleanup_cursor: Mutex::new(None),
+            cleanup_cursors: Mutex::new(BTreeMap::new()),
             recording_locks: Mutex::new(BTreeMap::new()),
             recording_pins: Mutex::new(BTreeMap::new()),
             recording_generation: Mutex::new(0),

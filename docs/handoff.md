@@ -101,9 +101,11 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   the retention lock covers short metadata transactions, not segment I/O. A separate
   cleanup mutex serializes pressure decisions and refreshes free space after waits.
   Retention state is cached with generation checks. Each emergency pass examines
-  at most 4096 candidates and deletes at most 128 files. A resumable cursor lets
-  later passes pass an oversized chain without splitting it; later eligible
-  footage can still be reclaimed. Timer cleanup runs outside the writer mutex.
+  at most 4096 candidates and deletes at most 128 files. Per-camera cursors wrap
+  when no later eligible rows remain, so unrelated camera updates do not reset
+  progress and newer eligible rows are reconsidered. Oversized chains stay intact;
+  later eligible footage can still be reclaimed. Timer cleanup runs outside the
+  writer mutex.
   Writer, two-camera, large-index, chain-boundary, active-chain, pending-chain
   and failed-commit regressions passed.
   Full exact-head mutation and maintainer review remain pending. No live footage
