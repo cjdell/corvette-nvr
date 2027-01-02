@@ -1,7 +1,8 @@
 //! Batched SQLite WAL recording segment metadata store.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 pub mod events;
 mod playback;
 pub use playback::Listed;
@@ -65,11 +66,18 @@ pub struct RecordingSegment {
     pub protected: bool,
 }
 
+pub(crate) type CleanupCursor = (i64, i64, i64);
+
 /// Thread-safe SQLite WAL metadata store (`synchronous = NORMAL`).
 pub struct StorageDb {
     conn: Mutex<Connection>,
-    // Serialize event creation with retention snapshots through unlink, not recorder writes.
+    // Serialize event creation with retention snapshots and recording index commits.
     pub(crate) retention: RwLock<()>,
+    pub(crate) cleanup: Mutex<()>,
+    pub(crate) cleanup_cursors: Mutex<BTreeMap<CameraId, CleanupCursor>>,
+    recording_locks: Mutex<BTreeMap<CameraId, Arc<Mutex<()>>>>,
+    recording_pins: Mutex<BTreeMap<CameraId, BTreeSet<i64>>>,
+    recording_generation: Mutex<u64>,
 }
 
 impl StorageDb {
@@ -112,6 +120,11 @@ impl StorageDb {
         Ok(Self {
             conn: Mutex::new(conn),
             retention: RwLock::new(()),
+            cleanup: Mutex::new(()),
+            cleanup_cursors: Mutex::new(BTreeMap::new()),
+            recording_locks: Mutex::new(BTreeMap::new()),
+            recording_pins: Mutex::new(BTreeMap::new()),
+            recording_generation: Mutex::new(0),
         })
     }
 
@@ -119,6 +132,66 @@ impl StorageDb {
         self.conn
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Serializes global cleanup pressure decisions.
+    pub fn cleanup_lock(&self) -> MutexGuard<'_, ()> {
+        self.cleanup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Returns the per-camera lock shared by recording and retention operations.
+    pub fn recording_lock(&self, camera: &CameraId) -> Arc<Mutex<()>> {
+        self.recording_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(camera.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Pins the head timestamps of active or published-but-unindexed chains.
+    pub fn set_recording_pins(&self, camera: &CameraId, heads: BTreeSet<i64>) {
+        self.recording_pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(camera.clone(), heads);
+        self.bump_recording_generation();
+    }
+
+    /// Releases pins after the corresponding index commit succeeds.
+    pub fn clear_recording_pins(&self, camera: &CameraId) {
+        self.recording_pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(camera);
+        self.bump_recording_generation();
+    }
+
+    /// Marks recording, event, or index state as changed for cached reapers.
+    pub fn bump_recording_generation(&self) {
+        let mut generation = self
+            .recording_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+    }
+
+    pub fn recording_generation(&self) -> u64 {
+        *self
+            .recording_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn recording_pins(&self, camera: &CameraId) -> BTreeSet<i64> {
+        self.recording_pins
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(camera)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Returns the active SQLite `journal_mode` (`"wal"` for file-backed DBs).
@@ -176,6 +249,7 @@ impl StorageDb {
             }
         }
         tx.commit()?;
+        self.bump_recording_generation();
         Ok(inserted)
     }
 
@@ -195,6 +269,7 @@ impl StorageDb {
                 row.camera_id.as_str(),
                 row.relative_path
             ])?;
+        self.bump_recording_generation();
         Ok(())
     }
 
@@ -274,6 +349,26 @@ impl StorageDb {
         Ok(out)
     }
 
+    /// Lists every segment in global recording order.
+    pub fn list_segments(&self) -> Result<Vec<RecordingSegment>, StorageError> {
+        let camera_ids = {
+            let conn = self.connection();
+            let mut stmt = conn.prepare_cached(
+                "SELECT DISTINCT camera_id FROM recording_segments ORDER BY camera_id",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut segments = Vec::new();
+        for raw in camera_ids {
+            let camera = CameraId::new(&raw)
+                .map_err(|error| StorageError::InvalidConfig(error.to_string()))?;
+            segments.extend(self.list_segments_for_camera(&camera)?);
+        }
+        segments.sort_by_key(|segment| (segment.start_time_s, segment.end_time_s, segment.id));
+        Ok(segments)
+    }
+
     /// Deletes segment rows matching `ids` in a single transaction.
     pub fn delete_segments_by_ids(&self, ids: &[i64]) -> Result<usize, StorageError> {
         if ids.is_empty() {
@@ -289,6 +384,7 @@ impl StorageDb {
             }
         }
         tx.commit()?;
+        self.bump_recording_generation();
         Ok(deleted)
     }
 }

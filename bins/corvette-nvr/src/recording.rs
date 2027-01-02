@@ -3,6 +3,7 @@ mod activity;
 mod gallery;
 pub(crate) use activity::{Activity, Observation, Reporter};
 pub(crate) use gallery::{Capture, Gallery, Image, Improvement, Snapshots};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use corvette_runtime::{FlushHook, RuntimeError, supervisor::BoxFuture};
 use corvette_security::confine_relative_path;
 use corvette_storage::{
     NewRecordingSegment, ReapReport, RecorderConfig, RetentionConfig, SegmentRecorder, StorageDb,
-    StorageError, reap_segments_with_report,
+    StorageError, reap_all_segments_with_report,
 };
 
 const LOW_DISK_BYTES: u64 = 268_435_456;
@@ -25,6 +26,7 @@ pub(crate) struct Archive {
     pub(crate) root: PathBuf,
     pub(crate) db: Arc<StorageDb>,
     pub(crate) gallery: Gallery,
+    pub(crate) policies: BTreeMap<CameraId, RetentionConfig>,
     // Recovery may remove partial files. Exclude a second writer until the last I/O completes.
     _lock: File,
 }
@@ -38,10 +40,20 @@ fn child(root: &Path, name: &Path) -> Result<PathBuf, StorageError> {
 }
 
 impl Archive {
+    #[cfg(test)]
     pub(crate) fn open(
         base: &Path,
         cfg: &StorageConfig,
         snapshot_bytes: usize,
+    ) -> Result<Arc<Self>, StorageError> {
+        Self::open_with_policies(base, cfg, snapshot_bytes, BTreeMap::new())
+    }
+
+    pub(crate) fn open_with_policies(
+        base: &Path,
+        cfg: &StorageConfig,
+        snapshot_bytes: usize,
+        policies: BTreeMap<CameraId, RetentionConfig>,
     ) -> Result<Arc<Self>, StorageError> {
         let root = child(base, &cfg.directory)?;
         fs::create_dir_all(&root)?;
@@ -64,6 +76,7 @@ impl Archive {
             root,
             db: Arc::new(db),
             gallery: Gallery::new(snapshot_bytes),
+            policies,
             _lock: lock,
         }))
     }
@@ -76,7 +89,7 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
-fn retention(policy: &RecordDefaults) -> RetentionConfig {
+pub(crate) fn retention(policy: &RecordDefaults) -> RetentionConfig {
     RetentionConfig {
         continuous_days: policy.continuous_days,
         motion_days: policy.motion_days,
@@ -171,23 +184,31 @@ struct Writer {
 impl Writer {
     fn reap(&mut self) -> Result<(), StorageError> {
         let root = &self.archive.root;
-        let now = unix_now();
-        let (report, result) = reap_segments_with_report(
+        let (report, result) = reap_all_segments_with_report(
             &self.archive.db,
             root,
-            &self.camera,
+            &self.archive.policies,
             &self.policy,
-            now,
-            available(root)?,
+            unix_now(),
+            || available(root),
         );
+        self.finish_reap(report, result)
+    }
+
+    fn finish_reap(
+        &mut self,
+        report: ReapReport,
+        result: Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         self.emergency_warning.emit(&report, Instant::now());
         result?;
         // Never let an image that cannot be removed fail a recording retry.
-        if let Err(error) = self
-            .archive
-            .db
-            .reap_snapshots(root, &self.camera, &self.policy, now)
-        {
+        if let Err(error) = self.archive.db.reap_snapshots(
+            &self.archive.root,
+            &self.camera,
+            &self.policy,
+            unix_now(),
+        ) {
             tracing::warn!(camera = %self.camera, %error, "snapshot expiry failed");
         }
         Ok(())
@@ -215,13 +236,35 @@ impl Writer {
                 })?)
             }
         };
-        Self::capture(
+        let db = Arc::clone(&self.archive.db);
+        let camera_lock = db.recording_lock(&self.camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = Self::capture(
             &mut self.activity,
             &mut self.pending,
             recorder,
             Some(packet),
             |recorder| recorder.push_packet(packet),
-        )
+        );
+        self.sync_pin();
+        result
+    }
+
+    fn sync_pin(&mut self) {
+        let mut heads = BTreeSet::new();
+        if let Some(recorder) = &self.recorder
+            && let Some(head) = recorder.retention_head()
+        {
+            heads.insert(head);
+        }
+        heads.extend(self.pending.iter().map(|row| row.start_time_s));
+        if heads.is_empty() {
+            self.archive.db.clear_recording_pins(&self.camera);
+        } else {
+            self.archive.db.set_recording_pins(&self.camera, heads);
+        }
     }
 
     // Rotation (including a change of stream parameters) can replace the open
@@ -258,10 +301,14 @@ impl Writer {
     }
 
     fn commit(&mut self) -> Result<(), StorageError> {
-        self.archive
-            .db
-            .commit_recordings(&self.archive.root, &self.pending)?;
+        let db = Arc::clone(&self.archive.db);
+        let camera_lock = db.recording_lock(&self.camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        db.commit_recordings_locked(&self.archive.root, &self.pending)?;
         self.pending.clear();
+        self.sync_pin();
         if let Some(activity) = &mut self.activity {
             activity.persist(&self.archive.db)?;
         }
@@ -269,14 +316,25 @@ impl Writer {
     }
 
     fn finish(&mut self) -> Result<(), StorageError> {
-        if let Some(recorder) = &mut self.recorder {
-            Self::capture(
-                &mut self.activity,
-                &mut self.pending,
-                recorder,
-                None,
-                SegmentRecorder::flush,
-            )?;
+        if self.recorder.is_some() {
+            let db = Arc::clone(&self.archive.db);
+            let camera_lock = db.recording_lock(&self.camera);
+            let _camera = camera_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let result = if let Some(recorder) = &mut self.recorder {
+                Self::capture(
+                    &mut self.activity,
+                    &mut self.pending,
+                    recorder,
+                    None,
+                    SegmentRecorder::flush,
+                )
+            } else {
+                Ok(())
+            };
+            self.sync_pin();
+            result?;
             self.recorder = None;
         }
         self.commit()?;
@@ -300,8 +358,14 @@ impl Recording {
         config: &StorageConfig,
         activity: Option<Activity>,
     ) -> Result<Self, StorageError> {
-        archive.db.recover_recordings(&archive.root, &camera)?;
-        let writer = Writer {
+        let camera_lock = archive.db.recording_lock(&camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        archive
+            .db
+            .recover_recordings_locked(&archive.root, &camera)?;
+        let mut writer = Writer {
             activity,
             archive,
             camera,
@@ -311,6 +375,7 @@ impl Recording {
             pending: Vec::new(),
             emergency_warning: EmergencyWarning::default(),
         };
+        writer.sync_pin();
         Ok(Self(Arc::new(Mutex::new(writer))))
     }
 
@@ -368,7 +433,28 @@ impl Recording {
     }
 
     pub(crate) async fn reap(&self) -> Result<(), RuntimeError> {
-        self.disk(|writer| writer.reap()).await
+        let (archive, policy) = {
+            let writer = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (writer.archive.clone(), writer.policy)
+        };
+        let root = archive.root.clone();
+        let (report, result) = tokio::task::spawn_blocking(move || {
+            reap_all_segments_with_report(
+                &archive.db,
+                &root,
+                &archive.policies,
+                &policy,
+                unix_now(),
+                || available(&root),
+            )
+        })
+        .await
+        .map_err(|_| RuntimeError::WorkerFailed("recording retention task failed".into()))?;
+        self.disk(move |writer| writer.finish_reap(report, result))
+            .await
     }
 
     pub(crate) async fn finish(&self) -> Result<(), RuntimeError> {
@@ -402,11 +488,12 @@ mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
     use corvette_media::{MediaCodec, StreamDescriptor, VideoDimensions, VideoStream};
+    use corvette_storage::reap_segments_with_report;
     use corvette_storage::recorder::SampleSpan;
 
-    fn packet(video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
+    fn packet_for(camera: &CameraId, video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
         Arc::new(EncodedPacket {
-            camera_id: CameraId::new("door").expect("camera"),
+            camera_id: camera.clone(),
             role: corvette_domain::StreamRole::Record,
             codec: MediaCodec::H264,
             video: Some(video.clone()),
@@ -415,6 +502,58 @@ mod tests {
             is_keyframe: true,
             payload: vec![1].into(),
         })
+    }
+
+    fn packet(video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
+        packet_for(&CameraId::new("door").expect("camera"), video, pts_us)
+    }
+
+    fn test_stream(start_unix_us: i64) -> Arc<VideoStream> {
+        Arc::new(VideoStream {
+            parameters: None,
+            start_unix_us,
+            descriptor: StreamDescriptor {
+                codec: MediaCodec::H264,
+                dimensions: Some(VideoDimensions::new(32, 32).expect("dimensions")),
+                clock_rate: 90_000,
+                extradata: vec![1, 66, 0, 10].into(),
+            },
+        })
+    }
+
+    fn test_recording(dir: &Path, camera: CameraId) -> (Arc<Archive>, Recording) {
+        let config = StorageConfig {
+            directory: "recordings".into(),
+            queue_packets: 32,
+            segment_seconds: 1,
+        };
+        let archive =
+            Archive::open_with_policies(dir, &config, 0, BTreeMap::new()).expect("archive");
+        let recording = Recording::recover(
+            archive.clone(),
+            camera,
+            &RecordDefaults::default(),
+            &config,
+            None,
+        )
+        .expect("recording");
+        (archive, recording)
+    }
+
+    fn emergency_reap(archive: &Archive) -> ReapReport {
+        let mut pressure = retention(&RecordDefaults::default());
+        pressure.emergency_free_min_bytes = 1;
+        pressure.emergency_high_water_bytes = u64::MAX;
+        let (report, result) = reap_all_segments_with_report(
+            &archive.db,
+            &archive.root,
+            &BTreeMap::new(),
+            &pressure,
+            0,
+            || Ok(0),
+        );
+        assert!(result.is_ok());
+        report
     }
 
     // @REQ-REC-002
@@ -788,5 +927,275 @@ mod tests {
             assert_eq!(push(packet(&second, 1_000_000)), 2);
             assert_eq!(pending[1].motion_count, 1, "independent={independent}");
         }
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn writer_pins_active_and_pending_chains_until_finish() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera.clone());
+        let stream = test_stream(5_123_456);
+        {
+            let mut writer = recording.0.lock().expect("writer");
+            writer.push(&packet(&stream, 2_345_678)).expect("first");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(7)
+            );
+            writer.push(&packet(&stream, 3_456_789)).expect("rotate");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(8)
+            );
+            assert_eq!(writer.pending.len(), 1);
+            assert_eq!(writer.pending[0].start_time_s, 7);
+            writer.commit().expect("commit");
+        }
+        let report = emergency_reap(&archive);
+        assert_eq!(report.emergency_deleted, 0);
+        assert_eq!(
+            archive
+                .db
+                .list_segments_for_camera(&CameraId::new("door").expect("camera"))
+                .expect("rows")
+                .len(),
+            1
+        );
+        recording
+            .0
+            .lock()
+            .expect("writer")
+            .finish()
+            .expect("finish");
+        let report = emergency_reap(&archive);
+        assert!(report.emergency_deleted >= 1);
+        assert!(
+            archive
+                .db
+                .list_segments_for_camera(&CameraId::new("door").expect("camera"))
+                .expect("rows")
+                .is_empty()
+        );
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn writer_keeps_pins_after_a_failed_index_commit() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera.clone());
+        let stream = test_stream(5_123_456);
+        let (relative_path, contents) = {
+            let mut writer = recording.0.lock().expect("writer");
+            writer.push(&packet(&stream, 2_345_678)).expect("first");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(7)
+            );
+            writer.push(&packet(&stream, 3_456_789)).expect("rotate");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(8)
+            );
+            writer.commit().expect("first commit");
+            writer
+                .push(&packet(&stream, 4_567_890))
+                .expect("second rotate");
+            assert_eq!(
+                writer.recorder.as_ref().expect("recorder").retention_head(),
+                Some(9)
+            );
+            let row = writer.pending[0].clone();
+            let path = archive.root.join(&row.relative_path);
+            let contents = fs::read(&path).expect("published contents");
+            fs::remove_file(path).expect("remove published file");
+            assert!(writer.commit().is_err());
+            (row.relative_path, contents)
+        };
+        let report = emergency_reap(&archive);
+        assert_eq!(report.emergency_deleted, 0);
+        assert_eq!(
+            archive
+                .db
+                .list_segments_for_camera(&camera)
+                .expect("rows")
+                .len(),
+            1
+        );
+        fs::write(archive.root.join(relative_path), contents).expect("restore");
+        recording
+            .0
+            .lock()
+            .expect("writer")
+            .commit()
+            .expect("commit");
+        recording
+            .0
+            .lock()
+            .expect("writer")
+            .finish()
+            .expect("finish");
+        let report = emergency_reap(&archive);
+        assert!(report.emergency_deleted >= 1);
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn per_camera_publication_lock_does_not_stall_other_cameras() {
+        let dir = tempfile::tempdir().expect("root");
+        let config = StorageConfig {
+            directory: "recordings".into(),
+            queue_packets: 32,
+            segment_seconds: 1,
+        };
+        let archive =
+            Archive::open_with_policies(dir.path(), &config, 0, BTreeMap::new()).expect("archive");
+        let a = CameraId::new("a").expect("camera a");
+        let b = CameraId::new("b").expect("camera b");
+        let recording_a = Recording::recover(
+            archive.clone(),
+            a.clone(),
+            &RecordDefaults::default(),
+            &config,
+            None,
+        )
+        .expect("recording a");
+        let recording_b = Recording::recover(
+            archive.clone(),
+            b.clone(),
+            &RecordDefaults::default(),
+            &config,
+            None,
+        )
+        .expect("recording b");
+        let stream_a = test_stream(5_123_456);
+        let stream_b = test_stream(9_876_543);
+        let a_lock = archive.db.recording_lock(&a);
+        let a_guard = a_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (a_tx, a_rx) = std::sync::mpsc::channel();
+        let a_handle = std::thread::spawn({
+            let recording = recording_a.clone();
+            let packet = packet_for(&a, &stream_a, 2_345_678);
+            move || {
+                let mut writer = recording.0.lock().expect("writer a");
+                writer.push(&packet).expect("push a");
+                a_tx.send(()).expect("signal a");
+            }
+        });
+        let (b_tx, b_rx) = std::sync::mpsc::channel();
+        let b_handle = std::thread::spawn({
+            let recording = recording_b.clone();
+            let archive = archive.clone();
+            let b = b.clone();
+            move || {
+                let mut writer = recording.0.lock().expect("writer b");
+                writer
+                    .push(&packet_for(&b, &stream_b, 2_345_678))
+                    .expect("first b");
+                assert_eq!(
+                    writer.recorder.as_ref().expect("recorder").retention_head(),
+                    Some(12)
+                );
+                writer
+                    .push(&packet_for(&b, &stream_b, 3_456_789))
+                    .expect("rotate b");
+                writer.commit().expect("commit b");
+                let (report, result) = reap_segments_with_report(
+                    &archive.db,
+                    &archive.root,
+                    &b,
+                    &retention(&RecordDefaults::default()),
+                    0,
+                    0,
+                );
+                assert!(result.is_ok());
+                assert_eq!(report.emergency_deleted, 0);
+                assert_eq!(
+                    archive.db.list_segments_for_camera(&b).expect("rows").len(),
+                    1
+                );
+                b_tx.send(()).expect("signal b");
+            }
+        });
+        b_rx.recv_timeout(Duration::from_secs(2))
+            .expect("camera b continued while camera a was blocked");
+        assert!(a_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(a_guard);
+        a_rx.recv_timeout(Duration::from_secs(2))
+            .expect("camera a continued after its lock was released");
+        a_handle.join().expect("join a");
+        b_handle.join().expect("join b");
+    }
+
+    // @REQ-REC-002
+    #[test]
+    fn writer_reap_recovers_snapshot_cleanup() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera.clone());
+        let object = CameraId::new("person").expect("object");
+        let mut best =
+            corvette_storage::snapshot::BestSnapshot::new(camera.clone(), object.clone(), 100)
+                .expect("snapshot");
+        let info = corvette_storage::snapshot::FrameInfo {
+            time_us: 0,
+            score: 0.75,
+            bbox: corvette_domain::BoundingBox::new(0.1, 0.2, 0.7, 0.9).expect("box"),
+        };
+        best.consider(info, (1, 1), [1, 2, 3].into())
+            .expect("frame");
+        archive
+            .db
+            .publish_snapshot(&archive.root, &best)
+            .expect("publish");
+        recording.0.lock().expect("writer").reap().expect("reap");
+        assert!(
+            archive
+                .db
+                .snapshot(&camera, &object)
+                .expect("snapshot")
+                .is_none()
+        );
+    }
+
+    // @REQ-REC-002
+    #[tokio::test]
+    async fn timer_reap_leaves_writer_available() {
+        let dir = tempfile::tempdir().expect("root");
+        let camera = CameraId::new("door").expect("camera");
+        let (archive, recording) = test_recording(dir.path(), camera);
+        let stream = test_stream(5_123_456);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cleanup_archive = archive.clone();
+        let cleanup_thread = std::thread::spawn(move || {
+            let _cleanup = cleanup_archive.db.cleanup_lock();
+            acquired_tx.send(()).expect("cleanup acquired");
+            release_rx.recv().expect("cleanup release");
+        });
+        acquired_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cleanup acquisition");
+        let reap_recording = recording.clone();
+        let reap = tokio::spawn(async move { reap_recording.reap().await });
+        tokio::task::yield_now().await;
+        let write_recording = recording.clone();
+        let packet = packet(&stream, 2_345_678);
+        let write = tokio::spawn(async move { write_recording.write(vec![packet]).await });
+        let write_result = tokio::time::timeout(Duration::from_secs(2), write)
+            .await
+            .expect("write timeout")
+            .expect("write join");
+        assert!(write_result.is_ok());
+        release_tx.send(()).expect("release cleanup");
+        cleanup_thread.join().expect("join cleanup");
+        let reap_result = tokio::time::timeout(Duration::from_secs(2), reap)
+            .await
+            .expect("reap timeout")
+            .expect("reap join");
+        assert!(reap_result.is_ok());
     }
 }

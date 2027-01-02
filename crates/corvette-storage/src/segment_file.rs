@@ -1,5 +1,6 @@
 //! Same-directory publication. Only a fully synced file gets a final name.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -150,6 +151,28 @@ impl StorageDb {
         root: &Path,
         segments: &[NewRecordingSegment],
     ) -> Result<usize, StorageError> {
+        let mut locks = BTreeMap::new();
+        for seg in segments {
+            locks
+                .entry(seg.camera_id.clone())
+                .or_insert_with(|| self.recording_lock(&seg.camera_id));
+        }
+        let _cameras = locks
+            .values()
+            .map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect::<Vec<_>>();
+        self.commit_recordings_locked(root, segments)
+    }
+
+    #[doc(hidden)]
+    pub fn commit_recordings_locked(
+        &self,
+        root: &Path,
+        segments: &[NewRecordingSegment],
+    ) -> Result<usize, StorageError> {
         for seg in segments {
             let dir = camera_dir(root, &seg.camera_id)?;
             let path = confine_relative_path(root, Path::new(&seg.relative_path))?;
@@ -167,12 +190,29 @@ impl StorageDb {
                 ));
             }
         }
+        let _exclusive = self
+            .retention
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.insert_segments_batch(segments)
     }
 
     /// Run at exclusive startup before writers or retention. Recover only our
     /// completed versioned files. Partial files are never promoted to recordings.
     pub fn recover_recordings(
+        &self,
+        root: &Path,
+        camera: &CameraId,
+    ) -> Result<usize, StorageError> {
+        let camera_lock = self.recording_lock(camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.recover_recordings_locked(root, camera)
+    }
+
+    #[doc(hidden)]
+    pub fn recover_recordings_locked(
         &self,
         root: &Path,
         camera: &CameraId,
@@ -192,6 +232,10 @@ impl StorageDb {
                     batch.push(seg);
                 }
             }
+            let _exclusive = self
+                .retention
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             inserted += self.write_batch(&batch, true)?;
         }
     }

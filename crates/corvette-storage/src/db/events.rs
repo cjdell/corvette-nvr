@@ -62,6 +62,10 @@ impl StorageDb {
         window: EventWindow,
         now: i64,
     ) -> Result<Option<String>, StorageError> {
+        let camera_lock = self.recording_lock(camera);
+        let _camera = camera_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _exclusive = self
             .retention
             .write()
@@ -84,11 +88,33 @@ impl StorageDb {
                 |row| row.get(0),
             )
             .optional()?;
+        if id.is_some() {
+            self.bump_recording_generation();
+        }
         Ok(id)
     }
 
     /// Conditional close is atomic and does not disclose IDs outside the grants.
     pub fn end_event(&self, id: &str, cameras: &[String], now: i64) -> Result<bool, StorageError> {
+        let camera_ids = cameras
+            .iter()
+            .map(|raw| {
+                CameraId::new(raw).map_err(|error| StorageError::InvalidConfig(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut locks = std::collections::BTreeMap::new();
+        for camera in camera_ids {
+            locks
+                .entry(camera.clone())
+                .or_insert_with(|| self.recording_lock(&camera));
+        }
+        let _cameras = locks
+            .values()
+            .map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect::<Vec<_>>();
         let conn = self.connection();
         let changed = conn.execute(
             "UPDATE custom_events SET end_time=?3
@@ -96,6 +122,9 @@ impl StorageDb {
                AND start_time<=?3 AND end_time>?3",
             params![id, scope(cameras)?, now],
         )?;
+        if changed == 1 {
+            self.bump_recording_generation();
+        }
         Ok(changed == 1)
     }
 

@@ -91,7 +91,27 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   suppressed emergency counts accumulate under a monotonic interval, and pending
   counts flush when the writer drops. Focused storage, partial-error, retry and
   warning regressions passed.
-  Exact-head CI and mutation remain pending. No deployment was made.
+  PR #245 merged as `1f7001c24f1a48149009522e076d36f30d475e13`; post-merge CI passed. No deployment was made.
+- [PR #246](https://github.com/luizbon/corvette-nvr/pull/246) implements
+  [#242](https://github.com/luizbon/corvette-nvr/issues/242). Emergency cleanup
+  selects the oldest eligible unprotected footage across all cameras. Normal
+  expiry keeps per-camera policies, and protected/event and continued-GOP
+  dependencies remain intact. Active and published-but-unindexed chains are pinned
+  until a successful index commit. Writers and reapers use per-camera locks;
+  the retention lock covers short metadata transactions, not segment I/O. A separate
+  cleanup mutex serializes pressure decisions and refreshes free space after waits.
+  Retention state is cached with generation checks. Each emergency pass examines
+  at most 4096 candidates and deletes at most 128 files. Per-camera cursors wrap
+  when no later eligible rows remain, so unrelated camera updates do not reset
+  progress and newer eligible rows are reconsidered. Oversized chains stay intact;
+  later eligible footage can still be reclaimed. Timer cleanup runs outside the
+  writer mutex.
+  Writer, two-camera, large-index, chain-boundary, active-chain, pending-chain
+  and failed-commit regressions passed. Additional regressions cover generation
+  invalidation, event camera scope, cursor equality and wraparound, chain
+  protection, dependency boundaries, candidate-camera reloads and writer recovery.
+  Full exact-head mutation and maintainer review remain pending. No live footage
+  or configuration was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)
   closed #60 with an isolated public fixture. It did not qualify real feeds.
 - M1 recorder and Live shipped. M2 detection/tracking is in progress. The pilot
