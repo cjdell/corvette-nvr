@@ -217,6 +217,9 @@ fn reap_segments_impl(
 }
 
 /// Returns the completed deletion report for all cameras, including partial failures.
+/// Bound each pass so a recorder can continue draining. A continued chain that
+/// does not fit in the remaining candidates stays intact; a chain longer than
+/// one pass remains until a later retention decision rather than being split.
 const MAX_EMERGENCY_CANDIDATES_PER_PASS: usize = 128;
 
 struct CameraRetention {
@@ -324,9 +327,10 @@ pub fn reap_all_segments_with_report(
                 Kept,
             }
             let mut heads = BTreeMap::<CameraId, ChainHead>::new();
-            for candidate in candidates
+            for (index, candidate) in candidates
                 .into_iter()
                 .take(MAX_EMERGENCY_CANDIDATES_PER_PASS)
+                .enumerate()
             {
                 let camera_lock = db.recording_lock(&candidate.camera_id);
                 let _camera = camera_lock
@@ -362,6 +366,37 @@ pub fn reap_all_segments_with_report(
                 // camera's dependent chain from being removed.
                 let depends = continues(&segment.relative_path);
                 let head = heads.get(&segment.camera_id).copied();
+                if depends && matches!(head, Some(ChainHead::Kept)) {
+                    continue;
+                }
+                if !depends {
+                    let start = state.segments.iter().position(|row| row.id == segment.id);
+                    let chain_len = start.map_or(0, |start| {
+                        state
+                            .segments
+                            .iter()
+                            .skip(start)
+                            .take_while(|row| {
+                                row.start_time_s - segment.start_time_s <= LONGEST_CHAIN_S
+                                    && (row.id == segment.id || continues(&row.relative_path))
+                            })
+                            .count()
+                    });
+                    let complete = start.is_some_and(|start| {
+                        state
+                            .segments
+                            .iter()
+                            .skip(start)
+                            .take(chain_len)
+                            .all(|row| {
+                                !state.pinned.contains(&row.id) && state.current.contains(&row.id)
+                            })
+                    });
+                    if !complete || chain_len > MAX_EMERGENCY_CANDIDATES_PER_PASS - index {
+                        heads.insert(segment.camera_id.clone(), ChainHead::Kept);
+                        continue;
+                    }
+                }
                 let orphaned = depends
                     && matches!(head, Some(ChainHead::Deleted(start)) if segment.start_time_s - start <= LONGEST_CHAIN_S);
                 let target_reached = current_free_bytes.saturating_add(report.bytes_reclaimed)

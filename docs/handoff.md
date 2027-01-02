@@ -101,8 +101,9 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   the retention lock covers short metadata transactions, not segment I/O. A separate
   cleanup mutex serializes pressure decisions and refreshes free space after waits.
   Retention state is cached with generation checks, and each emergency pass is
-  bounded to 128 candidates. Timer cleanup runs outside the writer mutex.
-  Writer, two-camera, large-index, active-chain, pending-chain and failed-commit
+  bounded to 128 candidates. Chains that do not fit in the remaining pass stay
+  intact. Timer cleanup runs outside the writer mutex. Writer, two-camera,
+  large-index, chain-boundary, active-chain, pending-chain and failed-commit
   regressions passed.
   Full exact-head mutation and maintainer review remain pending. No live footage
   or configuration was changed.

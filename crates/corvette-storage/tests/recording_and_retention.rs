@@ -1149,6 +1149,68 @@ fn global_reap_bounds_a_large_candidate_pass() {
 
 // @REQ-REC-002
 #[test]
+fn global_reap_keeps_a_chain_that_crosses_the_pass_bound() {
+    let root = tempfile::tempdir().expect("root");
+    let a = CameraId::new("a").expect("camera a");
+    let b = CameraId::new("b").expect("camera b");
+    fs::create_dir_all(root.path().join(a.as_str())).expect("camera a dir");
+    fs::create_dir_all(root.path().join(b.as_str())).expect("camera b dir");
+    let mut rows = (0..130)
+        .map(|index| NewRecordingSegment {
+            camera_id: a.clone(),
+            relative_path: if index == 0 {
+                "a/cv1_0_1_1000_0.mp4".into()
+            } else {
+                format!("a/cv1c_{index}_{}_1000_{index}.mp4", index + 1)
+            },
+            start_time_s: index,
+            end_time_s: index + 1,
+            motion_count: 0,
+            object_count: 0,
+            has_alert: false,
+            has_detection: false,
+            segment_size_bytes: 1000,
+            protected: false,
+        })
+        .collect::<Vec<_>>();
+    rows.push(NewRecordingSegment {
+        camera_id: b.clone(),
+        relative_path: "b/cv1_1_2_1000_0.mp4".into(),
+        start_time_s: 1,
+        end_time_s: 2,
+        motion_count: 0,
+        object_count: 0,
+        has_alert: false,
+        has_detection: false,
+        segment_size_bytes: 1000,
+        protected: false,
+    });
+    for row in &rows {
+        fs::write(root.path().join(&row.relative_path), vec![1; 1000]).expect("segment");
+    }
+    let db = StorageDb::open_in_memory().expect("db");
+    assert_eq!(db.insert_segments_batch(&rows).expect("insert"), 131);
+    let pressure = RetentionConfig {
+        emergency_high_water_bytes: u64::MAX,
+        ..retention_config()
+    };
+    let policies = BTreeMap::from([
+        (a.clone(), retention_config()),
+        (b.clone(), retention_config()),
+    ]);
+    let (report, result) =
+        reap_all_segments_with_report(&db, root.path(), &policies, &pressure, 0, || Ok(0));
+    assert!(result.is_ok());
+    assert_eq!(report.emergency_deleted, 1);
+    assert_eq!(db.list_segments_for_camera(&a).expect("rows").len(), 130);
+    assert!(db.list_segments_for_camera(&b).expect("rows").is_empty());
+    for row in rows.iter().filter(|row| row.camera_id == a) {
+        assert!(root.path().join(&row.relative_path).exists());
+    }
+}
+
+// @REQ-REC-002
+#[test]
 fn global_reap_serializes_callers_and_uses_fresh_pressure() {
     let root = tempfile::tempdir().expect("root");
     let camera = CameraId::new("camera").expect("camera");
