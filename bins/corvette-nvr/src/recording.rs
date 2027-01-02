@@ -450,8 +450,8 @@ mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
     use corvette_media::{MediaCodec, StreamDescriptor, VideoDimensions, VideoStream};
-    use corvette_storage::recorder::SampleSpan;
     use corvette_storage::reap_segments_with_report;
+    use corvette_storage::recorder::SampleSpan;
 
     fn packet_for(camera: &CameraId, video: &Arc<VideoStream>, pts_us: i64) -> Arc<EncodedPacket> {
         Arc::new(EncodedPacket {

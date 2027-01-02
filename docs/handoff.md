@@ -98,8 +98,9 @@ outcomes on GitHub; keep watching the active implementation PR independently.
   expiry keeps per-camera policies, and protected/event and continued-GOP
   dependencies remain intact. Active and published-but-unindexed chains are pinned
   until a successful index commit. Writers and reapers use per-camera locks;
-  the retention lock covers short metadata transactions, not segment I/O. Writer,
-  two-camera, active-chain, pending-chain and failed-commit regressions passed.
+  the retention lock covers short metadata transactions, not segment I/O. A separate
+  cleanup mutex serializes pressure decisions and refreshes free space after waits.
+  Writer, two-camera, active-chain, pending-chain and failed-commit regressions passed.
   Full exact-head mutation and maintainer review remain pending. No live footage
   or configuration was changed.
 - [Alpha.20 on the old host](https://github.com/luizbon/corvette-nvr/issues/60#issuecomment-8079363160)

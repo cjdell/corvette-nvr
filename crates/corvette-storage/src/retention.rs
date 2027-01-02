@@ -100,6 +100,10 @@ pub fn reap_segments_with_report(
     now_unix_s: i64,
     current_free_bytes: u64,
 ) -> (ReapReport, Result<(), StorageError>) {
+    let _cleanup = db
+        .cleanup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut report = ReapReport::default();
     let context = ReapContext {
         camera_id,
@@ -221,6 +225,10 @@ pub fn reap_all_segments_with_report(
     now_unix_s: i64,
     current_free_bytes: impl FnOnce() -> std::io::Result<u64>,
 ) -> (ReapReport, Result<(), StorageError>) {
+    let _cleanup = db
+        .cleanup
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut report = ReapReport::default();
     let result = (|| -> Result<(), StorageError> {
         let current_free_bytes = current_free_bytes()?;

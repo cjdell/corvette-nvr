@@ -71,6 +71,7 @@ pub struct StorageDb {
     conn: Mutex<Connection>,
     // Serialize event creation with retention snapshots and recording index commits.
     pub(crate) retention: RwLock<()>,
+    pub(crate) cleanup: Mutex<()>,
     recording_locks: Mutex<BTreeMap<CameraId, Arc<Mutex<()>>>>,
     recording_pins: Mutex<BTreeMap<CameraId, BTreeSet<i64>>>,
 }
@@ -115,6 +116,7 @@ impl StorageDb {
         Ok(Self {
             conn: Mutex::new(conn),
             retention: RwLock::new(()),
+            cleanup: Mutex::new(()),
             recording_locks: Mutex::new(BTreeMap::new()),
             recording_pins: Mutex::new(BTreeMap::new()),
         })
